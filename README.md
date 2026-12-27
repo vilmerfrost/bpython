@@ -1,7 +1,13 @@
+<p align="left">
+  <img src="logo/mark.svg" alt="bpython" height="56">
+</p>
+
 # bpython
 
 [![CI](https://github.com/jgarzik/bpython/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/bpython/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> Fork of [**jgarzik/bpython**](https://github.com/jgarzik/bpython) originally created by **Jeff Garzik** (MIT License), extended with macOS `arm64` support and persistent `--btest-worker` mode for [bloodtools](https://bloodtools.bloodpkgs.org/).
 
 A free-threaded Python 3.12 interpreter written in safe
 [Blood](https://blood-lang.org) (with isolated C11 FFI shims in `src/ffi/`
