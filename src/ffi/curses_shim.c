@@ -13,9 +13,15 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#ifdef __APPLE__
+#include <curses.h>
+#include <panel.h>
+#include <term.h>
+#else
 #include <ncursesw/curses.h>
 #include <ncursesw/panel.h>
 #include <ncursesw/term.h>
+#endif
 
 /* Avoid macro collisions from <term.h> */
 #ifdef lines
@@ -397,7 +403,7 @@ int32_t bp_curses_simple(int32_t op, int32_t arg1) {
     case 42: rc = TABSIZE; break;
     case 43: rc = set_tabsize(arg1); break;
     case 44: rc = use_legacy_coding(arg1); break;
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     case 45: rc = 1; break;
 #else
     case 45: rc = 0; break;
@@ -422,7 +428,7 @@ void bp_curses_pre_op(int32_t op, int32_t arg1) {
 int32_t bp_curses_init_pair(int32_t pair, int32_t fg, int32_t bg) {
     pthread_mutex_lock(&g_curses_mu);
     if (!bp_curses_started) { pthread_mutex_unlock(&g_curses_mu); return -2; }
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     int32_t rc = init_extended_pair(pair, fg, bg);
 #else
     int32_t rc = init_pair((short)pair, (short)fg, (short)bg);
@@ -434,7 +440,7 @@ int32_t bp_curses_init_pair(int32_t pair, int32_t fg, int32_t bg) {
 int32_t bp_curses_init_color(int32_t color, int32_t r, int32_t g, int32_t b) {
     pthread_mutex_lock(&g_curses_mu);
     if (!bp_curses_started) { pthread_mutex_unlock(&g_curses_mu); return -2; }
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     int32_t rc = init_extended_color(color, r, g, b);
 #else
     int32_t rc = init_color((short)color, (short)r, (short)g, (short)b);
@@ -455,7 +461,7 @@ int32_t bp_curses_pair_content(int32_t pair, int32_t *out2, size_t out2_n) {
     if (out2_n < 2) return ERR;
     pthread_mutex_lock(&g_curses_mu);
     if (!bp_curses_started) { pthread_mutex_unlock(&g_curses_mu); return -2; }
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     int fg = 0, bg = 0;
     int rc = extended_pair_content(pair, &fg, &bg);
     out2[0] = (int32_t)fg;
@@ -474,7 +480,7 @@ int32_t bp_curses_color_content(int32_t color, int32_t *out3, size_t out3_n) {
     if (out3_n < 3) return ERR;
     pthread_mutex_lock(&g_curses_mu);
     if (!bp_curses_started) { pthread_mutex_unlock(&g_curses_mu); return -2; }
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     int r = 0, g = 0, b = 0;
     int rc = extended_color_content(color, &r, &g, &b);
     out3[0] = (int32_t)r;
@@ -850,7 +856,7 @@ static int bp_make_cchar(int32_t is_wide, int64_t val, int64_t attr,
         pair = PAIR_NUMBER((attr_t)comb);
         a = (attr_t)(comb & (A_ATTRIBUTES & ~A_COLOR));
     }
-#ifdef NCURSES_EXT_COLORS
+#if defined(NCURSES_EXT_COLORS) && !defined(__APPLE__)
     return setcchar(out, wch, a, (short)pair, &pair);
 #else
     return setcchar(out, wch, a, (short)pair, NULL);

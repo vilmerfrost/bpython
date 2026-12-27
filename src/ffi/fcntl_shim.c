@@ -26,6 +26,9 @@ _Static_assert(sizeof(pthread_t) <= sizeof(uintptr_t),
     "pthread_t must fit in uintptr_t");
 
 static _Atomic int32_t g_main_os_tid = 0;
+#ifdef __APPLE__
+static _Atomic uintptr_t g_main_pthread = 0;
+#endif
 static _Atomic int g_main_tid_set = 0;
 static _Atomic int g_wake_sig_num = 0;
 static _Atomic uint64_t g_shim_sig_pending = 0;
@@ -50,7 +53,11 @@ static int bp_wake_sig(void) {
 }
 
 static int32_t bp_cur_os_tid(void) {
-#ifdef SYS_gettid
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return (int32_t)tid;
+#elif defined(SYS_gettid)
     return (int32_t)syscall(SYS_gettid);
 #else
     return (int32_t)getpid();
@@ -94,7 +101,13 @@ static void bp_alrm_handler(int sig) {
             memory_order_acquire);
         int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
         if (main_t > 0 && wsig > 0 && bp_cur_os_tid() != main_t) {
-#ifdef SYS_tgkill
+#if defined(__APPLE__)
+            uintptr_t main_pt = atomic_load_explicit(&g_main_pthread,
+                memory_order_acquire);
+            if (main_pt != 0) {
+                (void)pthread_kill((pthread_t)main_pt, wsig);
+            }
+#elif defined(SYS_tgkill)
             (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
 #endif
         }
@@ -169,12 +182,20 @@ void bp_signal_init_main(void) {
     pthread_sigmask(SIG_UNBLOCK, &set, NULL);
     atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
+#ifdef __APPLE__
+    atomic_store_explicit(&g_main_pthread, (uintptr_t)pthread_self(),
+        memory_order_release);
+#endif
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
 void bp_signal_update_main_tid(void) {
     atomic_store_explicit(&g_main_os_tid, bp_cur_os_tid(),
         memory_order_release);
+#ifdef __APPLE__
+    atomic_store_explicit(&g_main_pthread, (uintptr_t)pthread_self(),
+        memory_order_release);
+#endif
     atomic_store_explicit(&g_main_tid_set, 1, memory_order_release);
 }
 
@@ -222,7 +243,11 @@ int32_t bp_take_sig_wakeup_err(void) {
 }
 
 int64_t bp_gettid(void) {
-#ifdef SYS_gettid
+#if defined(__APPLE__)
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    return (int64_t)tid;
+#elif defined(SYS_gettid)
     return (int64_t)syscall(SYS_gettid);
 #else
     return (int64_t)(uintptr_t)pthread_self();
@@ -314,7 +339,13 @@ void bp_signal_wake_main(void) {
             memory_order_acquire);
         int wsig = atomic_load_explicit(&g_wake_sig_num, memory_order_acquire);
         if (main_t > 0 && wsig > 0) {
-#ifdef SYS_tgkill
+#if defined(__APPLE__)
+            uintptr_t main_pt = atomic_load_explicit(&g_main_pthread,
+                memory_order_acquire);
+            if (main_pt != 0) {
+                (void)pthread_kill((pthread_t)main_pt, wsig);
+            }
+#elif defined(SYS_tgkill)
             (void)syscall(SYS_tgkill, (int)getpid(), (int)main_t, wsig);
 #endif
         }
@@ -346,6 +377,108 @@ int32_t bp_is_arm64(void) {
 #else
     return 0;
 #endif
+}
+
+int32_t bp_is_darwin(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+typedef struct {
+    const char *name;
+    int32_t code;
+} bp_errno_kv;
+
+static const bp_errno_kv g_bp_errnos[] = {
+    {"EPERM", EPERM}, {"ENOENT", ENOENT}, {"ESRCH", ESRCH}, {"EINTR", EINTR},
+    {"EIO", EIO}, {"ENXIO", ENXIO}, {"E2BIG", E2BIG}, {"ENOEXEC", ENOEXEC},
+    {"EBADF", EBADF}, {"ECHILD", ECHILD}, {"EDEADLK", EDEADLK},
+    {"ENOMEM", ENOMEM}, {"EACCES", EACCES}, {"EFAULT", EFAULT},
+#ifdef ENOTBLK
+    {"ENOTBLK", ENOTBLK},
+#endif
+    {"EBUSY", EBUSY}, {"EEXIST", EEXIST}, {"EXDEV", EXDEV}, {"ENODEV", ENODEV},
+    {"ENOTDIR", ENOTDIR}, {"EISDIR", EISDIR}, {"EINVAL", EINVAL},
+    {"ENFILE", ENFILE}, {"EMFILE", EMFILE}, {"ENOTTY", ENOTTY},
+    {"ETXTBSY", ETXTBSY}, {"EFBIG", EFBIG}, {"ENOSPC", ENOSPC},
+    {"ESPIPE", ESPIPE}, {"EROFS", EROFS}, {"EMLINK", EMLINK}, {"EPIPE", EPIPE},
+    {"EDOM", EDOM}, {"ERANGE", ERANGE},
+    {"EAGAIN", EAGAIN}, {"EWOULDBLOCK", EWOULDBLOCK},
+    {"EINPROGRESS", EINPROGRESS}, {"EALREADY", EALREADY},
+    {"ENOTSOCK", ENOTSOCK}, {"EDESTADDRREQ", EDESTADDRREQ},
+    {"EMSGSIZE", EMSGSIZE}, {"EPROTOTYPE", EPROTOTYPE},
+    {"ENOPROTOOPT", ENOPROTOOPT}, {"EPROTONOSUPPORT", EPROTONOSUPPORT},
+#ifdef ESOCKTNOSUPPORT
+    {"ESOCKTNOSUPPORT", ESOCKTNOSUPPORT},
+#endif
+    {"ENOTSUP", ENOTSUP},
+#ifdef EOPNOTSUPP
+    {"EOPNOTSUPP", EOPNOTSUPP},
+#endif
+#ifdef EPFNOSUPPORT
+    {"EPFNOSUPPORT", EPFNOSUPPORT},
+#endif
+    {"EAFNOSUPPORT", EAFNOSUPPORT}, {"EADDRINUSE", EADDRINUSE},
+    {"EADDRNOTAVAIL", EADDRNOTAVAIL}, {"ENETDOWN", ENETDOWN},
+    {"ENETUNREACH", ENETUNREACH}, {"ENETRESET", ENETRESET},
+    {"ECONNABORTED", ECONNABORTED}, {"ECONNRESET", ECONNRESET},
+    {"ENOBUFS", ENOBUFS}, {"EISCONN", EISCONN}, {"ENOTCONN", ENOTCONN},
+#ifdef ESHUTDOWN
+    {"ESHUTDOWN", ESHUTDOWN},
+#endif
+#ifdef ETOOMANYREFS
+    {"ETOOMANYREFS", ETOOMANYREFS},
+#endif
+    {"ETIMEDOUT", ETIMEDOUT}, {"ECONNREFUSED", ECONNREFUSED},
+    {"ELOOP", ELOOP}, {"ENAMETOOLONG", ENAMETOOLONG},
+#ifdef EHOSTDOWN
+    {"EHOSTDOWN", EHOSTDOWN},
+#endif
+    {"EHOSTUNREACH", EHOSTUNREACH}, {"ENOTEMPTY", ENOTEMPTY},
+#ifdef EUSERS
+    {"EUSERS", EUSERS},
+#endif
+    {"EDQUOT", EDQUOT}, {"ESTALE", ESTALE},
+#ifdef EREMOTE
+    {"EREMOTE", EREMOTE},
+#endif
+    {"ENOLCK", ENOLCK}, {"ENOSYS", ENOSYS}, {"EOVERFLOW", EOVERFLOW},
+    {"ECANCELED", ECANCELED}, {"EIDRM", EIDRM}, {"ENOMSG", ENOMSG},
+    {"EILSEQ", EILSEQ}, {"EBADMSG", EBADMSG}, {"EMULTIHOP", EMULTIHOP},
+#ifdef ENODATA
+    {"ENODATA", ENODATA},
+#endif
+    {"ENOLINK", ENOLINK},
+#ifdef ENOSR
+    {"ENOSR", ENOSR},
+#endif
+#ifdef ENOSTR
+    {"ENOSTR", ENOSTR},
+#endif
+    {"EPROTO", EPROTO},
+#ifdef ETIME
+    {"ETIME", ETIME},
+#endif
+    {"ENOTRECOVERABLE", ENOTRECOVERABLE}, {"EOWNERDEAD", EOWNERDEAD},
+};
+
+int32_t bp_errno_const_count(void) {
+    return (int32_t)(sizeof(g_bp_errnos) / sizeof(g_bp_errnos[0]));
+}
+
+int32_t bp_errno_const_get(int32_t idx, uint8_t *nbuf, size_t ncap,
+    int32_t *out_code, size_t ocap) {
+    int32_t n = bp_errno_const_count();
+    if (idx < 0 || idx >= n) { return -1; }
+    const char *nm = g_bp_errnos[idx].name;
+    size_t len = strlen(nm);
+    if (len > ncap) { len = ncap; }
+    if (nbuf != NULL && len > 0) { memcpy(nbuf, nm, len); }
+    if (out_code != NULL && ocap >= 1) { out_code[0] = g_bp_errnos[idx].code; }
+    return (int32_t)len;
 }
 
 int64_t bp_read(int32_t fd, uint8_t *buf, size_t len) {
@@ -623,6 +756,29 @@ int32_t bp_setrlimit(int32_t res, int64_t soft, int64_t hard) {
 int32_t bp_prlimit(int32_t pid, int32_t res, int32_t has_new,
                    int64_t soft, int64_t hard,
                    int64_t *out, size_t out_len) {
+#ifdef __APPLE__
+    if (pid != 0 && pid != (int32_t)getpid()) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct rlimit old_rl;
+    if (getrlimit((int)res, &old_rl) != 0) {
+        return -1;
+    }
+    if (has_new) {
+        struct rlimit new_rl;
+        new_rl.rlim_cur = (soft == -1) ? RLIM_INFINITY : (rlim_t)soft;
+        new_rl.rlim_max = (hard == -1) ? RLIM_INFINITY : (rlim_t)hard;
+        if (setrlimit((int)res, &new_rl) != 0) {
+            return -1;
+        }
+    }
+    if (out != NULL && out_len >= 2) {
+        out[0] = (old_rl.rlim_cur == RLIM_INFINITY) ? -1LL : (int64_t)old_rl.rlim_cur;
+        out[1] = (old_rl.rlim_max == RLIM_INFINITY) ? -1LL : (int64_t)old_rl.rlim_max;
+    }
+    return 0;
+#else
     struct rlimit new_rl;
     struct rlimit old_rl;
     const struct rlimit *new_p = NULL;
@@ -639,6 +795,7 @@ int32_t bp_prlimit(int32_t pid, int32_t res, int32_t has_new,
         out[1] = (old_rl.rlim_max == RLIM_INFINITY) ? -1LL : (int64_t)old_rl.rlim_max;
     }
     return 0;
+#endif
 }
 
 int32_t bp_getrusage(int32_t who, int64_t *out, size_t out_len) {
@@ -674,6 +831,17 @@ int32_t bp_dup_cloexec(int32_t fd) {
 
 int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
     int r;
+#ifdef __APPLE__
+    do {
+        r = dup2((int)fd, (int)fd2);
+    } while (r < 0 && errno == EINTR);
+    if (r >= 0 && !inheritable) {
+        int fl = fcntl(r, F_GETFD, 0);
+        if (fl >= 0) {
+            (void)fcntl(r, F_SETFD, fl | FD_CLOEXEC);
+        }
+    }
+#else
     do {
         if (inheritable) {
             r = dup2((int)fd, (int)fd2);
@@ -681,6 +849,7 @@ int32_t bp_dup2_inh(int32_t fd, int32_t fd2, int32_t inheritable) {
             r = dup3((int)fd, (int)fd2, O_CLOEXEC);
         }
     } while (r < 0 && errno == EINTR);
+#endif
     return (int32_t)r;
 }
 
@@ -724,6 +893,11 @@ int32_t bp_getpgrp(void) {
 }
 
 int32_t bp_sched_getaffinity(int32_t pid, int32_t *out, size_t cap) {
+#ifdef __APPLE__
+    (void)pid; (void)out; (void)cap;
+    errno = ENOSYS;
+    return -1;
+#else
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity((pid_t)pid, sizeof(set), &set) != 0) { return -1; }
@@ -735,9 +909,15 @@ int32_t bp_sched_getaffinity(int32_t pid, int32_t *out, size_t cap) {
         }
     }
     return (int32_t)n;
+#endif
 }
 
 int32_t bp_sched_setaffinity(int32_t pid, const int32_t *cpus, size_t n) {
+#ifdef __APPLE__
+    (void)pid; (void)cpus; (void)n;
+    errno = ENOSYS;
+    return -1;
+#else
     cpu_set_t set;
     CPU_ZERO(&set);
     for (size_t i = 0; i < n; i++) {
@@ -749,21 +929,34 @@ int32_t bp_sched_setaffinity(int32_t pid, const int32_t *cpus, size_t n) {
         CPU_SET(c, &set);
     }
     return (int32_t)sched_setaffinity((pid_t)pid, sizeof(set), &set);
+#endif
 }
 
 int32_t bp_sched_setparam(int32_t pid, int32_t prio) {
+#ifdef __APPLE__
+    (void)pid; (void)prio;
+    errno = ENOSYS;
+    return -1;
+#else
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
     sp.sched_priority = (int)prio;
     return (int32_t)sched_setparam((pid_t)pid, &sp);
+#endif
 }
 
 int32_t bp_sched_getparam(int32_t pid, int32_t *out, size_t cap) {
+#ifdef __APPLE__
+    (void)pid; (void)out; (void)cap;
+    errno = ENOSYS;
+    return -1;
+#else
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
     if (sched_getparam((pid_t)pid, &sp) != 0) { return -1; }
     if (out != NULL && cap >= 1) { out[0] = (int32_t)sp.sched_priority; }
     return 0;
+#endif
 }
 
 int32_t bp_pthread_sigmask(int32_t how, uint64_t in_mask, uint64_t *out,
@@ -827,6 +1020,7 @@ static void bp_mask_to_sigset(uint64_t mask, sigset_t *set) {
     }
 }
 
+#ifndef __APPLE__
 static void bp_fill_siginfo(const siginfo_t *si, int64_t *out7, size_t len) {
     if (out7 == NULL || len < 7) { return; }
     out7[0] = (int64_t)si->si_signo;
@@ -837,6 +1031,7 @@ static void bp_fill_siginfo(const siginfo_t *si, int64_t *out7, size_t len) {
     out7[5] = (int64_t)si->si_status;
     out7[6] = (int64_t)si->si_band;
 }
+#endif
 
 int32_t bp_sigwait(uint64_t mask, int32_t *out_sig, size_t out_len) {
     sigset_t set;
@@ -852,6 +1047,11 @@ int32_t bp_sigwait(uint64_t mask, int32_t *out_sig, size_t out_len) {
 }
 
 int32_t bp_sigwaitinfo(uint64_t mask, int64_t *out7, size_t out_len) {
+#ifdef __APPLE__
+    (void)mask; (void)out7; (void)out_len;
+    errno = ENOSYS;
+    return -1;
+#else
     sigset_t set;
     bp_mask_to_sigset(mask, &set);
     siginfo_t si;
@@ -860,10 +1060,16 @@ int32_t bp_sigwaitinfo(uint64_t mask, int64_t *out7, size_t out_len) {
     if (rc < 0) { return -1; }
     bp_fill_siginfo(&si, out7, out_len);
     return 0;
+#endif
 }
 
 int32_t bp_sigtimedwait(uint64_t mask, int64_t sec, int64_t nsec,
     int64_t *out7, size_t out_len) {
+#ifdef __APPLE__
+    (void)mask; (void)sec; (void)nsec; (void)out7; (void)out_len;
+    errno = ENOSYS;
+    return -1;
+#else
     sigset_t set;
     bp_mask_to_sigset(mask, &set);
     struct timespec ts;
@@ -878,6 +1084,7 @@ int32_t bp_sigtimedwait(uint64_t mask, int64_t sec, int64_t nsec,
     }
     bp_fill_siginfo(&si, out7, out_len);
     return 0;
+#endif
 }
 
 int32_t bp_pidfd_send_signal(int32_t pidfd, int32_t sig, uint32_t flags) {
@@ -908,6 +1115,11 @@ uint32_t bp_getgid(void) { return (uint32_t)getgid(); }
 int32_t bp_getppid(void) { return (int32_t)getppid(); }
 
 int32_t bp_pthread_getcpuclockid(uint64_t tid, int64_t *out_cid, size_t len) {
+#ifdef __APPLE__
+    (void)tid; (void)out_cid; (void)len;
+    errno = ENOSYS;
+    return -1;
+#else
     clockid_t cid = 0;
     int rc = pthread_getcpuclockid((pthread_t)(uintptr_t)tid, &cid);
     if (rc != 0) {
@@ -918,6 +1130,7 @@ int32_t bp_pthread_getcpuclockid(uint64_t tid, int64_t *out_cid, size_t len) {
         out_cid[0] = (int64_t)cid;
     }
     return 0;
+#endif
 }
 
 double bp_cos(double x) { return cos(x); }

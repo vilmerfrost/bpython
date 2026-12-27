@@ -15,8 +15,13 @@ fn scd_populate(w: World, mut t: Thread, mod_d: u64, multiarch: str,
     arch: str) needs { Sys } {
     let vars_v = dict_new(w, mut t)
     let vars = vars_v.bits
-    let vendor = if arch == "aarch64" { "unknown" } else { "pc" }
-    let gnu_type = "${arch}-${vendor}-linux-gnu"
+    let is_darwin = multiarch == "darwin"
+    let gnu_type = if is_darwin {
+        "${arch}-apple-darwin"
+    } else {
+        let vendor = if arch == "aarch64" { "unknown" } else { "pc" }
+        "${arch}-${vendor}-linux-gnu"
+    }
     let soabi = "cpython-312-${multiarch}"
     let ext = ".${soabi}.so"
 
@@ -25,7 +30,8 @@ fn scd_populate(w: World, mut t: Thread, mod_d: u64, multiarch: str,
     scd_put_str(w, mut t, vars, "ARFLAGS", "rcs")
     scd_put_str(w, mut t, vars, "BINDIR", "/usr/local/bin")
     scd_put_str(w, mut t, vars, "BINLIBDEST", "/usr/local/lib/python3.12")
-    scd_put_str(w, mut t, vars, "BLDSHARED", "cc -shared")
+    scd_put_str(w, mut t, vars, "BLDSHARED",
+        if is_darwin { "cc -bundle -undefined dynamic_lookup" } else { "cc -shared" })
     scd_put_str(w, mut t, vars, "BUILD_GNU_TYPE", gnu_type)
     scd_put_str(w, mut t, vars, "CC", "cc")
     scd_put_str(w, mut t, vars, "CCSHARED", "-fPIC")
@@ -39,12 +45,17 @@ fn scd_populate(w: World, mut t: Thread, mod_d: u64, multiarch: str,
     scd_put_str(w, mut t, vars, "EXT_SUFFIX", ext)
     scd_put_str(w, mut t, vars, "HOST_GNU_TYPE", gnu_type)
     scd_put_str(w, mut t, vars, "INCLUDEPY", "/usr/local/include/python3.12")
-    scd_put_str(w, mut t, vars, "LDCXXSHARED", "c++ -shared")
+    scd_put_str(w, mut t, vars, "LDCXXSHARED",
+        if is_darwin { "c++ -bundle -undefined dynamic_lookup" } else { "c++ -shared" })
     scd_put_str(w, mut t, vars, "LDFLAGS", "")
-    scd_put_str(w, mut t, vars, "LDSHARED", "cc -shared")
+    scd_put_str(w, mut t, vars, "LDSHARED",
+        if is_darwin { "cc -bundle -undefined dynamic_lookup" } else { "cc -shared" })
     scd_put_str(w, mut t, vars, "LIBDIR", "/usr/local/lib")
     scd_put_str(w, mut t, vars, "LIBDEST", "/usr/local/lib/python3.12")
     scd_put_str(w, mut t, vars, "LIBS", "-ldl")
+    if is_darwin {
+        scd_put_str(w, mut t, vars, "MACOSX_DEPLOYMENT_TARGET", "15.0")
+    }
     scd_put_str(w, mut t, vars, "MANDIR", "/usr/local/share/man")
     scd_put_str(w, mut t, vars, "MULTIARCH", multiarch)
     scd_put_str(w, mut t, vars, "OPT", "-DNDEBUG -g -O2 -Wall")
@@ -83,3 +94,28 @@ pub fn scd_aarch64_init(w: World, mut t: Thread, d: u64)
     needs { Sys } {
     scd_populate(w, mut t, d, "aarch64-linux-gnu", "aarch64")
 }
+
+// @modinit _sysconfigdata__darwin_darwin
+pub fn scd_darwin_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } {
+    let arch = if FcntlHost.is_arm64() != 0 { "aarch64" } else { "x86_64" }
+    scd_populate(w, mut t, d, "darwin", arch)
+}
+
+// @func0 _scproxy._get_proxy_settings
+pub fn scproxy_get_proxy_settings(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    let d = dict_new(w, mut t)
+    dict_put_text(w, mut t, d.bits, "exclude_simple", FALSE)
+    dict_put_text(w, mut t, d.bits, "exceptions", tuple_empty(w))
+    d
+}
+
+// @func0 _scproxy._get_proxies
+pub fn scproxy_get_proxies(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    dict_new(w, mut t)
+}
+
+// @modinit _scproxy
+pub fn scproxy_init(w: World, mut t: Thread, d: u64) needs { Sys } {}

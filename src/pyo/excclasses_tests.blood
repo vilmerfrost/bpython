@@ -509,7 +509,8 @@ test "BlockingIOError counts characters written" {
         let got = texc_attr(w, mut t, e, "characters_written") ?? "raised"
         assert got == "raised"
         assert test_error(w, mut t) == "AttributeError: characters_written"
-        e = call3(w, mut t, ptr(T_OS_ERROR), imm(11), msg, imm(5))?
+        let eagain: i64 = if FcntlHost.is_darwin() != 0 { 35 } else { 11 }
+        e = call3(w, mut t, ptr(T_OS_ERROR), imm(eagain), msg, imm(5))?
         assert tname(w, e) == "BlockingIOError"
         assert texc_attr(w, mut t, e, "characters_written")? == "5"
         let big = texc_big(w, mut t)?

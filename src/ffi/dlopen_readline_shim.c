@@ -261,10 +261,19 @@ static int bp_rl_getc(FILE *stream) {
 
 static int bp_rl_load_locked(void) {
     static const char *const candidates[] = {
+#ifdef __APPLE__
+        "/opt/homebrew/opt/readline/lib/libreadline.dylib",
+        "/opt/homebrew/lib/libreadline.dylib",
+        "/usr/local/opt/readline/lib/libreadline.dylib",
+        "libreadline.dylib",
+        "/usr/lib/libedit.dylib",
+        "libedit.dylib",
+#else
         "libreadline.so.8",
         "libreadline.so",
         "libreadline.so.7",
         "libedit.so.2",
+#endif
     };
     void *h = NULL;
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {

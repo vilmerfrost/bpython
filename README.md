@@ -113,6 +113,53 @@ blood build --release -o bpython          # build ./bpython
 python3.12 tools/bench.py --rounds 5      # reproduce benchmark table
 ```
 
+### macOS `arm64` (Darwin) support
+
+This fork adds native macOS Apple Silicon (`arm64`) Darwin support while
+keeping Linux `x86_64` and `aarch64` builds intact (target-scoped
+`Ffi.linux` / `Ffi.macos` link blocks in `package.blood` and
+`#ifdef __APPLE__` guards in `src/ffi/*.c`).
+
+On macOS, install OpenSSL and `xz` via Homebrew (`brew install openssl xz`)
+— macOS SDK provides `libz`, `libbz2`, `libexpat`, `libsqlite3`, `libncurses`,
+and `libpanel` — then build and test with the same commands:
+
+```sh
+blood check && blood lint && blood test
+blood build --release -o ./bpython
+```
+
+### Persistent `--btest-worker` No-GIL worker mode
+
+`./bpython --btest-worker` starts a persistent line-delimited JSON
+(JSONL) worker over stdin/stdout that bootstraps the CPython 3.12 stdlib
+once and executes test modules sequentially in isolated per-request module
+namespaces with stdout/stderr capture and clean state restoration
+(`sys.path`, `os.environ`, `os.getcwd()`, `sys.modules`, `sys.argv`,
+`warnings.filters`). Normal `./bpython` CLI and REPL behavior is unchanged.
+
+Request (one JSON object per line on stdin):
+
+```json
+{"id": 1, "mode": "unittest", "file": "/abs/path/test_foo.py", "repo": "/abs/repo", "sys_path": ["/abs/repo"], "env": {"K": "V"}, "cwd": "/abs/dir"}
+```
+
+Supported `mode` values: `"unittest"`, `"pytest"`, and `"exec"`. Send
+`{"cmd": "quit"}` or close stdin (EOF) for a clean exit (`0`).
+
+Response (one JSON object per line on stdout):
+
+```json
+{"id": 1, "ok": true, "passed": 4, "failed": 0, "errors": 0, "skipped": 0, "duration_ms": 0.45, "stdout": "", "stderr": "", "failures": []}
+```
+
+### Upstream attribution & license
+
+Originally created by Jeff Garzik as
+[jgarzik/bpython](https://github.com/jgarzik/bpython) (ported from
+[apython](https://github.com/jgarzik/apython)) and distributed under the
+[MIT License](LICENSE).
+
 Regenerate and verify tables under `src/gen/` after adding a native
 function, static type, or static name:
 

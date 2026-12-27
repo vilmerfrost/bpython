@@ -132,9 +132,38 @@ fn sock_default_timeout(w: World) -> f64 {
     f64.from_bits(ld_acq(w, G_SOCKET_DEFAULT_TIMEOUT) ^ SOCK_DEFAULT_TO_MASK)
 }
 
+fn sock_af_inet6() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 30 } else { AF_INET6 }
+}
+
+fn sock_sol_socket() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 0xffff } else { SOL_SOCKET }
+}
+
+fn sock_so_reuseaddr() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 4 } else { SO_REUSEADDR }
+}
+
+fn sock_so_reuseport() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 512 } else { SO_REUSEPORT }
+}
+
+fn sock_so_keepalive() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 8 } else { SO_KEEPALIVE }
+}
+
+fn sock_so_broadcast() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 32 } else { SO_BROADCAST }
+}
+
+fn sock_so_error() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 4103 } else { SO_ERROR }
+}
+
 // @modinit _socket
 pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } {
+    let is_mac = FcntlHost.is_darwin() != 0
     dict_put_text(w, mut t, d, "socket", ptr(T_SOCKET))
     dict_put_text(w, mut t, d, "SocketType", ptr(T_SOCKET))
     dict_put_text(w, mut t, d, "error", ptr(T_OS_ERROR))
@@ -146,19 +175,23 @@ pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "AF_UNSPEC", imm(AF_UNSPEC))
     dict_put_text(w, mut t, d, "AF_UNIX", imm(AF_UNIX))
     dict_put_text(w, mut t, d, "AF_INET", imm(AF_INET))
-    dict_put_text(w, mut t, d, "AF_INET6", imm(AF_INET6))
-    dict_put_text(w, mut t, d, "AF_DECnet", imm(12))
-    dict_put_text(w, mut t, d, "AF_CAN", imm(29))
-    dict_put_text(w, mut t, d, "AF_ALG", imm(38))
-    dict_put_text(w, mut t, d, "AF_VSOCK", imm(40))
+    dict_put_text(w, mut t, d, "AF_INET6", imm(if is_mac { 30 } else { AF_INET6 }))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "AF_DECnet", imm(12))
+        dict_put_text(w, mut t, d, "AF_CAN", imm(29))
+        dict_put_text(w, mut t, d, "AF_ALG", imm(38))
+        dict_put_text(w, mut t, d, "AF_VSOCK", imm(40))
+    }
 
     dict_put_text(w, mut t, d, "SOCK_STREAM", imm(SOCK_STREAM))
     dict_put_text(w, mut t, d, "SOCK_DGRAM", imm(SOCK_DGRAM))
     dict_put_text(w, mut t, d, "SOCK_RAW", imm(SOCK_RAW))
     dict_put_text(w, mut t, d, "SOCK_RDM", imm(SOCK_RDM))
     dict_put_text(w, mut t, d, "SOCK_SEQPACKET", imm(SOCK_SEQPACKET))
-    dict_put_text(w, mut t, d, "SOCK_NONBLOCK", imm(SOCK_NONBLOCK))
-    dict_put_text(w, mut t, d, "SOCK_CLOEXEC", imm(SOCK_CLOEXEC))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "SOCK_NONBLOCK", imm(SOCK_NONBLOCK))
+        dict_put_text(w, mut t, d, "SOCK_CLOEXEC", imm(SOCK_CLOEXEC))
+    }
 
     dict_put_text(w, mut t, d, "IPPROTO_IP", imm(IPPROTO_IP))
     dict_put_text(w, mut t, d, "IPPROTO_ICMP", imm(IPPROTO_ICMP))
@@ -170,37 +203,49 @@ pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "IPPROTO_RAW", imm(IPPROTO_RAW))
 
     dict_put_text(w, mut t, d, "SOL_IP", imm(SOL_IP))
-    dict_put_text(w, mut t, d, "SOL_SOCKET", imm(SOL_SOCKET))
+    dict_put_text(w, mut t, d, "SOL_SOCKET", imm(if is_mac { 0xffff } else { SOL_SOCKET }))
     dict_put_text(w, mut t, d, "SOL_TCP", imm(SOL_TCP))
     dict_put_text(w, mut t, d, "SOL_UDP", imm(SOL_UDP))
     dict_put_text(w, mut t, d, "SOL_IPV6", imm(SOL_IPV6))
-    dict_put_text(w, mut t, d, "SOL_CAN_RAW", imm(101))
-    dict_put_text(w, mut t, d, "SOL_ALG", imm(279))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "SOL_CAN_RAW", imm(101))
+        dict_put_text(w, mut t, d, "SOL_ALG", imm(279))
+    }
 
     dict_put_text(w, mut t, d, "SO_DEBUG", imm(SO_DEBUG))
-    dict_put_text(w, mut t, d, "SO_REUSEADDR", imm(SO_REUSEADDR))
-    dict_put_text(w, mut t, d, "SO_TYPE", imm(SO_TYPE))
-    dict_put_text(w, mut t, d, "SO_ERROR", imm(SO_ERROR))
-    dict_put_text(w, mut t, d, "SO_DONTROUTE", imm(SO_DONTROUTE))
-    dict_put_text(w, mut t, d, "SO_BROADCAST", imm(SO_BROADCAST))
-    dict_put_text(w, mut t, d, "SO_SNDBUF", imm(SO_SNDBUF))
-    dict_put_text(w, mut t, d, "SO_RCVBUF", imm(SO_RCVBUF))
-    dict_put_text(w, mut t, d, "SO_KEEPALIVE", imm(SO_KEEPALIVE))
-    dict_put_text(w, mut t, d, "SO_OOBINLINE", imm(SO_OOBINLINE))
-    dict_put_text(w, mut t, d, "SO_LINGER", imm(SO_LINGER))
-    dict_put_text(w, mut t, d, "SO_REUSEPORT", imm(SO_REUSEPORT))
-    dict_put_text(w, mut t, d, "SO_RCVTIMEO", imm(SO_RCVTIMEO))
-    dict_put_text(w, mut t, d, "SO_SNDTIMEO", imm(SO_SNDTIMEO))
-    dict_put_text(w, mut t, d, "SO_ACCEPTCONN", imm(SO_ACCEPTCONN))
+    dict_put_text(w, mut t, d, "SO_REUSEADDR", imm(if is_mac { 4 } else { SO_REUSEADDR }))
+    dict_put_text(w, mut t, d, "SO_TYPE", imm(if is_mac { 4104 } else { SO_TYPE }))
+    dict_put_text(w, mut t, d, "SO_ERROR", imm(if is_mac { 4103 } else { SO_ERROR }))
+    dict_put_text(w, mut t, d, "SO_DONTROUTE", imm(if is_mac { 16 } else { SO_DONTROUTE }))
+    dict_put_text(w, mut t, d, "SO_BROADCAST", imm(if is_mac { 32 } else { SO_BROADCAST }))
+    dict_put_text(w, mut t, d, "SO_SNDBUF", imm(if is_mac { 4097 } else { SO_SNDBUF }))
+    dict_put_text(w, mut t, d, "SO_RCVBUF", imm(if is_mac { 4098 } else { SO_RCVBUF }))
+    dict_put_text(w, mut t, d, "SO_KEEPALIVE", imm(if is_mac { 8 } else { SO_KEEPALIVE }))
+    dict_put_text(w, mut t, d, "SO_OOBINLINE", imm(if is_mac { 256 } else { SO_OOBINLINE }))
+    dict_put_text(w, mut t, d, "SO_LINGER", imm(if is_mac { 128 } else { SO_LINGER }))
+    dict_put_text(w, mut t, d, "SO_REUSEPORT", imm(if is_mac { 512 } else { SO_REUSEPORT }))
+    dict_put_text(w, mut t, d, "SO_RCVTIMEO", imm(if is_mac { 4102 } else { SO_RCVTIMEO }))
+    dict_put_text(w, mut t, d, "SO_SNDTIMEO", imm(if is_mac { 4101 } else { SO_SNDTIMEO }))
+    dict_put_text(w, mut t, d, "SO_ACCEPTCONN", imm(if is_mac { 2 } else { SO_ACCEPTCONN }))
 
     dict_put_text(w, mut t, d, "TCP_NODELAY", imm(TCP_NODELAY))
-    dict_put_text(w, mut t, d, "TCP_KEEPIDLE", imm(TCP_KEEPIDLE))
-    dict_put_text(w, mut t, d, "TCP_KEEPINTVL", imm(TCP_KEEPINTVL))
-    dict_put_text(w, mut t, d, "TCP_KEEPCNT", imm(TCP_KEEPCNT))
-    dict_put_text(w, mut t, d, "IPV6_V6ONLY", imm(IPV6_V6ONLY))
-    dict_put_text(w, mut t, d, "IPV6_HOPLIMIT", imm(52))
-    dict_put_text(w, mut t, d, "IPV6_TCLASS", imm(67))
-    dict_put_text(w, mut t, d, "EAI_OVERFLOW", imm(-12))
+    if is_mac {
+        dict_put_text(w, mut t, d, "TCP_KEEPALIVE", imm(16))
+        dict_put_text(w, mut t, d, "TCP_KEEPINTVL", imm(257))
+        dict_put_text(w, mut t, d, "TCP_KEEPCNT", imm(258))
+        dict_put_text(w, mut t, d, "IPV6_V6ONLY", imm(27))
+        dict_put_text(w, mut t, d, "IPV6_HOPLIMIT", imm(47))
+        dict_put_text(w, mut t, d, "IPV6_TCLASS", imm(36))
+        dict_put_text(w, mut t, d, "EAI_OVERFLOW", imm(14))
+    } else {
+        dict_put_text(w, mut t, d, "TCP_KEEPIDLE", imm(TCP_KEEPIDLE))
+        dict_put_text(w, mut t, d, "TCP_KEEPINTVL", imm(TCP_KEEPINTVL))
+        dict_put_text(w, mut t, d, "TCP_KEEPCNT", imm(TCP_KEEPCNT))
+        dict_put_text(w, mut t, d, "IPV6_V6ONLY", imm(IPV6_V6ONLY))
+        dict_put_text(w, mut t, d, "IPV6_HOPLIMIT", imm(52))
+        dict_put_text(w, mut t, d, "IPV6_TCLASS", imm(67))
+        dict_put_text(w, mut t, d, "EAI_OVERFLOW", imm(-12))
+    }
 
     dict_put_text(w, mut t, d, "SHUT_RD", imm(SHUT_RD))
     dict_put_text(w, mut t, d, "SHUT_WR", imm(SHUT_WR))
@@ -209,35 +254,37 @@ pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "MSG_OOB", imm(MSG_OOB))
     dict_put_text(w, mut t, d, "MSG_PEEK", imm(MSG_PEEK))
     dict_put_text(w, mut t, d, "MSG_DONTROUTE", imm(MSG_DONTROUTE))
-    dict_put_text(w, mut t, d, "MSG_TRUNC", imm(MSG_TRUNC))
-    dict_put_text(w, mut t, d, "MSG_DONTWAIT", imm(MSG_DONTWAIT))
-    dict_put_text(w, mut t, d, "MSG_EOR", imm(MSG_EOR))
-    dict_put_text(w, mut t, d, "MSG_WAITALL", imm(MSG_WAITALL))
-    dict_put_text(w, mut t, d, "MSG_NOSIGNAL", imm(MSG_NOSIGNAL))
-    dict_put_text(w, mut t, d, "MSG_CTRUNC", imm(8))
-    dict_put_text(w, mut t, d, "MSG_CMSG_CLOEXEC", imm(0x4000_0000))
+    dict_put_text(w, mut t, d, "MSG_TRUNC", imm(if is_mac { 16 } else { MSG_TRUNC }))
+    dict_put_text(w, mut t, d, "MSG_DONTWAIT", imm(if is_mac { 128 } else { MSG_DONTWAIT }))
+    dict_put_text(w, mut t, d, "MSG_EOR", imm(if is_mac { 8 } else { MSG_EOR }))
+    dict_put_text(w, mut t, d, "MSG_WAITALL", imm(if is_mac { 64 } else { MSG_WAITALL }))
+    dict_put_text(w, mut t, d, "MSG_CTRUNC", imm(if is_mac { 32 } else { 8 }))
     dict_put_text(w, mut t, d, "SCM_RIGHTS", imm(1))
-    dict_put_text(w, mut t, d, "SCM_CREDENTIALS", imm(2))
-    dict_put_text(w, mut t, d, "CAN_RAW", imm(1))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "MSG_NOSIGNAL", imm(MSG_NOSIGNAL))
+        dict_put_text(w, mut t, d, "MSG_CMSG_CLOEXEC", imm(0x4000_0000))
+        dict_put_text(w, mut t, d, "SCM_CREDENTIALS", imm(2))
+        dict_put_text(w, mut t, d, "CAN_RAW", imm(1))
+    }
 
     dict_put_text(w, mut t, d, "AI_PASSIVE", imm(AI_PASSIVE))
     dict_put_text(w, mut t, d, "AI_CANONNAME", imm(AI_CANONNAME))
     dict_put_text(w, mut t, d, "AI_NUMERICHOST", imm(AI_NUMERICHOST))
-    dict_put_text(w, mut t, d, "AI_V4MAPPED", imm(AI_V4MAPPED))
-    dict_put_text(w, mut t, d, "AI_ALL", imm(AI_ALL))
-    dict_put_text(w, mut t, d, "AI_ADDRCONFIG", imm(AI_ADDRCONFIG))
-    dict_put_text(w, mut t, d, "AI_NUMERICSERV", imm(AI_NUMERICSERV))
+    dict_put_text(w, mut t, d, "AI_V4MAPPED", imm(if is_mac { 2048 } else { AI_V4MAPPED }))
+    dict_put_text(w, mut t, d, "AI_ALL", imm(if is_mac { 256 } else { AI_ALL }))
+    dict_put_text(w, mut t, d, "AI_ADDRCONFIG", imm(if is_mac { 1024 } else { AI_ADDRCONFIG }))
+    dict_put_text(w, mut t, d, "AI_NUMERICSERV", imm(if is_mac { 4096 } else { AI_NUMERICSERV }))
 
-    dict_put_text(w, mut t, d, "NI_NUMERICHOST", imm(NI_NUMERICHOST))
-    dict_put_text(w, mut t, d, "NI_NUMERICSERV", imm(NI_NUMERICSERV))
-    dict_put_text(w, mut t, d, "NI_NOFQDN", imm(NI_NOFQDN))
-    dict_put_text(w, mut t, d, "NI_NAMEREQD", imm(NI_NAMEREQD))
+    dict_put_text(w, mut t, d, "NI_NUMERICHOST", imm(if is_mac { 2 } else { NI_NUMERICHOST }))
+    dict_put_text(w, mut t, d, "NI_NUMERICSERV", imm(if is_mac { 8 } else { NI_NUMERICSERV }))
+    dict_put_text(w, mut t, d, "NI_NOFQDN", imm(if is_mac { 1 } else { NI_NOFQDN }))
+    dict_put_text(w, mut t, d, "NI_NAMEREQD", imm(if is_mac { 4 } else { NI_NAMEREQD }))
     dict_put_text(w, mut t, d, "NI_DGRAM", imm(NI_DGRAM))
 
-    dict_put_text(w, mut t, d, "EAI_BADFLAGS", imm(EAI_BADFLAGS))
-    dict_put_text(w, mut t, d, "EAI_NONAME", imm(EAI_NONAME))
-    dict_put_text(w, mut t, d, "EAI_AGAIN", imm(EAI_AGAIN))
-    dict_put_text(w, mut t, d, "EAI_FAIL", imm(EAI_FAIL))
+    dict_put_text(w, mut t, d, "EAI_BADFLAGS", imm(if is_mac { 3 } else { EAI_BADFLAGS }))
+    dict_put_text(w, mut t, d, "EAI_NONAME", imm(if is_mac { 8 } else { EAI_NONAME }))
+    dict_put_text(w, mut t, d, "EAI_AGAIN", imm(if is_mac { 2 } else { EAI_AGAIN }))
+    dict_put_text(w, mut t, d, "EAI_FAIL", imm(if is_mac { 4 } else { EAI_FAIL }))
     dict_put_text(w, mut t, d, "EAI_FAMILY", imm(EAI_FAMILY))
     dict_put_text(w, mut t, d, "EAI_SOCKTYPE", imm(EAI_SOCKTYPE))
     dict_put_text(w, mut t, d, "EAI_SERVICE", imm(EAI_SERVICE))
@@ -455,7 +502,7 @@ pub fn socket_inet_pton_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         return bytes_new(w, mut t, std.sys.Ipv4Addr.octets(ip))
     }
-    if af == AF_INET6 {
+    if af == sock_af_inet6() {
         let ip = try { std.sys.Ipv6Addr.parse(s)? } catch {
             std.Malformed { .. } => fail raise_msg(w, mut t, T_OS_ERROR,
                 "illegal IP address string passed to inet_pton")
@@ -478,7 +525,7 @@ pub fn socket_inet_ntop_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         let ip = std.sys.Ipv4Addr.from_octets([bs[0], bs[1], bs[2], bs[3]])
         return str_new(w, mut t, std.sys.Ipv4Addr.text(ip))
     }
-    if af == AF_INET6 {
+    if af == sock_af_inet6() {
         if bs.len() != 16 {
             fail value_error(w, mut t, "invalid length of packed IP address string")
         }
@@ -599,20 +646,21 @@ pub fn socket_getprotobyname_f(w: World, mut t: Thread, slf: Val, v: Val) -> Val
 
 fn sock_resolve_host_ips(w: World, mut t: Thread, host: str, family: i64,
     flags: i64) -> Vec<std.sys.IpAddr> needs { Sys } fails { PyErr } {
+    let af6 = sock_af_inet6()
     let out: Vec<std.sys.IpAddr> = []
     if host.len() == 0 {
         if (flags & AI_PASSIVE) != 0 {
             if family == AF_UNSPEC || family == AF_INET {
                 out.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED))
             }
-            if family == AF_UNSPEC || family == AF_INET6 {
+            if family == AF_UNSPEC || family == af6 {
                 out.push(std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED))
             }
         } else {
             if family == AF_UNSPEC || family == AF_INET {
                 out.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
             }
-            if family == AF_UNSPEC || family == AF_INET6 {
+            if family == AF_UNSPEC || family == af6 {
                 out.push(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
             }
         }
@@ -624,7 +672,7 @@ fn sock_resolve_host_ips(w: World, mut t: Thread, host: str, family: i64,
     } catch { std.Malformed { .. } => .None }
     match v4_ok {
         .Some(ip4) => {
-            if family == AF_INET6 {
+            if family == af6 {
                 fail sock_gaierror(w, mut t, EAI_NONAME,
                     "Name or service not known")
             }
@@ -655,7 +703,7 @@ fn sock_resolve_host_ips(w: World, mut t: Thread, host: str, family: i64,
         if family == AF_UNSPEC || family == AF_INET {
             out.push(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
         }
-        if family == AF_UNSPEC || family == AF_INET6 {
+        if family == AF_UNSPEC || family == af6 {
             out.push(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
         }
         return out
@@ -680,7 +728,7 @@ fn sock_resolve_host_ips(w: World, mut t: Thread, host: str, family: i64,
             .Some(ip) => {
                 let keep = match ip {
                     .V4(_) => family == AF_UNSPEC || family == AF_INET,
-                    .V6(_) => family == AF_UNSPEC || family == AF_INET6,
+                    .V6(_) => family == AF_UNSPEC || family == af6,
                 }
                 if keep { out.push(ip) }
             },
@@ -751,7 +799,8 @@ pub fn socket_getaddrinfo_f(w: World, mut t: Thread, slf: Val, args: Args)
     let proto: i64 = if args.n >= 5 { as_ssize(w, mut t, arg(w, args, 4), T_OVERFLOW_ERROR)? } else { 0 }
     let flags: i64 = if args.n >= 6 { as_ssize(w, mut t, arg(w, args, 5), T_OVERFLOW_ERROR)? } else { 0 }
 
-    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
+    let af6 = sock_af_inet6()
+    if family != AF_UNSPEC && family != AF_INET && family != af6 {
         fail sock_gaierror(w, mut t, EAI_FAMILY, "ai_family not supported")
     }
     if stype != 0 && stype != SOCK_STREAM && stype != SOCK_DGRAM
@@ -829,7 +878,7 @@ pub fn socket_getaddrinfo_f(w: World, mut t: Thread, slf: Val, args: Args)
                 tuple_put(w, sa, 1, imm(port))
                 tuple_put(w, sa, 2, imm(0))
                 tuple_put(w, sa, 3, imm(0))
-                (AF_INET6, ptr(sa))
+                (af6, ptr(sa))
             },
         }
         defer decref(w, mut t, sa)
@@ -943,7 +992,7 @@ fn sock_parse_ip_addr(w: World, mut t: Thread, family: i64, addr_v: Val)
     if family == AF_INET && n != 2 {
         fail type_error(w, mut t, "AF_INET address must be a 2-tuple")
     }
-    if family == AF_INET6 && (n < 2 || n > 4) {
+    if family == sock_af_inet6() && (n < 2 || n > 4) {
         fail type_error(w, mut t, "AF_INET6 address must be a 2- to 4-tuple")
     }
     let host_v = tuple_get(w, addr_v.bits, 0)
@@ -991,7 +1040,7 @@ fn sock_parse_ip_addr(w: World, mut t: Thread, family: i64, addr_v: Val)
         match parsed {
             .Some(p) => p,
             .None => {
-                let ips = sock_resolve_host_ips(w, mut t, host, AF_INET6, 0)?
+                let ips = sock_resolve_host_ips(w, mut t, host, sock_af_inet6(), 0)?
                 match ips[0] {
                     .V6(p) => p,
                     .V4(_) => std.sys.Ipv6Addr.LOCALHOST,
@@ -1188,7 +1237,7 @@ pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let stype: i64 = if args.n >= 2 { as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)? } else { SOCK_STREAM }
     let proto: i64 = if args.n >= 3 { as_ssize(w, mut t, arg(w, args, 2), T_OVERFLOW_ERROR)? } else { 0 }
     if fam != AF_UNIX {
-        if fam == AF_INET || fam == AF_INET6 {
+        if fam == AF_INET || fam == sock_af_inet6() {
             fail io_os_error_errno(w, mut t, 95, "Operation not supported", NULL)
         }
         fail io_os_error_errno(w, mut t, 97,
@@ -1309,7 +1358,8 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
     let nonblock = (stype & SOCK_NONBLOCK) != 0
 
     if !has_fd {
-    if fam == AF_INET || fam == AF_INET6 {
+    let af6 = sock_af_inet6()
+    if fam == AF_INET || fam == af6 {
         let ipf = if fam == AF_INET { std.sys.IpFamily.V4 }
             else { std.sys.IpFamily.V6 }
         let kind = if base_type == SOCK_DGRAM { std.sys.SockKind.Datagram }
@@ -1371,7 +1421,7 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
                 sock_set_addr_slot(w, mut t, a, SOCK_PADDR, paddr)
             }
         }
-        if fam == AF_INET || fam == AF_INET6 {
+        if fam == AF_INET || fam == sock_af_inet6() {
             let fd = std.os.from_raw(raw)
             let lp: Option<u16> = try { .Some(std.sys.Net.local_port(fd)?) } catch {
                 std.sys.IoError { .. } => .None
@@ -1579,7 +1629,7 @@ fn sock_parse_send_addr(w: World, mut t: Thread, fam: i64, av: Val)
         },
         .V6 { ip, port, scope_id } => {
             for b in std.bytes.of_str(std.sys.Ipv6Addr.text(ip)) { ab.push(b) }
-            (AF_INET6.to_i32(), ab, port.to_i32(), scope_id)
+            (sock_af_inet6().to_i32(), ab, port.to_i32(), scope_id)
         },
     }
 }
@@ -1657,7 +1707,7 @@ pub fn sock_listen_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
     }
     let fam = ld(w, a + SOCK_FAMILY).to_i64()
-    if (fl & SF_BOUND) == 0 && (fam == AF_INET || fam == AF_INET6) {
+    if (fl & SF_BOUND) == 0 && (fam == AF_INET || fam == sock_af_inet6()) {
         let fd = std.os.from_raw(raw)
         let actual_port = try { std.sys.Net.local_port(fd)? } catch {
             std.sys.IoError { .. } => 0u16
@@ -1830,7 +1880,7 @@ fn sock_connect_core(w: World, mut t: Thread, a: u64, addr_v: Val)
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                if code == 110 { fail sock_timeout_err(w, mut t) }
+                if code == 110 || code == 60 { fail sock_timeout_err(w, mut t) }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
@@ -1859,7 +1909,8 @@ pub fn sock_connect_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let rc = sock_connect_core(w, mut t, slf.bits, addr_v)?
     if rc == 115 {
-        fail io_os_error_errno(w, mut t, 115, "Operation now in progress", NULL)
+        let einp = if FcntlHost.is_darwin() != 0 { 36 } else { 115 }
+        fail io_os_error_errno(w, mut t, einp, "Operation now in progress", NULL)
     }
     NONE
 }
@@ -1871,7 +1922,7 @@ pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
         PyErr { .. } => {
             if err_is(w, t, T_TIMEOUT_ERROR) {
                 err_clear(w, mut t)
-                return imm(11) // EAGAIN
+                return imm(if FcntlHost.is_darwin() != 0 { 35 } else { 11 }) // EAGAIN
             }
             if err_is(w, t, T_OS_ERROR) && !err_is(w, t, T_SOCKET_GAIERROR) {
                 let exc = err_take(mut t)
@@ -1885,7 +1936,7 @@ pub fn sock_connect_ex_m(w: World, mut t: Thread, slf: Val, addr_v: Val) -> Val
                     return imm(en)
                 }
                 decref(w, mut t, ev)
-                return imm(111)
+                return imm(if FcntlHost.is_darwin() != 0 { 61 } else { 111 })
             }
             fail PyErr {}
         }
@@ -2275,7 +2326,7 @@ fn sock_peer_from_raw(w: World, mut t: Thread, meta: [i32], raw: [u8]) -> Val
         let host = str_from_utf8(w, mut t, raw)
         return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64())])
     }
-    if f == AF_INET6 {
+    if f == sock_af_inet6() {
         let host = str_from_utf8(w, mut t, raw)
         return tuple_from_owned(w, mut t, [host, imm(meta[1].to_i64()),
             imm(meta[2].to_i64()), imm(meta[3].to_i64())])
@@ -2369,14 +2420,14 @@ pub fn sock_setsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     if have_int {
         let flag_on = ival != 0
         let fl = ld(w, a + SOCK_FLAGS)
-        if level == SOL_SOCKET {
-            if opt == SO_REUSEADDR {
+        if level == sock_sol_socket() {
+            if opt == sock_so_reuseaddr() {
                 fl = if flag_on { fl | SF_REUSEADDR } else { fl & (~SF_REUSEADDR) }
-            } else if opt == SO_REUSEPORT {
+            } else if opt == sock_so_reuseport() {
                 fl = if flag_on { fl | SF_REUSEPORT } else { fl & (~SF_REUSEPORT) }
-            } else if opt == SO_KEEPALIVE {
+            } else if opt == sock_so_keepalive() {
                 fl = if flag_on { fl | SF_KEEPALIVE } else { fl & (~SF_KEEPALIVE) }
-            } else if opt == SO_BROADCAST {
+            } else if opt == sock_so_broadcast() {
                 fl = if flag_on { fl | SF_BROADCAST } else { fl & (~SF_BROADCAST) }
             }
         } else if level == SOL_TCP && opt == TCP_NODELAY {
@@ -2424,7 +2475,7 @@ pub fn sock_getsockopt_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             code.to_i64(), NULL, NULL),
     }
     let iv = out1[0].to_i64()
-    if level == SOL_SOCKET && opt == SO_ERROR {
+    if level == sock_sol_socket() && opt == sock_so_error() {
         let fl = ld(w, a + SOCK_FLAGS)
         if (fl & SF_CONNECTING) != 0 {
             if iv == 0 {

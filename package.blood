@@ -34,9 +34,26 @@ Package {
                 "sqlite3",
                 "ssl",
                 "crypto",
+            ]
+        }
+        linux: Link {
+            libs: [
                 "panelw",
                 "ncursesw",
                 "tinfo",
+            ]
+        }
+        macos: Link {
+            c_flags: [
+                "-I/opt/homebrew/include",
+            ]
+            ld_flags: [
+                "-L/opt/homebrew/lib",
+                "-Wl,-rpath,/opt/homebrew/lib",
+            ]
+            libs: [
+                "panel",
+                "ncurses",
             ]
         }
     }

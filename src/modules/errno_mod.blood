@@ -40,14 +40,32 @@ pub fn errno_modinit(w: World, mut t: Thread, d: u64)
 
     let ec = dict_new(w, mut t)
     errdefer decref(w, mut t, ec)
-    for i in 0..ERRNO_COUNT {
-        let (name, code) = errno_entry(i)
-        let key = intern_new(w, mut t, name)
-        defer decref(w, mut t, key)
-        let val = imm(code)
-        dict_set_str(w, mut t, d, key, val)
-        let prev = dict_setdefault(w, mut t, ec.bits, val, key)?
-        decref(w, mut t, prev)
+    if FcntlHost.is_darwin() != 0 {
+        let cnt = FcntlHost.errno_const_count()
+        let nbuf: [u8; 64] = [0u8; 64]
+        let cbuf: [i32; 1] = [0i32]
+        for idx in 0..cnt {
+            let nlen = FcntlHost.errno_const_get(idx, mut nbuf, mut cbuf)
+            if nlen > 0 {
+                let name = std.text.from_utf8_lossy(nbuf[0..nlen.to_u64()])
+                let key = intern_new(w, mut t, name)
+                defer decref(w, mut t, key)
+                let val = imm(cbuf[0].to_i64())
+                dict_set_str(w, mut t, d, key, val)
+                let prev = dict_setdefault(w, mut t, ec.bits, val, key)?
+                decref(w, mut t, prev)
+            }
+        }
+    } else {
+        for i in 0..ERRNO_COUNT {
+            let (name, code) = errno_entry(i)
+            let key = intern_new(w, mut t, name)
+            defer decref(w, mut t, key)
+            let val = imm(code)
+            dict_set_str(w, mut t, d, key, val)
+            let prev = dict_setdefault(w, mut t, ec.bits, val, key)?
+            decref(w, mut t, prev)
+        }
     }
     dict_put_text(w, mut t, d, "errorcode", ec)
 }

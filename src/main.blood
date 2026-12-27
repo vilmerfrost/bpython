@@ -11,6 +11,7 @@ const CLI_MOD: u8 = 2
 const CLI_STDIN: u8 = 3
 const CLI_VERSION: u8 = 4
 const CLI_HELP: u8 = 5
+const CLI_BTEST_WORKER: u8 = 6
 
 struct CliOpts {
     mode: u8
@@ -169,6 +170,11 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         if a == "-h" || a == "-?" || a == "--help" || a == "--help-env"
             || a == "--help-xoptions" || a == "--help-all" {
             opts.mode = CLI_HELP
+            return (opts, true)
+        }
+        if a == "--btest-worker" {
+            opts.mode = CLI_BTEST_WORKER
+            opts.py_argv.push("")
             return (opts, true)
         }
         if a == "--check-hash-based-pycs" {
@@ -725,6 +731,10 @@ fn read_all_stdin() -> Vec<u8> needs { Sys } {
 fn run_cli_body(w: World, mut t: Thread, opts: CliOpts)
     needs { Sys } fails { PyErr } {
     let opt = opts.optimize.to_i64()
+    if opts.mode == CLI_BTEST_WORKER {
+        run_btest_worker(w, mut t, opt)?
+        return
+    }
     if opts.mode == CLI_CMD {
         if audit_active(w) {
             let cv = str_new(w, mut t, "${opts.target}\n")
@@ -1442,7 +1452,8 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     } else if opts.bytes_warning >= 2 {
         eff_warnopts.push("error::BytesWarning")
     }
-    let first_path = if opts.mode == CLI_CMD || opts.mode == CLI_STDIN {
+    let first_path = if opts.mode == CLI_CMD || opts.mode == CLI_STDIN
+        || opts.mode == CLI_BTEST_WORKER {
         ""
     } else if opts.mode == CLI_MOD {
         path_abs(".")

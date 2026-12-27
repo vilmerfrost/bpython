@@ -330,11 +330,36 @@ fn os_error_fill(w: World, mut t: Thread, slf: Val, args: Args)
     set_slot(w, mut t, slf.bits + EXC_ARGS, tuple)
 }
 
+/// Host-aware OSError subclass lookup (handles Darwin errno values on macOS
+/// while preserving `errno_class` for Linux and pure unit tests).
+pub fn errno_class_host(n: i64) -> u64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 {
+        if n == 35 || n == 37 || n == 36 { return T_BLOCKING_IO_ERROR }
+        if n == 32 || n == 58 { return T_BROKEN_PIPE_ERROR }
+        if n == 13 || n == 1 { return T_PERMISSION_ERROR }
+        return match n {
+            10 => T_CHILD_PROCESS_ERROR,
+            53 => T_CONNECTION_ABORTED_ERROR,
+            61 => T_CONNECTION_REFUSED_ERROR,
+            54 => T_CONNECTION_RESET_ERROR,
+            17 => T_FILE_EXISTS_ERROR,
+            2 => T_FILE_NOT_FOUND_ERROR,
+            21 => T_IS_A_DIRECTORY_ERROR,
+            20 => T_NOT_A_DIRECTORY_ERROR,
+            4 => T_INTERRUPTED_ERROR,
+            3 => T_PROCESS_LOOKUP_ERROR,
+            60 => T_TIMEOUT_ERROR,
+            _ => T_OS_ERROR,
+        }
+    }
+    errno_class(n)
+}
+
 /// The class `OSError(errno, ...)` builds.
-fn os_error_class(w: World, errno: Val) -> u64 {
+fn os_error_class(w: World, errno: Val) -> u64 needs { Sys } {
     if !is_int(w, errno) { return T_OS_ERROR }
     let (n, fits) = int_as_i64(w, errno)
-    if fits { errno_class(n) } else { T_OS_ERROR }
+    if fits { errno_class_host(n) } else { T_OS_ERROR }
 }
 
 // @slot T_OS_ERROR.tp_new

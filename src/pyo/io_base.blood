@@ -68,8 +68,9 @@ pub fn io_tio_detached_err(w: World, mut t: Thread) -> PyErr needs { Sys } {
     value_error(w, mut t, "underlying buffer has been detached")
 }
 
-/// Maps a Blood `std.sys.IoKind` to a Linux errno number.
-pub fn io_kind_errno(kind: std.sys.IoKind) -> i64 {
+/// Maps a Blood `std.sys.IoKind` to a host errno number.
+pub fn io_kind_errno(kind: std.sys.IoKind) -> i64 needs { Sys } {
+    let is_mac = FcntlHost.is_darwin() != 0
     match kind {
         std.sys.IoKind.NotFound => ERRNO_ENOENT,
         std.sys.IoKind.Denied => ERRNO_EACCES,
@@ -78,10 +79,10 @@ pub fn io_kind_errno(kind: std.sys.IoKind) -> i64 {
         std.sys.IoKind.NotDir => ERRNO_ENOTDIR,
         std.sys.IoKind.IsDir => ERRNO_EISDIR,
         std.sys.IoKind.Invalid => 22,
-        std.sys.IoKind.NotEmpty => 39,
-        std.sys.IoKind.TimedOut => ERRNO_ETIMEDOUT,
+        std.sys.IoKind.NotEmpty => if is_mac { 66 } else { 39 },
+        std.sys.IoKind.TimedOut => if is_mac { 60 } else { ERRNO_ETIMEDOUT },
         std.sys.IoKind.BrokenPipe => ERRNO_EPIPE,
-        std.sys.IoKind.WouldBlock => ERRNO_EAGAIN,
+        std.sys.IoKind.WouldBlock => if is_mac { 35 } else { ERRNO_EAGAIN },
         std.sys.IoKind.Other { code } => code.to_i64(),
         std.sys.IoKind.UnexpectedEof => 5,
     }

@@ -173,7 +173,7 @@ fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
         match r {
             Result.Ok(_) => { got = true }
             Result.Err(std.os.Errno { code }) => {
-                if code == 11 { return FALSE } // EAGAIN
+                if code == 11 || code == 35 { return FALSE } // EAGAIN
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
@@ -208,7 +208,7 @@ fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
         match r0 {
             Result.Ok(_) => { got = true }
             Result.Err(std.os.Errno { code }) => {
-                if code != 11 {
+                if code != 11 && code != 35 {
                     fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
                 }
             }
@@ -239,7 +239,7 @@ fn semlock_acquire_impl(w: World, mut t: Thread, a: u64, blocking: bool,
                 match r {
                     Result.Ok(_) => { got = true; break }
                     Result.Err(std.os.Errno { code }) => {
-                        if code == 110 { return FALSE } // ETIMEDOUT
+                        if code == 110 || code == 60 { return FALSE } // ETIMEDOUT
                         if code == 4 {
                             signal_deliver_pending(w, mut t)?
                             continue
@@ -304,13 +304,15 @@ pub fn semlock_release(w: World, mut t: Thread, slf: Val) -> Val
         }
         return NONE
     }
-    let sval: Vec<i32> = [0]
-    let _ = try { PosixExtHost.sem_getvalue(h, mut sval)? } catch {
-        std.os.Errno { code } => fail posix_raise_errno(w, mut t,
-            code.to_i64(), NULL, NULL),
-    }
-    if sval[0].to_i64() >= maxval {
-        fail value_error(w, mut t, "semaphore or lock released too many times")
+    if FcntlHost.is_darwin() == 0 {
+        let sval: Vec<i32> = [0]
+        let _ = try { PosixExtHost.sem_getvalue(h, mut sval)? } catch {
+            std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                code.to_i64(), NULL, NULL),
+        }
+        if sval[0].to_i64() >= maxval {
+            fail value_error(w, mut t, "semaphore or lock released too many times")
+        }
     }
     let _ = try { PosixExtHost.sem_post(h)? } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
@@ -357,9 +359,27 @@ pub fn semlock_is_mine(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_SEMLOCK._is_zero
 pub fn semlock_is_zero(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    let h = ld(w, slf.bits + SL_HANDLE)
+    if FcntlHost.is_darwin() != 0 {
+        let r: Result<i32, std.os.Errno> = try {
+            Result.Ok(PosixExtHost.sem_trywait(h)?)
+        } catch { e => Result.Err(e) }
+        return match r {
+            Result.Ok(_) => {
+                let _ = try { PosixExtHost.sem_post(h)? } catch {
+                    std.os.Errno { code } => fail posix_raise_errno(w, mut t,
+                        code.to_i64(), NULL, NULL),
+                }
+                FALSE
+            }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 35 || code == 11 { TRUE }
+                else { fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL) }
+            }
+        }
+    }
     let sval: Vec<i32> = [0]
-    let _ = try { PosixExtHost.sem_getvalue(ld(w, slf.bits + SL_HANDLE),
-        mut sval)? } catch {
+    let _ = try { PosixExtHost.sem_getvalue(h, mut sval)? } catch {
         std.os.Errno { code } => fail posix_raise_errno(w, mut t,
             code.to_i64(), NULL, NULL),
     }
@@ -369,6 +389,10 @@ pub fn semlock_is_zero(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_SEMLOCK._get_value
 pub fn semlock_get_value(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if FcntlHost.is_darwin() != 0 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "sem_getvalue is not implemented on this platform")
+    }
     let sval: Vec<i32> = [0]
     let _ = try { PosixExtHost.sem_getvalue(ld(w, slf.bits + SL_HANDLE),
         mut sval)? } catch {
@@ -430,13 +454,17 @@ pub fn mp_sem_unlink(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
 
 // @modinit _multiprocessing
 pub fn mp_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
-    let smax = int_from_i64(w, mut t, SL_SEM_VALUE_MAX)
+    let is_mac = FcntlHost.is_darwin() != 0
+    let smax = int_from_i64(w, mut t, if is_mac { 32767 } else { SL_SEM_VALUE_MAX })
     type_dict_set(w, mut t, T_SEMLOCK, S_SEM_VALUE_MAX, smax)
     decref(w, mut t, smax)
     dict_put_text(w, mut t, d, "SemLock", newref(w, t, ptr(T_SEMLOCK)))
     let fl = dict_new(w, mut t)
     dict_put_text(w, mut t, fl.bits, "HAVE_SEM_OPEN", imm(1))
     dict_put_text(w, mut t, fl.bits, "HAVE_SEM_TIMEDWAIT", imm(1))
+    if is_mac {
+        dict_put_text(w, mut t, fl.bits, "HAVE_BROKEN_SEM_GETVALUE", imm(1))
+    }
     dict_put_text(w, mut t, d, "flags", fl)
 }
 

@@ -70,30 +70,36 @@ pub fn mmap_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
     dict_put_text(w, mut t, d, "PROT_READ", imm(MMAP_PROT_READ))
     dict_put_text(w, mut t, d, "PROT_WRITE", imm(MMAP_PROT_WRITE))
     dict_put_text(w, mut t, d, "PROT_EXEC", imm(MMAP_PROT_EXEC))
+    let is_mac = FcntlHost.is_darwin() != 0
     dict_put_text(w, mut t, d, "MAP_SHARED", imm(MMAP_MAP_SHARED))
     dict_put_text(w, mut t, d, "MAP_PRIVATE", imm(MMAP_MAP_PRIVATE))
     dict_put_text(w, mut t, d, "MAP_FIXED", imm(MMAP_MAP_FIXED))
-    dict_put_text(w, mut t, d, "MAP_ANONYMOUS", imm(MMAP_MAP_ANONYMOUS))
-    dict_put_text(w, mut t, d, "MAP_ANON", imm(MMAP_MAP_ANONYMOUS))
-    dict_put_text(w, mut t, d, "MAP_DENYWRITE", imm(MMAP_MAP_DENYWRITE))
-    dict_put_text(w, mut t, d, "MAP_EXECUTABLE", imm(MMAP_MAP_EXECUTABLE))
-    dict_put_text(w, mut t, d, "MAP_POPULATE", imm(MMAP_MAP_POPULATE))
-    dict_put_text(w, mut t, d, "MAP_STACK", imm(MMAP_MAP_STACK))
+    let map_anon = if is_mac { 0x1000 } else { MMAP_MAP_ANONYMOUS }
+    dict_put_text(w, mut t, d, "MAP_ANONYMOUS", imm(map_anon))
+    dict_put_text(w, mut t, d, "MAP_ANON", imm(map_anon))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "MAP_DENYWRITE", imm(MMAP_MAP_DENYWRITE))
+        dict_put_text(w, mut t, d, "MAP_EXECUTABLE", imm(MMAP_MAP_EXECUTABLE))
+        dict_put_text(w, mut t, d, "MAP_POPULATE", imm(MMAP_MAP_POPULATE))
+        dict_put_text(w, mut t, d, "MAP_STACK", imm(MMAP_MAP_STACK))
+    }
     dict_put_text(w, mut t, d, "MADV_NORMAL", imm(MMAP_MADV_NORMAL))
     dict_put_text(w, mut t, d, "MADV_RANDOM", imm(MMAP_MADV_RANDOM))
     dict_put_text(w, mut t, d, "MADV_SEQUENTIAL", imm(MMAP_MADV_SEQUENTIAL))
     dict_put_text(w, mut t, d, "MADV_WILLNEED", imm(MMAP_MADV_WILLNEED))
     dict_put_text(w, mut t, d, "MADV_DONTNEED", imm(MMAP_MADV_DONTNEED))
-    dict_put_text(w, mut t, d, "MADV_FREE", imm(MMAP_MADV_FREE))
-    dict_put_text(w, mut t, d, "MADV_REMOVE", imm(MMAP_MADV_REMOVE))
-    dict_put_text(w, mut t, d, "MADV_DONTFORK", imm(MMAP_MADV_DONTFORK))
-    dict_put_text(w, mut t, d, "MADV_DOFORK", imm(MMAP_MADV_DOFORK))
-    dict_put_text(w, mut t, d, "MADV_MERGEABLE", imm(MMAP_MADV_MERGEABLE))
-    dict_put_text(w, mut t, d, "MADV_UNMERGEABLE", imm(MMAP_MADV_UNMERGEABLE))
-    dict_put_text(w, mut t, d, "MADV_HUGEPAGE", imm(MMAP_MADV_HUGEPAGE))
-    dict_put_text(w, mut t, d, "MADV_NOHUGEPAGE", imm(MMAP_MADV_NOHUGEPAGE))
-    dict_put_text(w, mut t, d, "MADV_DONTDUMP", imm(MMAP_MADV_DONTDUMP))
-    dict_put_text(w, mut t, d, "MADV_DODUMP", imm(MMAP_MADV_DODUMP))
+    dict_put_text(w, mut t, d, "MADV_FREE", imm(if is_mac { 5 } else { MMAP_MADV_FREE }))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "MADV_REMOVE", imm(MMAP_MADV_REMOVE))
+        dict_put_text(w, mut t, d, "MADV_DONTFORK", imm(MMAP_MADV_DONTFORK))
+        dict_put_text(w, mut t, d, "MADV_DOFORK", imm(MMAP_MADV_DOFORK))
+        dict_put_text(w, mut t, d, "MADV_MERGEABLE", imm(MMAP_MADV_MERGEABLE))
+        dict_put_text(w, mut t, d, "MADV_UNMERGEABLE", imm(MMAP_MADV_UNMERGEABLE))
+        dict_put_text(w, mut t, d, "MADV_HUGEPAGE", imm(MMAP_MADV_HUGEPAGE))
+        dict_put_text(w, mut t, d, "MADV_NOHUGEPAGE", imm(MMAP_MADV_NOHUGEPAGE))
+        dict_put_text(w, mut t, d, "MADV_DONTDUMP", imm(MMAP_MADV_DONTDUMP))
+        dict_put_text(w, mut t, d, "MADV_DODUMP", imm(MMAP_MADV_DODUMP))
+    }
 }
 
 // ---- Internal helpers --------------------------------------------------
@@ -330,7 +336,7 @@ pub fn mmap_tp_new(w: World, mut t: Thread, tv: Val, args: Args) -> Val
         }
         let dfd = try {
             FcntlHost.fcntl_int(fileno.to_i32(),
-                FCNTL_F_DUPFD_CLOEXEC.to_i32(), 0i64)?
+                fcntl_f_dupfd_cloexec().to_i32(), 0i64)?
         } catch {
             std.os.Errno { code } => fail posix_raise_errno(w, mut t,
                 code.to_i64(), NULL, NULL),

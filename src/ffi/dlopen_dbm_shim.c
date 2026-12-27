@@ -116,10 +116,16 @@ static const int *p_gdbm_version_number = NULL;
 
 static int bp_gdbm_load_locked(void) {
     static const char *const candidates[] = {
+#ifdef __APPLE__
+        "libgdbm.dylib",
+        "/opt/homebrew/lib/libgdbm.dylib",
+        "/usr/local/lib/libgdbm.dylib",
+#else
         "libgdbm.so.6",
         "libgdbm.so",
         "libgdbm.so.5",
         "libgdbm.so.4",
+#endif
     };
     void *h = NULL;
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
@@ -559,9 +565,15 @@ static fn_dbm_clearerr p_dbm_clearerr = NULL;
 
 static int bp_ndbm_load_locked(void) {
     static const char *const candidates[] = {
+#ifdef __APPLE__
+        "libgdbm_compat.dylib",
+        "/opt/homebrew/lib/libgdbm_compat.dylib",
+        "/usr/local/lib/libgdbm_compat.dylib",
+#else
         "libgdbm_compat.so.4",
         "libgdbm_compat.so",
         "libgdbm_compat.so.3",
+#endif
     };
     void *h = NULL;
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {

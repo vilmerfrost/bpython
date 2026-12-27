@@ -33,7 +33,9 @@ fn sys_implementation(w: World, mut t: Thread, vinfo: Val) -> Val
     sys_put_text(w, mut t, d, "cache_tag", "cpython-312")
     dict_put_text(w, mut t, d, "version", newref(w, t, vinfo))
     dict_put_text(w, mut t, d, "hexversion", imm(SYS_HEXVERSION))
-    let multiarch = if FcntlHost.is_arm64() != 0 {
+    let multiarch = if FcntlHost.is_darwin() != 0 {
+        "darwin"
+    } else if FcntlHost.is_arm64() != 0 {
         "aarch64-linux-gnu"
     } else {
         "x86_64-linux-gnu"
@@ -465,7 +467,8 @@ fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
     dict_put_text(w, mut t, d, "maxsize", maxsize)
     dict_put_text(w, mut t, d, "maxunicode", imm(0x10FFFF))
     sys_put_text(w, mut t, d, "byteorder", "little")
-    sys_put_text(w, mut t, d, "platform", "linux")
+    sys_put_text(w, mut t, d, "platform",
+        if FcntlHost.is_darwin() != 0 { "darwin" } else { "linux" })
     let platlib = if (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) == 0 {
         let ep = world_env_get(w, "PYTHONPLATLIBDIR")
         if ep.len() > 0 { ep } else { "lib" }

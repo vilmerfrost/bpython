@@ -43,6 +43,10 @@ shareable extern service FcntlRaw {
         = "bp_has_thread_as_headroom"
     fn pagesize() -> i64 = "bp_pagesize"
     fn is_arm64() -> i32 = "bp_is_arm64"
+    fn is_darwin() -> i32 = "bp_is_darwin"
+    fn errno_const_count() -> i32 = "bp_errno_const_count"
+    fn errno_const_get(idx: i32, mut nbuf: [u8], mut out_code: [i32]) -> i32
+        = "bp_errno_const_get"
     fn chdir(path: [u8]) -> i32 fails { std.os.Errno } = "bp_chdir"
     fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "bp_fchdir"
     fn setenv(k: [u8], v: [u8]) -> i32 fails { std.os.Errno } = "bp_setenv"
@@ -160,6 +164,9 @@ pub shareable service FcntlHost default FcntlHost.Live {
     fn has_thread_as_headroom(next_live: u64, stack_bytes: u64) -> i32
     fn pagesize() -> i64
     fn is_arm64() -> i32
+    fn is_darwin() -> i32
+    fn errno_const_count() -> i32
+    fn errno_const_get(idx: i32, mut nbuf: [u8], mut out_code: [i32]) -> i32
     fn chdir(path: [u8]) -> i32 fails { std.os.Errno }
     fn fchdir(fd: i32) -> i32 fails { std.os.Errno }
     fn setenv(k: [u8], v: [u8]) -> i32 fails { std.os.Errno }
@@ -319,6 +326,15 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     }
     fn is_arm64() -> i32 {
         FcntlRaw.is_arm64()
+    }
+    fn is_darwin() -> i32 {
+        FcntlRaw.is_darwin()
+    }
+    fn errno_const_count() -> i32 {
+        FcntlRaw.errno_const_count()
+    }
+    fn errno_const_get(idx: i32, mut nbuf: [u8], mut out_code: [i32]) -> i32 {
+        FcntlRaw.errno_const_get(idx, mut nbuf, mut out_code)
     }
     fn chdir(path: [u8]) -> i32 fails { std.os.Errno } {
         FcntlRaw.chdir(path)?
@@ -522,45 +538,90 @@ const FCNTL_FICLONERANGE: i64 = 1075876877
 
 const FCNTL_IOCTL_BUFSZ: u64 = 1024
 
+pub fn fcntl_f_dupfd_cloexec() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 67 } else { FCNTL_F_DUPFD_CLOEXEC }
+}
+
+fn fcntl_f_getlk() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 7 } else { FCNTL_F_GETLK }
+}
+
+fn fcntl_f_setlk() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 8 } else { FCNTL_F_SETLK }
+}
+
+fn fcntl_f_setlkw() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 9 } else { FCNTL_F_SETLKW }
+}
+
+fn fcntl_f_rdlck() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 1 } else { FCNTL_F_RDLCK }
+}
+
+fn fcntl_f_wrlck() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 3 } else { FCNTL_F_WRLCK }
+}
+
+fn fcntl_f_unlck() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 2 } else { FCNTL_F_UNLCK }
+}
+
 // @modinit fcntl
 pub fn fcntl_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } {
+    let is_mac = FcntlHost.is_darwin() != 0
     dict_put_text(w, mut t, d, "F_DUPFD", imm(FCNTL_F_DUPFD))
     dict_put_text(w, mut t, d, "F_GETFD", imm(FCNTL_F_GETFD))
     dict_put_text(w, mut t, d, "F_SETFD", imm(FCNTL_F_SETFD))
     dict_put_text(w, mut t, d, "F_GETFL", imm(FCNTL_F_GETFL))
     dict_put_text(w, mut t, d, "F_SETFL", imm(FCNTL_F_SETFL))
-    dict_put_text(w, mut t, d, "F_GETLK", imm(FCNTL_F_GETLK))
-    dict_put_text(w, mut t, d, "F_SETLK", imm(FCNTL_F_SETLK))
-    dict_put_text(w, mut t, d, "F_SETLKW", imm(FCNTL_F_SETLKW))
-    dict_put_text(w, mut t, d, "F_GETLK64", imm(FCNTL_F_GETLK))
-    dict_put_text(w, mut t, d, "F_SETLK64", imm(FCNTL_F_SETLK))
-    dict_put_text(w, mut t, d, "F_SETLKW64", imm(FCNTL_F_SETLKW))
-    dict_put_text(w, mut t, d, "F_SETOWN", imm(FCNTL_F_SETOWN))
-    dict_put_text(w, mut t, d, "F_GETOWN", imm(FCNTL_F_GETOWN))
-    dict_put_text(w, mut t, d, "F_SETSIG", imm(FCNTL_F_SETSIG))
-    dict_put_text(w, mut t, d, "F_GETSIG", imm(FCNTL_F_GETSIG))
-    dict_put_text(w, mut t, d, "F_OFD_GETLK", imm(FCNTL_F_OFD_GETLK))
-    dict_put_text(w, mut t, d, "F_OFD_SETLK", imm(FCNTL_F_OFD_SETLK))
-    dict_put_text(w, mut t, d, "F_OFD_SETLKW", imm(FCNTL_F_OFD_SETLKW))
-    dict_put_text(w, mut t, d, "F_SETLEASE", imm(FCNTL_F_SETLEASE))
-    dict_put_text(w, mut t, d, "F_GETLEASE", imm(FCNTL_F_GETLEASE))
-    dict_put_text(w, mut t, d, "F_NOTIFY", imm(FCNTL_F_NOTIFY))
-    dict_put_text(w, mut t, d, "F_DUPFD_CLOEXEC", imm(FCNTL_F_DUPFD_CLOEXEC))
-    dict_put_text(w, mut t, d, "F_SETPIPE_SZ", imm(FCNTL_F_SETPIPE_SZ))
-    dict_put_text(w, mut t, d, "F_GETPIPE_SZ", imm(FCNTL_F_GETPIPE_SZ))
-    dict_put_text(w, mut t, d, "F_ADD_SEALS", imm(FCNTL_F_ADD_SEALS))
-    dict_put_text(w, mut t, d, "F_GET_SEALS", imm(FCNTL_F_GET_SEALS))
+    let f_getlk = fcntl_f_getlk()
+    let f_setlk = fcntl_f_setlk()
+    let f_setlkw = fcntl_f_setlkw()
+    dict_put_text(w, mut t, d, "F_GETLK", imm(f_getlk))
+    dict_put_text(w, mut t, d, "F_SETLK", imm(f_setlk))
+    dict_put_text(w, mut t, d, "F_SETLKW", imm(f_setlkw))
+    dict_put_text(w, mut t, d, "F_GETLK64", imm(f_getlk))
+    dict_put_text(w, mut t, d, "F_SETLK64", imm(f_setlk))
+    dict_put_text(w, mut t, d, "F_SETLKW64", imm(f_setlkw))
+    dict_put_text(w, mut t, d, "F_SETOWN", imm(if is_mac { 6 } else { FCNTL_F_SETOWN }))
+    dict_put_text(w, mut t, d, "F_GETOWN", imm(if is_mac { 5 } else { FCNTL_F_GETOWN }))
+    dict_put_text(w, mut t, d, "F_DUPFD_CLOEXEC", imm(fcntl_f_dupfd_cloexec()))
+    if !is_mac {
+        dict_put_text(w, mut t, d, "F_SETSIG", imm(FCNTL_F_SETSIG))
+        dict_put_text(w, mut t, d, "F_GETSIG", imm(FCNTL_F_GETSIG))
+        dict_put_text(w, mut t, d, "F_OFD_GETLK", imm(FCNTL_F_OFD_GETLK))
+        dict_put_text(w, mut t, d, "F_OFD_SETLK", imm(FCNTL_F_OFD_SETLK))
+        dict_put_text(w, mut t, d, "F_OFD_SETLKW", imm(FCNTL_F_OFD_SETLKW))
+        dict_put_text(w, mut t, d, "F_SETLEASE", imm(FCNTL_F_SETLEASE))
+        dict_put_text(w, mut t, d, "F_GETLEASE", imm(FCNTL_F_GETLEASE))
+        dict_put_text(w, mut t, d, "F_NOTIFY", imm(FCNTL_F_NOTIFY))
+        dict_put_text(w, mut t, d, "F_SETPIPE_SZ", imm(FCNTL_F_SETPIPE_SZ))
+        dict_put_text(w, mut t, d, "F_GETPIPE_SZ", imm(FCNTL_F_GETPIPE_SZ))
+        dict_put_text(w, mut t, d, "F_ADD_SEALS", imm(FCNTL_F_ADD_SEALS))
+        dict_put_text(w, mut t, d, "F_GET_SEALS", imm(FCNTL_F_GET_SEALS))
+        dict_put_text(w, mut t, d, "F_SEAL_SEAL", imm(FCNTL_F_SEAL_SEAL))
+        dict_put_text(w, mut t, d, "F_SEAL_SHRINK", imm(FCNTL_F_SEAL_SHRINK))
+        dict_put_text(w, mut t, d, "F_SEAL_GROW", imm(FCNTL_F_SEAL_GROW))
+        dict_put_text(w, mut t, d, "F_SEAL_WRITE", imm(FCNTL_F_SEAL_WRITE))
+        dict_put_text(w, mut t, d, "DN_ACCESS", imm(FCNTL_DN_ACCESS))
+        dict_put_text(w, mut t, d, "DN_MODIFY", imm(FCNTL_DN_MODIFY))
+        dict_put_text(w, mut t, d, "DN_CREATE", imm(FCNTL_DN_CREATE))
+        dict_put_text(w, mut t, d, "DN_DELETE", imm(FCNTL_DN_DELETE))
+        dict_put_text(w, mut t, d, "DN_RENAME", imm(FCNTL_DN_RENAME))
+        dict_put_text(w, mut t, d, "DN_ATTRIB", imm(FCNTL_DN_ATTRIB))
+        let dm = int_from_i64(w, mut t, FCNTL_DN_MULTISHOT)
+        dict_put_text(w, mut t, d, "DN_MULTISHOT", dm)
+        dict_put_text(w, mut t, d, "FASYNC", imm(FCNTL_FASYNC))
+        dict_put_text(w, mut t, d, "FICLONE", imm(FCNTL_FICLONE))
+        dict_put_text(w, mut t, d, "FICLONERANGE", imm(FCNTL_FICLONERANGE))
+    }
     dict_put_text(w, mut t, d, "FD_CLOEXEC", imm(FCNTL_FD_CLOEXEC))
-    dict_put_text(w, mut t, d, "F_RDLCK", imm(FCNTL_F_RDLCK))
-    dict_put_text(w, mut t, d, "F_WRLCK", imm(FCNTL_F_WRLCK))
-    dict_put_text(w, mut t, d, "F_UNLCK", imm(FCNTL_F_UNLCK))
+    dict_put_text(w, mut t, d, "F_RDLCK", imm(fcntl_f_rdlck()))
+    dict_put_text(w, mut t, d, "F_WRLCK", imm(fcntl_f_wrlck()))
+    dict_put_text(w, mut t, d, "F_UNLCK", imm(fcntl_f_unlck()))
     dict_put_text(w, mut t, d, "F_EXLCK", imm(FCNTL_F_EXLCK))
     dict_put_text(w, mut t, d, "F_SHLCK", imm(FCNTL_F_SHLCK))
-    dict_put_text(w, mut t, d, "F_SEAL_SEAL", imm(FCNTL_F_SEAL_SEAL))
-    dict_put_text(w, mut t, d, "F_SEAL_SHRINK", imm(FCNTL_F_SEAL_SHRINK))
-    dict_put_text(w, mut t, d, "F_SEAL_GROW", imm(FCNTL_F_SEAL_GROW))
-    dict_put_text(w, mut t, d, "F_SEAL_WRITE", imm(FCNTL_F_SEAL_WRITE))
     dict_put_text(w, mut t, d, "LOCK_SH", imm(FCNTL_LOCK_SH))
     dict_put_text(w, mut t, d, "LOCK_EX", imm(FCNTL_LOCK_EX))
     dict_put_text(w, mut t, d, "LOCK_NB", imm(FCNTL_LOCK_NB))
@@ -569,17 +630,6 @@ pub fn fcntl_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "LOCK_READ", imm(FCNTL_LOCK_READ))
     dict_put_text(w, mut t, d, "LOCK_WRITE", imm(FCNTL_LOCK_WRITE))
     dict_put_text(w, mut t, d, "LOCK_RW", imm(FCNTL_LOCK_RW))
-    dict_put_text(w, mut t, d, "DN_ACCESS", imm(FCNTL_DN_ACCESS))
-    dict_put_text(w, mut t, d, "DN_MODIFY", imm(FCNTL_DN_MODIFY))
-    dict_put_text(w, mut t, d, "DN_CREATE", imm(FCNTL_DN_CREATE))
-    dict_put_text(w, mut t, d, "DN_DELETE", imm(FCNTL_DN_DELETE))
-    dict_put_text(w, mut t, d, "DN_RENAME", imm(FCNTL_DN_RENAME))
-    dict_put_text(w, mut t, d, "DN_ATTRIB", imm(FCNTL_DN_ATTRIB))
-    let dm = int_from_i64(w, mut t, FCNTL_DN_MULTISHOT)
-    dict_put_text(w, mut t, d, "DN_MULTISHOT", dm)
-    dict_put_text(w, mut t, d, "FASYNC", imm(FCNTL_FASYNC))
-    dict_put_text(w, mut t, d, "FICLONE", imm(FCNTL_FICLONE))
-    dict_put_text(w, mut t, d, "FICLONERANGE", imm(FCNTL_FICLONERANGE))
 }
 
 fn fcntl_as_fd(w: World, mut t: Thread, v: Val) -> i32
@@ -931,18 +981,18 @@ pub fn fcntl_lockf_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let start_i = fcntl_as_c_long(w, mut t, start_v)?
 
     let l_type: i64 = if code == FCNTL_LOCK_UN {
-        FCNTL_F_UNLCK
+        fcntl_f_unlck()
     } else if (code & FCNTL_LOCK_SH) != 0 {
-        FCNTL_F_RDLCK
+        fcntl_f_rdlck()
     } else if (code & FCNTL_LOCK_EX) != 0 {
-        FCNTL_F_WRLCK
+        fcntl_f_wrlck()
     } else {
         fail value_error(w, mut t, "unrecognized lockf argument")
     }
     let fcmd: i32 = if (code & FCNTL_LOCK_NB) != 0 {
-        FCNTL_F_SETLK.to_i32()
+        fcntl_f_setlk().to_i32()
     } else {
-        FCNTL_F_SETLKW.to_i32()
+        fcntl_f_setlkw().to_i32()
     }
 
     if ld_acq(w, G_AUDIT_HOOKS) != 0 {

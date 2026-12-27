@@ -28,7 +28,8 @@ fn res_rusage_type(w: World, mut t: Thread) -> Val needs { Sys } {
 pub fn resource_getrlimit(w: World, mut t: Thread, slf: Val, res_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let res = as_ssize(w, mut t, res_v, T_OVERFLOW_ERROR)?
-    if res < 0 || res >= 16 {
+    let nlim: i64 = if FcntlHost.is_darwin() != 0 { 9 } else { 16 }
+    if res < 0 || res >= nlim {
         fail value_error(w, mut t, "invalid resource specified")
     }
     let out: Vec<i64> = [0, 0]
@@ -48,7 +49,8 @@ pub fn resource_setrlimit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "setrlimit")?
     check_args(w, mut t, args, "setrlimit", 2, 2)?
     let res = as_ssize(w, mut t, arg(w, args, 0), T_OVERFLOW_ERROR)?
-    if res < 0 || res >= 16 {
+    let nlim: i64 = if FcntlHost.is_darwin() != 0 { 9 } else { 16 }
+    if res < 0 || res >= nlim {
         fail value_error(w, mut t, "invalid resource specified")
     }
     let lim = arg(w, args, 1)
@@ -87,7 +89,8 @@ pub fn resource_prlimit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     check_args(w, mut t, args, "prlimit", 2, 3)?
     let pid = mod_as_i32(w, mut t, arg(w, args, 0))?
     let res = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
-    if res < 0 || res >= 16 {
+    let nlim: i64 = if FcntlHost.is_darwin() != 0 { 9 } else { 16 }
+    if res < 0 || res >= nlim {
         fail value_error(w, mut t, "invalid resource specified")
     }
     let has_new: i32 = 0
@@ -169,22 +172,36 @@ pub fn resource_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "RLIM_INFINITY", imm(-1))
     dict_put_text(w, mut t, d, "RUSAGE_SELF", imm(0))
     dict_put_text(w, mut t, d, "RUSAGE_CHILDREN", imm(-1))
-    dict_put_text(w, mut t, d, "RUSAGE_THREAD", imm(1))
-    // Linux RLIMIT_* constants (identical on x86_64 and aarch64)
-    dict_put_text(w, mut t, d, "RLIMIT_CPU", imm(0))
-    dict_put_text(w, mut t, d, "RLIMIT_FSIZE", imm(1))
-    dict_put_text(w, mut t, d, "RLIMIT_DATA", imm(2))
-    dict_put_text(w, mut t, d, "RLIMIT_STACK", imm(3))
-    dict_put_text(w, mut t, d, "RLIMIT_CORE", imm(4))
-    dict_put_text(w, mut t, d, "RLIMIT_RSS", imm(5))
-    dict_put_text(w, mut t, d, "RLIMIT_NPROC", imm(6))
-    dict_put_text(w, mut t, d, "RLIMIT_NOFILE", imm(7))
-    dict_put_text(w, mut t, d, "RLIMIT_MEMLOCK", imm(8))
-    dict_put_text(w, mut t, d, "RLIMIT_AS", imm(9))
-    dict_put_text(w, mut t, d, "RLIMIT_LOCKS", imm(10))
-    dict_put_text(w, mut t, d, "RLIMIT_SIGPENDING", imm(11))
-    dict_put_text(w, mut t, d, "RLIMIT_MSGQUEUE", imm(12))
-    dict_put_text(w, mut t, d, "RLIMIT_NICE", imm(13))
-    dict_put_text(w, mut t, d, "RLIMIT_RTPRIO", imm(14))
-    dict_put_text(w, mut t, d, "RLIMIT_RTTIME", imm(15))
+    if FcntlHost.is_darwin() != 0 {
+        // macOS Darwin RLIMIT_* constants
+        dict_put_text(w, mut t, d, "RLIMIT_CPU", imm(0))
+        dict_put_text(w, mut t, d, "RLIMIT_FSIZE", imm(1))
+        dict_put_text(w, mut t, d, "RLIMIT_DATA", imm(2))
+        dict_put_text(w, mut t, d, "RLIMIT_STACK", imm(3))
+        dict_put_text(w, mut t, d, "RLIMIT_CORE", imm(4))
+        dict_put_text(w, mut t, d, "RLIMIT_AS", imm(5))
+        dict_put_text(w, mut t, d, "RLIMIT_RSS", imm(5))
+        dict_put_text(w, mut t, d, "RLIMIT_MEMLOCK", imm(6))
+        dict_put_text(w, mut t, d, "RLIMIT_NPROC", imm(7))
+        dict_put_text(w, mut t, d, "RLIMIT_NOFILE", imm(8))
+    } else {
+        dict_put_text(w, mut t, d, "RUSAGE_THREAD", imm(1))
+        // Linux RLIMIT_* constants (identical on x86_64 and aarch64)
+        dict_put_text(w, mut t, d, "RLIMIT_CPU", imm(0))
+        dict_put_text(w, mut t, d, "RLIMIT_FSIZE", imm(1))
+        dict_put_text(w, mut t, d, "RLIMIT_DATA", imm(2))
+        dict_put_text(w, mut t, d, "RLIMIT_STACK", imm(3))
+        dict_put_text(w, mut t, d, "RLIMIT_CORE", imm(4))
+        dict_put_text(w, mut t, d, "RLIMIT_RSS", imm(5))
+        dict_put_text(w, mut t, d, "RLIMIT_NPROC", imm(6))
+        dict_put_text(w, mut t, d, "RLIMIT_NOFILE", imm(7))
+        dict_put_text(w, mut t, d, "RLIMIT_MEMLOCK", imm(8))
+        dict_put_text(w, mut t, d, "RLIMIT_AS", imm(9))
+        dict_put_text(w, mut t, d, "RLIMIT_LOCKS", imm(10))
+        dict_put_text(w, mut t, d, "RLIMIT_SIGPENDING", imm(11))
+        dict_put_text(w, mut t, d, "RLIMIT_MSGQUEUE", imm(12))
+        dict_put_text(w, mut t, d, "RLIMIT_NICE", imm(13))
+        dict_put_text(w, mut t, d, "RLIMIT_RTPRIO", imm(14))
+        dict_put_text(w, mut t, d, "RLIMIT_RTTIME", imm(15))
+    }
 }

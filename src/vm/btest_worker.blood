@@ -1,0 +1,483 @@
+/// Persistent JSONL worker mode (`bpython --btest-worker`).
+///
+/// Keeps one warm `bpython` interpreter alive (stdlib bootstrapped once) and
+/// executes test modules streamed over stdin/stdout JSONL with isolated
+/// per-request module namespaces, stdout/stderr capture, and clean state
+/// restoration (`sys.path`, `os.environ`, `os.getcwd()`, `sys.modules`,
+/// `sys.argv`, `warnings.filters`).
+namespace bpython
+
+const BTEST_WORKER_SRC: str = r#"
+import builtins
+import io
+import json
+import linecache
+import os
+import sys
+import time
+import traceback
+import types
+import unittest
+import warnings
+
+_proto_in = sys.stdin
+_proto_out = sys.stdout
+_proto_err = sys.stderr
+
+_stdlib_dir = os.path.dirname(os.path.abspath(os.__file__))
+_stdlib_prefix = _stdlib_dir + os.sep
+_stdlib_test_prefix = os.path.join(_stdlib_dir, "test") + os.sep
+_base_modules = set(sys.modules.keys())
+
+
+class _BtestResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.failure_items = []
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.failure_items.append({
+            "name": test.id(),
+            "traceback": self._exc_info_to_string(err, test),
+        })
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.failure_items.append({
+            "name": test.id(),
+            "traceback": self._exc_info_to_string(err, test),
+        })
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.failure_items.append({
+            "name": test.id(),
+            "traceback": "AssertionError: Unexpected success\n",
+        })
+
+
+def _is_warm_stdlib(mod):
+    if mod is None:
+        return False
+    mf = getattr(mod, "__file__", None)
+    if not isinstance(mf, str) or not mf:
+        return False
+    if mf.startswith(_stdlib_prefix) and not mf.startswith(_stdlib_test_prefix):
+        return True
+    return False
+
+
+def _cleanup_modules(mod_name, pre_keys):
+    sys.modules.pop(mod_name, None)
+    if len(sys.modules) == len(pre_keys):
+        return
+    for name in list(sys.modules.keys()):
+        if name in pre_keys or name in _base_modules:
+            continue
+        mod = sys.modules.get(name)
+        if not _is_warm_stdlib(mod):
+            sys.modules.pop(name, None)
+
+
+def _restore_env(orig_env):
+    env = os.environ
+    for k in list(env.keys()):
+        if k not in orig_env:
+            del env[k]
+    for k, v in orig_env.items():
+        if env.get(k) != v:
+            env[k] = v
+
+
+def _load_isolated_module(filepath, mod_name):
+    with open(filepath, "rb") as fh:
+        raw = fh.read()
+    code = compile(raw, filepath, "exec")
+    mod = types.ModuleType(mod_name)
+    mod.__file__ = filepath
+    mod.__package__ = ""
+    mod.__builtins__ = builtins
+    sys.modules[mod_name] = mod
+    exec(code, mod.__dict__)
+    return mod
+
+
+def _run_unittest_module(mod):
+    loader = unittest.defaultTestLoader
+    suite = loader.loadTestsFromModule(mod)
+    res = _BtestResult()
+    suite.run(res)
+    failed = len(res.failures) + len(res.unexpectedSuccesses)
+    errors = len(res.errors)
+    skipped = len(res.skipped)
+    passed = res.testsRun - failed - errors - skipped
+    if passed < 0:
+        passed = 0
+    return passed, failed, errors, skipped, res.failure_items
+
+
+def _run_pytest_callable(fn, name, failures):
+    try:
+        fn()
+        return 1, 0, 0, 0
+    except unittest.SkipTest:
+        return 0, 0, 0, 1
+    except BaseException as exc:
+        if type(exc).__name__ == "Skipped":
+            return 0, 0, 0, 1
+        if isinstance(exc, AssertionError):
+            failures.append({"name": name, "traceback": traceback.format_exc()})
+            return 0, 1, 0, 0
+        failures.append({"name": name, "traceback": traceback.format_exc()})
+        return 0, 0, 1, 0
+
+
+def _run_pytest_module(mod, mod_name):
+    passed = 0
+    failed = 0
+    errors = 0
+    skipped = 0
+    failures = []
+
+    tc_classes = []
+    plain_classes = []
+    funcs = []
+    for attr_name, obj in list(mod.__dict__.items()):
+        if isinstance(obj, type) and getattr(obj, "__module__", None) == mod_name:
+            if issubclass(obj, unittest.TestCase) and obj is not unittest.TestCase:
+                tc_classes.append(obj)
+            elif attr_name.startswith("Test"):
+                plain_classes.append((attr_name, obj))
+        elif attr_name.startswith("test_") and callable(obj):
+            if getattr(obj, "__module__", None) == mod_name:
+                funcs.append((attr_name, obj))
+
+    if tc_classes:
+        loader = unittest.defaultTestLoader
+        suite = unittest.TestSuite()
+        for cls in tc_classes:
+            suite.addTests(loader.loadTestsFromTestCase(cls))
+        res = _BtestResult()
+        suite.run(res)
+        f_cnt = len(res.failures) + len(res.unexpectedSuccesses)
+        e_cnt = len(res.errors)
+        s_cnt = len(res.skipped)
+        p_cnt = res.testsRun - f_cnt - e_cnt - s_cnt
+        if p_cnt < 0:
+            p_cnt = 0
+        passed += p_cnt
+        failed += f_cnt
+        errors += e_cnt
+        skipped += s_cnt
+        failures.extend(res.failure_items)
+
+    setup_fn = getattr(mod, "setup_function", None)
+    teardown_fn = getattr(mod, "teardown_function", None)
+    for fn_name, fn in funcs:
+        full_name = f"{mod_name}.{fn_name}"
+        try:
+            if callable(setup_fn):
+                setup_fn(fn)
+            p, f, e, s = _run_pytest_callable(fn, full_name, failures)
+            passed += p
+            failed += f
+            errors += e
+            skipped += s
+        except BaseException:
+            errors += 1
+            failures.append({"name": full_name, "traceback": traceback.format_exc()})
+        finally:
+            if callable(teardown_fn):
+                try:
+                    teardown_fn(fn)
+                except BaseException:
+                    errors += 1
+                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
+
+    for cls_name, cls in plain_classes:
+        setup_cls = getattr(cls, "setup_class", None)
+        teardown_cls = getattr(cls, "teardown_class", None)
+        if callable(setup_cls):
+            try:
+                setup_cls()
+            except BaseException:
+                errors += 1
+                failures.append({"name": f"{mod_name}.{cls_name}", "traceback": traceback.format_exc()})
+                continue
+        try:
+            for meth_name in dir(cls):
+                if not meth_name.startswith("test_"):
+                    continue
+                raw_attr = getattr(cls, meth_name, None)
+                if not callable(raw_attr):
+                    continue
+                full_name = f"{mod_name}.{cls_name}.{meth_name}"
+                try:
+                    inst = cls()
+                except BaseException:
+                    errors += 1
+                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
+                    continue
+                sm = getattr(inst, "setup_method", None)
+                tm = getattr(inst, "teardown_method", None)
+                bound = getattr(inst, meth_name)
+                try:
+                    if callable(sm):
+                        sm(bound)
+                    p, f, e, s = _run_pytest_callable(bound, full_name, failures)
+                    passed += p
+                    failed += f
+                    errors += e
+                    skipped += s
+                except BaseException:
+                    errors += 1
+                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
+                finally:
+                    if callable(tm):
+                        try:
+                            tm(bound)
+                        except BaseException:
+                            errors += 1
+                            failures.append({"name": full_name, "traceback": traceback.format_exc()})
+        finally:
+            if callable(teardown_cls):
+                try:
+                    teardown_cls()
+                except BaseException:
+                    errors += 1
+                    failures.append({"name": f"{mod_name}.{cls_name}", "traceback": traceback.format_exc()})
+
+    return passed, failed, errors, skipped, failures
+
+
+def _handle_request(req, seq):
+    req_id = req.get("id", seq)
+    mode = req.get("mode", "unittest")
+    filepath = req.get("file", "")
+    repo = req.get("repo")
+    extra_paths = req.get("sys_path")
+    env_overrides = req.get("env")
+    req_cwd = req.get("cwd")
+
+    orig_path = sys.path[:]
+    orig_env = dict(os.environ)
+    orig_cwd = os.getcwd()
+    orig_argv = sys.argv[:]
+    orig_filters = warnings.filters[:]
+    pre_modules = set(sys.modules.keys())
+
+    cap_out = io.StringIO()
+    cap_err = io.StringIO()
+    passed = 0
+    failed = 0
+    errors = 0
+    skipped = 0
+    failures = []
+
+    if mode == "exec":
+        mod_name = "__main__"
+    else:
+        stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else "test"
+        mod_name = f"_btest_mod_{seq}_{stem}"
+
+    t0 = time.perf_counter()
+    try:
+        new_paths = []
+        if isinstance(extra_paths, list):
+            for p in extra_paths:
+                if isinstance(p, str) and p and p not in new_paths:
+                    new_paths.append(p)
+        if isinstance(repo, str) and repo and repo not in new_paths:
+            new_paths.append(repo)
+        if filepath:
+            fdir = os.path.dirname(os.path.abspath(filepath))
+            if fdir and fdir not in new_paths:
+                new_paths.append(fdir)
+        for p in orig_path:
+            if p not in new_paths:
+                new_paths.append(p)
+        sys.path[:] = new_paths
+
+        if isinstance(env_overrides, dict):
+            for k, v in env_overrides.items():
+                if v is None:
+                    os.environ.pop(str(k), None)
+                else:
+                    os.environ[str(k)] = str(v)
+
+        if isinstance(req_cwd, str) and req_cwd:
+            os.chdir(req_cwd)
+
+        sys.argv[:] = [filepath] if filepath else [""]
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+
+        if not filepath:
+            errors = 1
+            failures.append({
+                "name": "<request>",
+                "traceback": "ValueError: missing 'file' in worker request\n",
+            })
+        elif mode == "exec":
+            try:
+                _load_isolated_module(filepath, "__main__")
+                passed = 1
+            except SystemExit as se:
+                if se.code is None or se.code == 0:
+                    passed = 1
+                else:
+                    failed = 1
+                    failures.append({
+                        "name": filepath,
+                        "traceback": f"SystemExit: {se.code}\n",
+                    })
+            except BaseException:
+                errors = 1
+                failures.append({
+                    "name": filepath,
+                    "traceback": traceback.format_exc(),
+                })
+        elif mode == "pytest":
+            try:
+                mod = _load_isolated_module(filepath, mod_name)
+                passed, failed, errors, skipped, failures = _run_pytest_module(mod, mod_name)
+            except BaseException:
+                errors = 1
+                failures.append({
+                    "name": filepath,
+                    "traceback": traceback.format_exc(),
+                })
+        else:
+            try:
+                mod = _load_isolated_module(filepath, mod_name)
+                passed, failed, errors, skipped, failures = _run_unittest_module(mod)
+            except BaseException:
+                errors = 1
+                failures.append({
+                    "name": filepath,
+                    "traceback": traceback.format_exc(),
+                })
+    finally:
+        sys.stdout = _proto_out
+        sys.stderr = _proto_err
+        try:
+            if os.getcwd() != orig_cwd:
+                os.chdir(orig_cwd)
+        except OSError:
+            pass
+        sys.path[:] = orig_path
+        sys.argv[:] = orig_argv
+        warnings.filters[:] = orig_filters
+        _restore_env(orig_env)
+        _cleanup_modules(mod_name, pre_modules)
+        if filepath:
+            linecache.cache.pop(filepath, None)
+
+    duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    ok = (failed == 0 and errors == 0)
+    return {
+        "id": req_id,
+        "ok": ok,
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "duration_ms": duration_ms,
+        "stdout": cap_out.getvalue(),
+        "stderr": cap_err.getvalue(),
+        "failures": failures,
+    }
+
+
+def _worker_main():
+    seq = 0
+    for raw_line in _proto_in:
+        line = raw_line.strip()
+        if not line:
+            continue
+        seq += 1
+        try:
+            req = json.loads(line)
+        except Exception:
+            resp = {
+                "id": None,
+                "ok": False,
+                "passed": 0,
+                "failed": 0,
+                "errors": 1,
+                "skipped": 0,
+                "duration_ms": 0.0,
+                "stdout": "",
+                "stderr": "",
+                "failures": [{
+                    "name": "<protocol>",
+                    "traceback": traceback.format_exc(),
+                }],
+            }
+            _proto_out.write(json.dumps(resp) + "\n")
+            _proto_out.flush()
+            continue
+
+        if not isinstance(req, dict):
+            resp = {
+                "id": None,
+                "ok": False,
+                "passed": 0,
+                "failed": 0,
+                "errors": 1,
+                "skipped": 0,
+                "duration_ms": 0.0,
+                "stdout": "",
+                "stderr": "",
+                "failures": [{
+                    "name": "<protocol>",
+                    "traceback": "ValueError: request must be a JSON object\n",
+                }],
+            }
+            _proto_out.write(json.dumps(resp) + "\n")
+            _proto_out.flush()
+            continue
+
+        cmd = req.get("cmd")
+        if cmd == "quit":
+            break
+        if cmd == "ping":
+            _proto_out.write(json.dumps({"id": req.get("id", seq), "ok": True, "pong": True}) + "\n")
+            _proto_out.flush()
+            continue
+
+        resp = _handle_request(req, seq)
+        _proto_out.write(json.dumps(resp) + "\n")
+        _proto_out.flush()
+
+
+_worker_main()
+"#
+
+/// Runs the persistent `--btest-worker` JSONL loop on the already-bootstrapped
+/// interpreter runtime.
+pub fn run_btest_worker(w: World, mut t: Thread, opt: i64)
+    needs { Sys } fails { PyErr } {
+    let code = compile_str(w, mut t, BTEST_WORKER_SRC, "<btest-worker>",
+        PARSE_EXEC, 0, opt)?
+    defer decref(w, mut t, code)
+    run_main_code(w, mut t, code, "<btest-worker>", false, MAIN_LDR_BUILTIN)?
+}
+
+test "btest worker cli flag parses cleanly without affecting normal cli" {
+    provide { Sys } {
+        let (w_opts, w_ok) = parse_cli(["--btest-worker"])
+        assert w_ok
+        assert w_opts.mode == CLI_BTEST_WORKER
+        let (c_opts, c_ok) = parse_cli(["-c", "print(1)"])
+        assert c_ok
+        assert c_opts.mode == CLI_CMD
+        let (m_opts, m_ok) = parse_cli(["-m", "unittest"])
+        assert m_ok
+        assert m_opts.mode == CLI_MOD
+        let (f_opts, f_ok) = parse_cli(["script.py"])
+        assert f_ok
+        assert f_opts.mode == CLI_FILE
+    }
+}

@@ -90,14 +90,14 @@ pub fn signal_mod_init(w: World, mut t: Thread, d: u64)
     sig_put_int(w, mut t, d, "ITIMER_VIRTUAL", 1)
     sig_put_int(w, mut t, d, "ITIMER_PROF", 2)
 
+    let is_mac = FcntlHost.is_darwin() != 0
     sig_put_int(w, mut t, d, "SIG_DFL", SIG_DFL_VAL)
     sig_put_int(w, mut t, d, "SIG_IGN", SIG_IGN_VAL)
-    sig_put_int(w, mut t, d, "NSIG", SIG_NSIG)
-    sig_put_int(w, mut t, d, "SIG_BLOCK", 0)
-    sig_put_int(w, mut t, d, "SIG_UNBLOCK", 1)
-    sig_put_int(w, mut t, d, "SIG_SETMASK", 2)
+    sig_put_int(w, mut t, d, "NSIG", if is_mac { 32 } else { SIG_NSIG })
+    sig_put_int(w, mut t, d, "SIG_BLOCK", if is_mac { 1 } else { 0 })
+    sig_put_int(w, mut t, d, "SIG_UNBLOCK", if is_mac { 2 } else { 1 })
+    sig_put_int(w, mut t, d, "SIG_SETMASK", if is_mac { 3 } else { 2 })
 
-    // Linux x86_64 signal numbers.
     sig_put_int(w, mut t, d, "SIGHUP", 1)
     sig_put_int(w, mut t, d, "SIGINT", 2)
     sig_put_int(w, mut t, d, "SIGQUIT", 3)
@@ -105,35 +105,58 @@ pub fn signal_mod_init(w: World, mut t: Thread, d: u64)
     sig_put_int(w, mut t, d, "SIGTRAP", 5)
     sig_put_int(w, mut t, d, "SIGABRT", 6)
     sig_put_int(w, mut t, d, "SIGIOT", 6)
-    sig_put_int(w, mut t, d, "SIGBUS", 7)
     sig_put_int(w, mut t, d, "SIGFPE", 8)
     sig_put_int(w, mut t, d, "SIGKILL", 9)
-    sig_put_int(w, mut t, d, "SIGUSR1", 10)
     sig_put_int(w, mut t, d, "SIGSEGV", 11)
-    sig_put_int(w, mut t, d, "SIGUSR2", 12)
     sig_put_int(w, mut t, d, "SIGPIPE", 13)
     sig_put_int(w, mut t, d, "SIGALRM", 14)
     sig_put_int(w, mut t, d, "SIGTERM", 15)
-    sig_put_int(w, mut t, d, "SIGSTKFLT", 16)
-    sig_put_int(w, mut t, d, "SIGCHLD", 17)
-    sig_put_int(w, mut t, d, "SIGCLD", 17)
-    sig_put_int(w, mut t, d, "SIGCONT", 18)
-    sig_put_int(w, mut t, d, "SIGSTOP", 19)
-    sig_put_int(w, mut t, d, "SIGTSTP", 20)
-    sig_put_int(w, mut t, d, "SIGTTIN", 21)
-    sig_put_int(w, mut t, d, "SIGTTOU", 22)
-    sig_put_int(w, mut t, d, "SIGURG", 23)
-    sig_put_int(w, mut t, d, "SIGXCPU", 24)
-    sig_put_int(w, mut t, d, "SIGXFSZ", 25)
-    sig_put_int(w, mut t, d, "SIGVTALRM", 26)
-    sig_put_int(w, mut t, d, "SIGPROF", 27)
-    sig_put_int(w, mut t, d, "SIGWINCH", 28)
-    sig_put_int(w, mut t, d, "SIGIO", 29)
-    sig_put_int(w, mut t, d, "SIGPOLL", 29)
-    sig_put_int(w, mut t, d, "SIGPWR", 30)
-    sig_put_int(w, mut t, d, "SIGSYS", 31)
-    sig_put_int(w, mut t, d, "SIGRTMIN", 34)
-    sig_put_int(w, mut t, d, "SIGRTMAX", 64)
+    if is_mac {
+        sig_put_int(w, mut t, d, "SIGEMT", 7)
+        sig_put_int(w, mut t, d, "SIGBUS", 10)
+        sig_put_int(w, mut t, d, "SIGSYS", 12)
+        sig_put_int(w, mut t, d, "SIGURG", 16)
+        sig_put_int(w, mut t, d, "SIGSTOP", 17)
+        sig_put_int(w, mut t, d, "SIGTSTP", 18)
+        sig_put_int(w, mut t, d, "SIGCONT", 19)
+        sig_put_int(w, mut t, d, "SIGCHLD", 20)
+        sig_put_int(w, mut t, d, "SIGTTIN", 21)
+        sig_put_int(w, mut t, d, "SIGTTOU", 22)
+        sig_put_int(w, mut t, d, "SIGIO", 23)
+        sig_put_int(w, mut t, d, "SIGXCPU", 24)
+        sig_put_int(w, mut t, d, "SIGXFSZ", 25)
+        sig_put_int(w, mut t, d, "SIGVTALRM", 26)
+        sig_put_int(w, mut t, d, "SIGPROF", 27)
+        sig_put_int(w, mut t, d, "SIGWINCH", 28)
+        sig_put_int(w, mut t, d, "SIGINFO", 29)
+        sig_put_int(w, mut t, d, "SIGUSR1", 30)
+        sig_put_int(w, mut t, d, "SIGUSR2", 31)
+    } else {
+        // Linux x86_64/aarch64 signal numbers.
+        sig_put_int(w, mut t, d, "SIGBUS", 7)
+        sig_put_int(w, mut t, d, "SIGUSR1", 10)
+        sig_put_int(w, mut t, d, "SIGUSR2", 12)
+        sig_put_int(w, mut t, d, "SIGSTKFLT", 16)
+        sig_put_int(w, mut t, d, "SIGCHLD", 17)
+        sig_put_int(w, mut t, d, "SIGCLD", 17)
+        sig_put_int(w, mut t, d, "SIGCONT", 18)
+        sig_put_int(w, mut t, d, "SIGSTOP", 19)
+        sig_put_int(w, mut t, d, "SIGTSTP", 20)
+        sig_put_int(w, mut t, d, "SIGTTIN", 21)
+        sig_put_int(w, mut t, d, "SIGTTOU", 22)
+        sig_put_int(w, mut t, d, "SIGURG", 23)
+        sig_put_int(w, mut t, d, "SIGXCPU", 24)
+        sig_put_int(w, mut t, d, "SIGXFSZ", 25)
+        sig_put_int(w, mut t, d, "SIGVTALRM", 26)
+        sig_put_int(w, mut t, d, "SIGPROF", 27)
+        sig_put_int(w, mut t, d, "SIGWINCH", 28)
+        sig_put_int(w, mut t, d, "SIGIO", 29)
+        sig_put_int(w, mut t, d, "SIGPOLL", 29)
+        sig_put_int(w, mut t, d, "SIGPWR", 30)
+        sig_put_int(w, mut t, d, "SIGSYS", 31)
+        sig_put_int(w, mut t, d, "SIGRTMIN", 34)
+        sig_put_int(w, mut t, d, "SIGRTMAX", 64)
+    }
     let sitp = siginfo_type(w, mut t)
     dict_put_text(w, mut t, d, "struct_siginfo", newref(w, t, sitp))
 }
@@ -417,7 +440,8 @@ pub fn signal_fn_signal(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail type_error(w, mut t,
             "signal handler must be signal.SIG_IGN, signal.SIG_DFL, or a callable object")
     }
-    if sig == SIG_SIGKILL || sig == SIG_SIGSTOP {
+    let sigstop = if FcntlHost.is_darwin() != 0 { 17 } else { SIG_SIGSTOP }
+    if sig == SIG_SIGKILL || sig == sigstop {
         fail posix_raise_errno(w, mut t, 22, NULL, NULL)
     }
     let stored = if has_flag(w, h, TPF_INT) {
@@ -513,8 +537,10 @@ pub fn signal_valid_signals(w: World, mut t: Thread, slf: Val) -> Val
     for i in 1..32i64 {
         set_add(w, mut t, s.bits, imm(i))?
     }
-    for i in 34..SIG_NSIG {
-        set_add(w, mut t, s.bits, imm(i))?
+    if FcntlHost.is_darwin() == 0 {
+        for i in 34..SIG_NSIG {
+            set_add(w, mut t, s.bits, imm(i))?
+        }
     }
     s
 }
