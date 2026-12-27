@@ -13,14 +13,14 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Blood `0.0.25` Hard Laws
 - Pinned toolchain: Blood `0.0.25` (declared in `package.blood`).
-- Keep functions `<= 450` lines and trim unused `needs { ... }` effect rows (prevents cold `--release` OOM).
+- Keep new or edited functions `<= 450` lines with minimal `needs` (legacy functions and `src/gen/` exempt; mechanically enforced in `btest`'s torture suite; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly at the binary entrypoint and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
 
 ## Dogfood Local `bloodtools` (Already on `PATH`)
 - `bbrain index --db /tmp/bpython.bbrain.db --repo . --json` then `bbrain query --db /tmp/bpython.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation
-- `bcomp run -- blood test` to compress verbose test/build output before reading it
-- `bsynth scan --repo . --json` for `< 100 ms` race/lock/crash hazard checks before commit
+- `bcomp run --boundary tool-result -- blood test` to compress verbose test/build output before reading it
+- `bsynth scan --repo . --json` for `~200 ms` (`197 ms` measured on `bpython`) race/lock/crash hazard checks before commit
 - `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
 - `bloodtools doctor` to verify toolchain and installed suite health
 
