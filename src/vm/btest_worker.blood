@@ -23,6 +23,14 @@ import warnings
 _proto_in = sys.stdin
 _proto_out = sys.stdout
 _proto_err = sys.stderr
+if os.environ.get("BTEST_WORKER_DEDICATED_FD") == "1":
+    _pfd = os.dup(1)
+    os.set_inheritable(_pfd, False)
+    _proto_out = os.fdopen(_pfd, "w", buffering=1, encoding="utf-8")
+    _dn_fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(_dn_fd, 1)
+    os.close(_dn_fd)
+_runner_cache = {}
 
 _stdlib_dir = os.path.dirname(os.path.abspath(os.__file__))
 _stdlib_prefix = _stdlib_dir + os.sep
@@ -441,9 +449,50 @@ def _worker_main():
 
         cmd = req.get("cmd")
         if cmd == "quit":
+            for _rmod in list(_runner_cache.values()):
+                _sd = getattr(_rmod, "shutdown", None)
+                if callable(_sd):
+                    try:
+                        _sd()
+                    except BaseException:
+                        pass
             break
         if cmd == "ping":
-            _proto_out.write(json.dumps({"id": req.get("id", seq), "ok": True, "pong": True}) + "\n")
+            _proto_out.write(json.dumps({"id": req.get("id", seq), "ok": True, "pong": True, "runner_hook": True}) + "\n")
+            _proto_out.flush()
+            continue
+
+        runner_name = req.get("runner")
+        if isinstance(runner_name, str) and runner_name:
+            try:
+                rmod = _runner_cache.get(runner_name)
+                if rmod is None:
+                    rpath = req.get("runner_path")
+                    if isinstance(rpath, str) and rpath and rpath not in sys.path:
+                        sys.path.insert(0, rpath)
+                    rmod = __import__(runner_name, fromlist=["handle_request"])
+                    _runner_cache[runner_name] = rmod
+                resp = rmod.handle_request(req, seq)
+            except BaseException:
+                resp = {
+                    "id": req.get("id", seq),
+                    "ok": False,
+                    "passed": 0,
+                    "failed": 0,
+                    "errors": 1,
+                    "skipped": 0,
+                    "duration_ms": 0.0,
+                    "stdout": "",
+                    "stderr": "",
+                    "failures": [{
+                        "name": "<runner>",
+                        "traceback": traceback.format_exc(),
+                    }],
+                }
+            finally:
+                sys.stdout = _proto_out
+                sys.stderr = _proto_err
+            _proto_out.write(json.dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
