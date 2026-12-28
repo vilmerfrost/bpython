@@ -1,0 +1,191 @@
+/// Pure-Blood native JSON engine (`bext_fastjson`) implementing `bext` v1 ABI.
+///
+/// Backed natively by Blood's `std.json` (`Doc` tape parser + `Value` DOM) with
+/// zero CPython C API and zero external C JSON libraries.
+namespace bext_fastjson
+
+const MANIFEST_JSON: str = "{\"name\":\"bext_fastjson\",\"version\":\"0.1.0\",\"rt_prefix\":\"bext_fastjson\",\"doc\":\"Pure-Blood native JSON engine (bext v1 ABI)\",\"functions\":[{\"name\":\"validate\",\"mode\":\"bytes\",\"doc\":\"Validate UTF-8 JSON bytes and return canonical compact JSON bytes.\"},{\"name\":\"minify\",\"mode\":\"bytes\",\"doc\":\"Strip whitespace and validate UTF-8 JSON bytes into compact form.\"},{\"name\":\"extract_field\",\"mode\":\"json\",\"doc\":\"Extract a top-level field from a JSON object string by key.\"},{\"name\":\"parse_roundtrip\",\"mode\":\"bytes\",\"doc\":\"Full std.json DOM decode -> encode roundtrip on UTF-8 JSON bytes.\"},{\"name\":\"trigger_trap\",\"mode\":\"json\",\"doc\":\"Intentionally trigger a Blood trap to verify host trap safety.\"}]}"
+
+fn write_out(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n <= out.len() {
+        for i in 0..n { out[i] = src[i] }
+    }
+    n.to_i64()
+}
+
+fn write_err(msg: str, mut err: [u8]) -> i64 {
+    let bs = std.bytes.of_str(msg)
+    let n = bs.len()
+    let lim = if n < err.len() { n } else { err.len() }
+    for i in 0..lim { err[i] = bs[i] }
+    -(lim.to_i64())
+}
+
+fn eq_bytes(a: [u8], b: str) -> bool {
+    let bs = std.bytes.of_str(b)
+    if a.len() != bs.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != bs[i] { return false }
+    }
+    true
+}
+
+fn b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' || b == '-' { return 62 }
+    if b == '/' || b == '_' { return 63 }
+    -1
+}
+
+fn b64_decode(inp: [u8]) -> Option<Vec<u8>> {
+    if inp.len() == 0 { return .Some([]) }
+    if (inp.len() % 4) != 0 { return .None }
+    let out = Vec.with_capacity<u8>((inp.len() / 4) * 3)
+    let i: u64 = 0
+    while i < inp.len() {
+        let a = b64_val(inp[i])
+        let b = b64_val(inp[i + 1])
+        if a < 0 || b < 0 { return .None }
+        let c_b = inp[i + 2]
+        let d_b = inp[i + 3]
+        if c_b == '=' {
+            if d_b != '=' || i + 4 != inp.len() { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+        } else if d_b == '=' {
+            if i + 4 != inp.len() { return .None }
+            let c = b64_val(c_b)
+            if c < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+        } else {
+            let c = b64_val(c_b)
+            let d = b64_val(d_b)
+            if c < 0 || d < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+            out.push((((c & 3) << 6) | d).to_u8())
+        }
+        i += 4
+    }
+    .Some(out)
+}
+
+fn node_as_bytes(n: std.json.DocNode) -> Option<Vec<u8>> {
+    if n.as_str() is .Some(s) {
+        return .Some(std.bytes.of_str(s))
+    }
+    if n.is_object() && n.len() == 1 {
+        if n.get("__bext_bytes__") is .Some(bn) {
+            if bn.as_str_bytes() is .Some(b64) {
+                return b64_decode(b64)
+            }
+        }
+    }
+    .None
+}
+
+fn do_validate_minify(in_bytes: [u8], mut out: [u8], mut err: [u8]) -> i64 {
+    let doc = try {
+        std.json.Doc.parse_bytes(in_bytes)?
+    } catch {
+        std.json.Bad { .. } => {
+            return write_err("ValueError: invalid JSON input", mut err)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(in_bytes.len())
+    doc.encode_into(mut buf)
+    write_out(buf.view_of(), mut out)
+}
+
+fn do_parse_roundtrip(in_bytes: [u8], mut out: [u8], mut err: [u8]) -> i64 {
+    let val = try {
+        std.json.Value.parse_bytes(in_bytes)?
+    } catch {
+        std.json.Bad { .. } => {
+            return write_err("ValueError: invalid JSON input", mut err)
+        }
+    }
+    let encoded = val.encode()
+    write_out(std.bytes.of_str(encoded).view_of(), mut out)
+}
+
+fn do_extract_field(args_json: [u8], mut out: [u8], mut err: [u8]) -> i64 {
+    let args_doc = try {
+        std.json.Doc.parse_bytes(args_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return write_err("ValueError: malformed args JSON", mut err)
+        }
+    }
+    let root = args_doc.root()
+    if !root.is_array() || root.len() != 2 {
+        return write_err("TypeError: extract_field() expects exactly 2 arguments (json_str, key)", mut err)
+    }
+    let .Some(arg0) = root.at(0) else {
+        return write_err("TypeError: missing json_str argument", mut err)
+    }
+    let .Some(arg1) = root.at(1) else {
+        return write_err("TypeError: missing key argument", mut err)
+    }
+    let .Some(payload) = node_as_bytes(arg0) else {
+        return write_err("TypeError: json_str must be str or bytes", mut err)
+    }
+    let .Some(key) = arg1.as_str() else {
+        return write_err("TypeError: key must be str", mut err)
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(payload.view_of())?
+    } catch {
+        std.json.Bad { .. } => {
+            return write_err("ValueError: invalid JSON input", mut err)
+        }
+    }
+    let droot = doc.root()
+    if !droot.is_object() {
+        return write_err("ValueError: JSON root is not an object", mut err)
+    }
+    let .Some(field) = droot.get(key) else {
+        return write_err("KeyError: $key", mut err)
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    field.encode_into(mut buf)
+    write_out(buf.view_of(), mut out)
+}
+
+@export("bext_abi_version")
+pub fn bext_abi_version() -> u32 {
+    1u32
+}
+
+@export("bext_manifest")
+pub fn bext_manifest(mut out: [u8]) -> i64 {
+    write_out(std.bytes.of_str(MANIFEST_JSON).view_of(), mut out)
+}
+
+@export("bext_call_bytes")
+pub fn bext_call_bytes(fn_name: [u8], in_bytes: [u8], mut out: [u8],
+    mut err: [u8]) -> i64 {
+    if eq_bytes(fn_name, "validate") || eq_bytes(fn_name, "minify") {
+        return do_validate_minify(in_bytes, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "parse_roundtrip") {
+        return do_parse_roundtrip(in_bytes, mut out, mut err)
+    }
+    write_err("ValueError: unknown bytes function in bext_fastjson", mut err)
+}
+
+@export("bext_call")
+pub fn bext_call(fn_name: [u8], args_json: [u8], mut out: [u8],
+    mut err: [u8]) -> i64 {
+    if eq_bytes(fn_name, "extract_field") {
+        return do_extract_field(args_json, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "trigger_trap") {
+        assert false
+        return write_out(std.bytes.of_str("null").view_of(), mut out)
+    }
+    write_err("ValueError: unknown function in bext_fastjson", mut err)
+}

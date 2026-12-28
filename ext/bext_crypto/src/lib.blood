@@ -1,0 +1,638 @@
+/// Pure-Blood native cryptography extension (`bext_crypto`, `bext` v1 ABI).
+///
+/// Implements RFC-exact Fernet (AES-128-CBC + PKCS7 + HMAC-SHA256 + URL-safe
+/// Base64 + 64-bit big-endian timestamp + TTL), SHA-256, and HMAC-SHA256
+/// with ZERO OpenSSL, ZERO Rust, and ZERO CPython C API dependencies.
+namespace bext_crypto
+
+const MANIFEST_JSON: str = "{\"name\":\"bext_crypto\",\"version\":\"0.1.0\",\"rt_prefix\":\"bext_crypto\",\"doc\":\"Pure-Blood native Fernet + SHA-256 + HMAC-SHA256 extension (bext v1 ABI)\",\"functions\":[{\"name\":\"generate_key\",\"mode\":\"json\",\"doc\":\"Generate a fresh 32-byte URL-safe Base64 Fernet key.\"},{\"name\":\"encrypt\",\"mode\":\"json\",\"doc\":\"Encrypt plaintext bytes with a Fernet key.\"},{\"name\":\"encrypt_at_time\",\"mode\":\"json\",\"doc\":\"Encrypt plaintext with a Fernet key at an explicit Unix timestamp (and optional 16-byte IV).\"},{\"name\":\"decrypt\",\"mode\":\"json\",\"doc\":\"Verify and decrypt a Fernet token (optional ttl in seconds).\"},{\"name\":\"decrypt_at_time\",\"mode\":\"json\",\"doc\":\"Verify and decrypt a Fernet token at an explicit ttl and Unix timestamp.\"},{\"name\":\"sha256_hex\",\"mode\":\"json\",\"doc\":\"Compute lowercase hex SHA-256 digest of bytes or str.\"},{\"name\":\"sha256_raw\",\"mode\":\"bytes\",\"doc\":\"Zero-serialization raw 32-byte SHA-256 digest (bytes -> bytes).\"},{\"name\":\"hmac_sha256_hex\",\"mode\":\"json\",\"doc\":\"Compute lowercase hex HMAC-SHA256 digest of (key, data).\"}]}"
+
+// ---- Pure-Blood AES-128 Block Cipher + CBC + PKCS7 ---------------------
+
+const AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8,
+    0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8,
+    0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8,
+    0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8,
+    0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8,
+    0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8,
+    0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8,
+    0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8,
+    0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8,
+    0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8,
+    0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8,
+    0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8,
+    0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8,
+]
+
+const AES_INV_SBOX: [u8; 256] = [
+    0x52u8, 0x09u8, 0x6au8, 0xd5u8, 0x30u8, 0x36u8, 0xa5u8, 0x38u8, 0xbfu8, 0x40u8, 0xa3u8, 0x9eu8, 0x81u8, 0xf3u8, 0xd7u8, 0xfbu8,
+    0x7cu8, 0xe3u8, 0x39u8, 0x82u8, 0x9bu8, 0x2fu8, 0xffu8, 0x87u8, 0x34u8, 0x8eu8, 0x43u8, 0x44u8, 0xc4u8, 0xdeu8, 0xe9u8, 0xcbu8,
+    0x54u8, 0x7bu8, 0x94u8, 0x32u8, 0xa6u8, 0xc2u8, 0x23u8, 0x3du8, 0xeeu8, 0x4cu8, 0x95u8, 0x0bu8, 0x42u8, 0xfau8, 0xc3u8, 0x4eu8,
+    0x08u8, 0x2eu8, 0xa1u8, 0x66u8, 0x28u8, 0xd9u8, 0x24u8, 0xb2u8, 0x76u8, 0x5bu8, 0xa2u8, 0x49u8, 0x6du8, 0x8bu8, 0xd1u8, 0x25u8,
+    0x72u8, 0xf8u8, 0xf6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8, 0xd4u8, 0xa4u8, 0x5cu8, 0xccu8, 0x5du8, 0x65u8, 0xb6u8, 0x92u8,
+    0x6cu8, 0x70u8, 0x48u8, 0x50u8, 0xfdu8, 0xedu8, 0xb9u8, 0xdau8, 0x5eu8, 0x15u8, 0x46u8, 0x57u8, 0xa7u8, 0x8du8, 0x9du8, 0x84u8,
+    0x90u8, 0xd8u8, 0xabu8, 0x00u8, 0x8cu8, 0xbcu8, 0xd3u8, 0x0au8, 0xf7u8, 0xe4u8, 0x58u8, 0x05u8, 0xb8u8, 0xb3u8, 0x45u8, 0x06u8,
+    0xd0u8, 0x2cu8, 0x1eu8, 0x8fu8, 0xcau8, 0x3fu8, 0x0fu8, 0x02u8, 0xc1u8, 0xafu8, 0xbdu8, 0x03u8, 0x01u8, 0x13u8, 0x8au8, 0x6bu8,
+    0x3au8, 0x91u8, 0x11u8, 0x41u8, 0x4fu8, 0x67u8, 0xdcu8, 0xeau8, 0x97u8, 0xf2u8, 0xcfu8, 0xceu8, 0xf0u8, 0xb4u8, 0xe6u8, 0x73u8,
+    0x96u8, 0xacu8, 0x74u8, 0x22u8, 0xe7u8, 0xadu8, 0x35u8, 0x85u8, 0xe2u8, 0xf9u8, 0x37u8, 0xe8u8, 0x1cu8, 0x75u8, 0xdfu8, 0x6eu8,
+    0x47u8, 0xf1u8, 0x1au8, 0x71u8, 0x1du8, 0x29u8, 0xc5u8, 0x89u8, 0x6fu8, 0xb7u8, 0x62u8, 0x0eu8, 0xaau8, 0x18u8, 0xbeu8, 0x1bu8,
+    0xfcu8, 0x56u8, 0x3eu8, 0x4bu8, 0xc6u8, 0xd2u8, 0x79u8, 0x20u8, 0x9au8, 0xdbu8, 0xc0u8, 0xfeu8, 0x78u8, 0xcdu8, 0x5au8, 0xf4u8,
+    0x1fu8, 0xddu8, 0xa8u8, 0x33u8, 0x88u8, 0x07u8, 0xc7u8, 0x31u8, 0xb1u8, 0x12u8, 0x10u8, 0x59u8, 0x27u8, 0x80u8, 0xecu8, 0x5fu8,
+    0x60u8, 0x51u8, 0x7fu8, 0xa9u8, 0x19u8, 0xb5u8, 0x4au8, 0x0du8, 0x2du8, 0xe5u8, 0x7au8, 0x9fu8, 0x93u8, 0xc9u8, 0x9cu8, 0xefu8,
+    0xa0u8, 0xe0u8, 0x3bu8, 0x4du8, 0xaeu8, 0x2au8, 0xf5u8, 0xb0u8, 0xc8u8, 0xebu8, 0xbbu8, 0x3cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+    0x17u8, 0x2bu8, 0x04u8, 0x7eu8, 0xbau8, 0x77u8, 0xd6u8, 0x26u8, 0xe1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0cu8, 0x7du8,
+]
+
+const AES_RCON: [u8; 11] = [
+    0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8,
+]
+
+@inline(always)
+fn gf_xtime(a: u8) -> u8 {
+    let hi = (a & 0x80u8) != 0u8
+    let r = (a << 1u8) & 0xffu8
+    if hi { r ^ 0x1bu8 } else { r }
+}
+
+fn aes128_expand_key(key: [u8]) -> [u8; 176] {
+    let rk: [u8; 176] = [0u8; 176]
+    for i in 0u64..16u64 { rk[i] = key[i] }
+    let rcon_i: u64 = 1
+    let pos: u64 = 16
+    while pos < 176 {
+        let t0 = rk[pos - 4]
+        let t1 = rk[pos - 3]
+        let t2 = rk[pos - 2]
+        let t3 = rk[pos - 1]
+        if (pos % 16) == 0 {
+            let tmp = t0
+            t0 = AES_SBOX[t1.to_u64()] ^ AES_RCON[rcon_i]
+            t1 = AES_SBOX[t2.to_u64()]
+            t2 = AES_SBOX[t3.to_u64()]
+            t3 = AES_SBOX[tmp.to_u64()]
+            rcon_i += 1
+        }
+        rk[pos] = rk[pos - 16] ^ t0
+        rk[pos + 1] = rk[pos - 15] ^ t1
+        rk[pos + 2] = rk[pos - 14] ^ t2
+        rk[pos + 3] = rk[pos - 13] ^ t3
+        pos += 4
+    }
+    rk
+}
+
+@inline(always)
+fn aes128_add_rk(mut st: [u8; 16], rk: [u8; 176], round: u64) {
+    let off = round * 16
+    for i in 0u64..16u64 {
+        st[i] = st[i] ^ rk[off + i]
+    }
+}
+
+fn aes128_encrypt_block(rk: [u8; 176], block: [u8; 16]) -> [u8; 16] {
+    let st = block
+    aes128_add_rk(mut st, rk, 0)
+    for round in 1u64..11u64 {
+        for i in 0u64..16u64 { st[i] = AES_SBOX[st[i].to_u64()] }
+        let t = st[1]; st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = t
+        let t2a = st[2]; let t2b = st[6]; st[2] = st[10]; st[6] = st[14]; st[10] = t2a; st[14] = t2b
+        let t3 = st[15]; st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = t3
+        if round < 10 {
+            for c in 0u64..4u64 {
+                let i = c * 4
+                let s0 = st[i]; let s1 = st[i + 1]; let s2 = st[i + 2]; let s3 = st[i + 3]
+                let x0 = gf_xtime(s0); let x1 = gf_xtime(s1)
+                let x2 = gf_xtime(s2); let x3 = gf_xtime(s3)
+                st[i] = x0 ^ x1 ^ s1 ^ s2 ^ s3
+                st[i + 1] = s0 ^ x1 ^ x2 ^ s2 ^ s3
+                st[i + 2] = s0 ^ s1 ^ x2 ^ x3 ^ s3
+                st[i + 3] = x0 ^ s0 ^ s1 ^ s2 ^ x3
+            }
+        }
+        aes128_add_rk(mut st, rk, round)
+    }
+    st
+}
+
+fn aes128_decrypt_block(rk: [u8; 176], block: [u8; 16]) -> [u8; 16] {
+    let st = block
+    aes128_add_rk(mut st, rk, 10)
+    let r: u64 = 10
+    while r > 0 {
+        let t = st[13]; st[13] = st[9]; st[9] = st[5]; st[5] = st[1]; st[1] = t
+        let t2a = st[2]; let t2b = st[6]; st[2] = st[10]; st[6] = st[14]; st[10] = t2a; st[14] = t2b
+        let t3 = st[3]; st[3] = st[7]; st[7] = st[11]; st[11] = st[15]; st[15] = t3
+        for i in 0u64..16u64 { st[i] = AES_INV_SBOX[st[i].to_u64()] }
+        r -= 1
+        aes128_add_rk(mut st, rk, r)
+        if r > 0 {
+            for c in 0u64..4u64 {
+                let i = c * 4
+                let s0 = st[i]; let s1 = st[i + 1]; let s2 = st[i + 2]; let s3 = st[i + 3]
+                let a2 = gf_xtime(s0); let a4 = gf_xtime(a2); let a8 = gf_xtime(a4)
+                let b2 = gf_xtime(s1); let b4 = gf_xtime(b2); let b8 = gf_xtime(b4)
+                let c2 = gf_xtime(s2); let c4 = gf_xtime(c2); let c8 = gf_xtime(c4)
+                let d2 = gf_xtime(s3); let d4 = gf_xtime(d2); let d8 = gf_xtime(d4)
+                st[i] = (a8 ^ a4 ^ a2) ^ (b8 ^ b2 ^ s1) ^ (c8 ^ c4 ^ s2) ^ (d8 ^ s3)
+                st[i + 1] = (a8 ^ s0) ^ (b8 ^ b4 ^ b2) ^ (c8 ^ c2 ^ s2) ^ (d8 ^ d4 ^ s3)
+                st[i + 2] = (a8 ^ a4 ^ s0) ^ (b8 ^ s1) ^ (c8 ^ c4 ^ c2) ^ (d8 ^ d2 ^ s3)
+                st[i + 3] = (a8 ^ a2 ^ s0) ^ (b8 ^ b4 ^ s1) ^ (c8 ^ s2) ^ (d8 ^ d4 ^ d2)
+            }
+        }
+    }
+    st
+}
+
+fn aes128_cbc_pkcs7_encrypt(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> {
+    let rk = aes128_expand_key(key)
+    let pad_len: u64 = 16 - (plain.len() % 16)
+    let total = plain.len() + pad_len
+    let padded = Vec.with_capacity<u8>(total)
+    for b in plain { padded.push(b) }
+    for _ in 0u64..pad_len { padded.push(pad_len.to_u8()) }
+
+    let out = Vec.with_capacity<u8>(total)
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { prev[i] = iv[i] }
+
+    let off: u64 = 0
+    while off < total {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { blk[i] = padded[off + i] ^ prev[i] }
+        let ct = aes128_encrypt_block(rk, blk)
+        for i in 0u64..16u64 {
+            out.push(ct[i])
+            prev[i] = ct[i]
+        }
+        off += 16
+    }
+    out
+}
+
+fn aes128_cbc_pkcs7_decrypt(key: [u8], iv: [u8], cipher: [u8]) -> Option<Vec<u8>> {
+    if cipher.is_empty() || (cipher.len() % 16) != 0 { return .None }
+    let rk = aes128_expand_key(key)
+    let plain = Vec.with_capacity<u8>(cipher.len())
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { prev[i] = iv[i] }
+
+    let off: u64 = 0
+    while off < cipher.len() {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { blk[i] = cipher[off + i] }
+        let dec = aes128_decrypt_block(rk, blk)
+        for i in 0u64..16u64 {
+            plain.push(dec[i] ^ prev[i])
+            prev[i] = blk[i]
+        }
+        off += 16
+    }
+    let pad = plain[plain.len() - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > plain.len() { return .None }
+    let bad: u8 = 0u8
+    for i in (plain.len() - pad)..plain.len() {
+        bad = bad | (plain[i] ^ pad.to_u8())
+    }
+    if bad != 0u8 { return .None }
+    .Some(plain.slice(0, plain.len() - pad))
+}
+
+// ---- Base64 & Hex Helpers ----------------------------------------------
+
+const B64_STD: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+const B64_URL: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_',
+]
+
+const HEX_CHARS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+fn b64_encode(data: [u8], urlsafe: bool) -> Vec<u8> {
+    let n = data.len()
+    let out = Vec.with_capacity<u8>(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i + 3 <= n {
+        let v: u32 = (data[i].to_u32() << 16)
+            | (data[i + 1].to_u32() << 8)
+            | data[i + 2].to_u32()
+        let c0 = ((v >> 18) & 63).to_u64()
+        let c1 = ((v >> 12) & 63).to_u64()
+        let c2 = ((v >> 6) & 63).to_u64()
+        let c3 = (v & 63).to_u64()
+        if urlsafe {
+            out.push(B64_URL[c0]); out.push(B64_URL[c1])
+            out.push(B64_URL[c2]); out.push(B64_URL[c3])
+        } else {
+            out.push(B64_STD[c0]); out.push(B64_STD[c1])
+            out.push(B64_STD[c2]); out.push(B64_STD[c3])
+        }
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let v: u32 = data[i].to_u32() << 16
+        let c0 = ((v >> 18) & 63).to_u64()
+        let c1 = ((v >> 12) & 63).to_u64()
+        if urlsafe {
+            out.push(B64_URL[c0]); out.push(B64_URL[c1])
+        } else {
+            out.push(B64_STD[c0]); out.push(B64_STD[c1])
+        }
+        out.push('='); out.push('=')
+    } else if rem == 2 {
+        let v: u32 = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        let c0 = ((v >> 18) & 63).to_u64()
+        let c1 = ((v >> 12) & 63).to_u64()
+        let c2 = ((v >> 6) & 63).to_u64()
+        if urlsafe {
+            out.push(B64_URL[c0]); out.push(B64_URL[c1]); out.push(B64_URL[c2])
+        } else {
+            out.push(B64_STD[c0]); out.push(B64_STD[c1]); out.push(B64_STD[c2])
+        }
+        out.push('=')
+    }
+    out
+}
+
+fn b64_val(b: u8, strict_url: bool) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if strict_url {
+        if b == '-' { return 62 }
+        if b == '_' { return 63 }
+        return -1
+    }
+    if b == '+' || b == '-' { return 62 }
+    if b == '/' || b == '_' { return 63 }
+    -1
+}
+
+fn b64_decode(inp: [u8], strict_url: bool) -> Option<Vec<u8>> {
+    if inp.len() == 0 {
+        if strict_url { return .None }
+        return .Some([])
+    }
+    if (inp.len() % 4) != 0 { return .None }
+    let out = Vec.with_capacity<u8>((inp.len() / 4) * 3)
+    let i: u64 = 0
+    while i < inp.len() {
+        let a = b64_val(inp[i], strict_url)
+        let b = b64_val(inp[i + 1], strict_url)
+        if a < 0 || b < 0 { return .None }
+        let c_b = inp[i + 2]
+        let d_b = inp[i + 3]
+        if c_b == '=' {
+            if d_b != '=' || i + 4 != inp.len() { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+        } else if d_b == '=' {
+            if i + 4 != inp.len() { return .None }
+            let c = b64_val(c_b, strict_url)
+            if c < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+        } else {
+            let c = b64_val(c_b, strict_url)
+            let d = b64_val(d_b, strict_url)
+            if c < 0 || d < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+            out.push((((c & 3) << 6) | d).to_u8())
+        }
+        i += 4
+    }
+    .Some(out)
+}
+
+fn to_hex_str(digest: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(digest.len() * 2)
+    for b in digest {
+        out.push_byte(HEX_CHARS[((b >> 4) & 0x0fu8).to_u64()])
+        out.push_byte(HEX_CHARS[(b & 0x0fu8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- RFC-Exact Fernet Core ---------------------------------------------
+
+fn fernet_encrypt_core(raw_key: [u8], data: [u8], ts: u64, iv: [u8]) -> Vec<u8> {
+    let sign_key = raw_key[0..16]
+    let enc_key = raw_key[16..32]
+    let ct = aes128_cbc_pkcs7_encrypt(enc_key, iv, data)
+    let basic = std.bytes.Bytes.with_capacity(1 + 8 + 16 + ct.len() + 32)
+    basic.push_byte(0x80u8)
+    basic.push_u64_be(ts)
+    basic.push_bytes(iv)
+    basic.push_bytes(ct.view_of())
+    let mac = std.crypto.hmac_sha256(sign_key, basic.view_of())
+    for b in mac { basic.push_byte(b) }
+    b64_encode(basic.view_of(), true)
+}
+
+fn fernet_decrypt_core(raw_key: [u8], token_b64: [u8], ttl_opt: Option<i64>,
+    now_ts: u64) -> Option<Vec<u8>> {
+    let raw = b64_decode(token_b64, true)?
+    if raw.len() < 73 { return .None }
+    if raw[0] != 0x80u8 { return .None }
+    let sign_key = raw_key[0..16]
+    let enc_key = raw_key[16..32]
+    let msg_len = raw.len() - 32
+    let expected = std.crypto.hmac_sha256(sign_key, raw.view_of()[0..msg_len])
+    let exp_v = Vec.with_capacity<u8>(32)
+    for b in expected { exp_v.push(b) }
+    if !std.crypto.ct_eq(exp_v.view_of(), raw.view_of()[msg_len..raw.len()]) {
+        return .None
+    }
+    let ts: u64 = 0
+    for i in 1u64..9u64 {
+        ts = (ts << 8u64) | raw[i].to_u64()
+    }
+    if ttl_opt is .Some(ttl) {
+        if ttl < 0 { return .None }
+        let ttl_u = ttl.to_u64()
+        if ts + ttl_u < now_ts { return .None }
+        if now_ts + 60u64 < ts { return .None }
+    }
+    let iv = raw.view_of()[9..25]
+    let ct = raw.view_of()[25..msg_len]
+    aes128_cbc_pkcs7_decrypt(enc_key, iv, ct)
+}
+
+// ---- ABI marshaling helpers --------------------------------------------
+
+fn write_out(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n <= out.len() {
+        for i in 0..n { out[i] = src[i] }
+    }
+    n.to_i64()
+}
+
+fn write_err(msg: str, mut err: [u8]) -> i64 {
+    let bs = std.bytes.of_str(msg)
+    let n = bs.len()
+    let lim = if n < err.len() { n } else { err.len() }
+    for i in 0..lim { err[i] = bs[i] }
+    -(lim.to_i64())
+}
+
+fn write_json_bytes(raw: [u8], mut out: [u8]) -> i64 {
+    let b64 = b64_encode(raw, false)
+    let buf = std.bytes.Bytes.with_capacity(24 + b64.len())
+    buf.push_str("{\"__bext_bytes__\":\"")
+    buf.push_bytes(b64.view_of())
+    buf.push_str("\"}")
+    write_out(buf.view_of(), mut out)
+}
+
+fn write_json_str(s: str, mut out: [u8]) -> i64 {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut buf, s)
+    write_out(buf.view_of(), mut out)
+}
+
+fn eq_bytes(a: [u8], b: str) -> bool {
+    let bs = std.bytes.of_str(b)
+    if a.len() != bs.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != bs[i] { return false }
+    }
+    true
+}
+
+fn node_as_bytes(n: std.json.DocNode) -> Option<Vec<u8>> {
+    if n.as_str() is .Some(s) {
+        return .Some(std.bytes.of_str(s))
+    }
+    if n.is_object() && n.len() == 1 {
+        if n.get("__bext_bytes__") is .Some(bn) {
+            if bn.as_str_bytes() is .Some(b64) {
+                return b64_decode(b64, false)
+            }
+        }
+    }
+    .None
+}
+
+fn os_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { .. } => Vec.filled<u8>(n, 0)
+    }
+}
+
+fn os_unix_time() -> u64 needs { std.sys.Clock } {
+    let w = std.sys.Clock.wall()
+    if w.ns <= 0 { 0u64 } else { (w.ns / 1_000_000_000i64).to_u64() }
+}
+
+fn decode_fernet_key(key_b64: [u8]) -> Option<Vec<u8>> {
+    let raw = b64_decode(key_b64, true)?
+    if raw.len() != 32 { return .None }
+    .Some(raw)
+}
+
+// ---- Dispatchers -------------------------------------------------------
+
+fn handle_encrypt(root: std.json.DocNode, with_time: bool, mut out: [u8],
+    mut err: [u8]) -> i64 needs { std.sys.Random, std.sys.Clock } {
+    let min_args: u64 = if with_time { 3 } else { 2 }
+    let max_args: u64 = if with_time { 4 } else { 2 }
+    if root.len() < min_args || root.len() > max_args {
+        return write_err("TypeError: wrong argument count for encrypt", mut err)
+    }
+    let .Some(a0) = root.at(0) else { return write_err("TypeError: missing key", mut err) }
+    let .Some(a1) = root.at(1) else { return write_err("TypeError: missing data", mut err) }
+    let .Some(key_b64) = node_as_bytes(a0) else {
+        return write_err("TypeError: key must be bytes or str", mut err)
+    }
+    let .Some(data) = node_as_bytes(a1) else {
+        return write_err("TypeError: data must be bytes or str", mut err)
+    }
+    let .Some(raw_key) = decode_fernet_key(key_b64.view_of()) else {
+        return write_err("ValueError: Fernet key must be 32 url-safe base64-encoded bytes", mut err)
+    }
+    let ts: u64 = if with_time {
+        let .Some(a2) = root.at(2) else { return write_err("TypeError: missing timestamp", mut err) }
+        let .Some(tsv) = a2.as_u64() else {
+            return write_err("TypeError: current_time must be a non-negative int", mut err)
+        }
+        tsv
+    } else {
+        os_unix_time()
+    }
+    let iv: Vec<u8> = if with_time && root.len() == 4 {
+        let .Some(a3) = root.at(3) else { return write_err("TypeError: missing iv", mut err) }
+        let .Some(iv_b) = node_as_bytes(a3) else {
+            return write_err("TypeError: iv must be 16 bytes", mut err)
+        }
+        if iv_b.len() != 16 {
+            return write_err("ValueError: iv must be exactly 16 bytes", mut err)
+        }
+        iv_b
+    } else {
+        os_random_bytes(16)
+    }
+    let tok = fernet_encrypt_core(raw_key.view_of(), data.view_of(), ts,
+        iv.view_of())
+    write_json_bytes(tok.view_of(), mut out)
+}
+
+fn handle_decrypt(root: std.json.DocNode, with_time: bool, mut out: [u8],
+    mut err: [u8]) -> i64 needs { std.sys.Clock } {
+    if with_time {
+        if root.len() != 4 {
+            return write_err("TypeError: decrypt_at_time() expects 4 arguments (key, token, ttl, current_time)", mut err)
+        }
+    } else if root.len() < 2 || root.len() > 3 {
+        return write_err("TypeError: decrypt() expects 2 or 3 arguments (key, token[, ttl])", mut err)
+    }
+    let .Some(a0) = root.at(0) else { return write_err("TypeError: missing key", mut err) }
+    let .Some(a1) = root.at(1) else { return write_err("TypeError: missing token", mut err) }
+    let .Some(key_b64) = node_as_bytes(a0) else {
+        return write_err("TypeError: key must be bytes or str", mut err)
+    }
+    let .Some(tok_b64) = node_as_bytes(a1) else {
+        return write_err("TypeError: token must be bytes or str", mut err)
+    }
+    let .Some(raw_key) = decode_fernet_key(key_b64.view_of()) else {
+        return write_err("ValueError: Fernet key must be 32 url-safe base64-encoded bytes", mut err)
+    }
+    let ttl_opt: Option<i64> = if root.len() >= 3 {
+        let .Some(a2) = root.at(2) else { return write_err("TypeError: missing ttl", mut err) }
+        if a2.is_null() {
+            .None
+        } else if a2.as_i64() is .Some(tv) {
+            .Some(tv)
+        } else {
+            return write_err("TypeError: ttl must be int or None", mut err)
+        }
+    } else {
+        .None
+    }
+    let now_ts: u64 = if with_time {
+        let .Some(a3) = root.at(3) else { return write_err("TypeError: missing current_time", mut err) }
+        let .Some(nv) = a3.as_u64() else {
+            return write_err("TypeError: current_time must be a non-negative int", mut err)
+        }
+        nv
+    } else {
+        os_unix_time()
+    }
+    let .Some(pt) = fernet_decrypt_core(raw_key.view_of(), tok_b64.view_of(),
+        ttl_opt, now_ts) else {
+        return write_err("ValueError: InvalidToken: Fernet verification or decryption failed", mut err)
+    }
+    write_json_bytes(pt.view_of(), mut out)
+}
+
+@export("bext_abi_version")
+pub fn bext_abi_version() -> u32 {
+    1u32
+}
+
+@export("bext_manifest")
+pub fn bext_manifest(mut out: [u8]) -> i64 {
+    write_out(std.bytes.of_str(MANIFEST_JSON).view_of(), mut out)
+}
+
+@export("bext_call_bytes")
+pub fn bext_call_bytes(fn_name: [u8], in_bytes: [u8], mut out: [u8],
+    mut err: [u8]) -> i64 {
+    if eq_bytes(fn_name, "sha256_raw") {
+        let d = std.crypto.sha256(in_bytes)
+        let v = Vec.with_capacity<u8>(32)
+        for b in d { v.push(b) }
+        return write_out(v.view_of(), mut out)
+    }
+    write_err("ValueError: unknown bytes function in bext_crypto", mut err)
+}
+
+@export("bext_call")
+pub fn bext_call(fn_name: [u8], args_json: [u8], mut out: [u8],
+    mut err: [u8]) -> i64 {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        bext_call_inner(fn_name, args_json, mut out, mut err)
+    }
+}
+
+fn bext_call_inner(fn_name: [u8], args_json: [u8], mut out: [u8],
+    mut err: [u8]) -> i64 needs { std.sys.Random, std.sys.Clock } {
+    let args_doc = try {
+        std.json.Doc.parse_bytes(args_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return write_err("ValueError: malformed args JSON", mut err)
+        }
+    }
+    let root = args_doc.root()
+    if !root.is_array() {
+        return write_err("TypeError: args must be a JSON array", mut err)
+    }
+    if eq_bytes(fn_name, "generate_key") {
+        if root.len() != 0 {
+            return write_err("TypeError: generate_key() takes no arguments", mut err)
+        }
+        let raw = os_random_bytes(32)
+        let key_b64 = b64_encode(raw.view_of(), true)
+        return write_json_bytes(key_b64.view_of(), mut out)
+    }
+    if eq_bytes(fn_name, "encrypt") {
+        return handle_encrypt(root, false, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "encrypt_at_time") {
+        return handle_encrypt(root, true, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "decrypt") {
+        return handle_decrypt(root, false, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "decrypt_at_time") {
+        return handle_decrypt(root, true, mut out, mut err)
+    }
+    if eq_bytes(fn_name, "sha256_hex") {
+        if root.len() != 1 {
+            return write_err("TypeError: sha256_hex() expects 1 argument", mut err)
+        }
+        let .Some(a0) = root.at(0) else { return write_err("TypeError: missing data", mut err) }
+        let .Some(data) = node_as_bytes(a0) else {
+            return write_err("TypeError: data must be bytes or str", mut err)
+        }
+        let d = std.crypto.sha256(data.view_of())
+        let v = Vec.with_capacity<u8>(32)
+        for b in d { v.push(b) }
+        return write_json_str(to_hex_str(v.view_of()), mut out)
+    }
+    if eq_bytes(fn_name, "hmac_sha256_hex") {
+        if root.len() != 2 {
+            return write_err("TypeError: hmac_sha256_hex() expects 2 arguments (key, data)", mut err)
+        }
+        let .Some(a0) = root.at(0) else { return write_err("TypeError: missing key", mut err) }
+        let .Some(a1) = root.at(1) else { return write_err("TypeError: missing data", mut err) }
+        let .Some(key) = node_as_bytes(a0) else {
+            return write_err("TypeError: key must be bytes or str", mut err)
+        }
+        let .Some(data) = node_as_bytes(a1) else {
+            return write_err("TypeError: data must be bytes or str", mut err)
+        }
+        let d = std.crypto.hmac_sha256(key.view_of(), data.view_of())
+        let v = Vec.with_capacity<u8>(32)
+        for b in d { v.push(b) }
+        return write_json_str(to_hex_str(v.view_of()), mut out)
+    }
+    write_err("ValueError: unknown function in bext_crypto", mut err)
+}

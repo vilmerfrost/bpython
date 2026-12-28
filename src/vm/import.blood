@@ -258,6 +258,9 @@ fn import_run(w: World, mut t: Thread, key: Val, code: Val, d: u64,
 /// Returns the entry in `sys.modules`, which the body may have replaced.
 fn import_exec(w: World, mut t: Thread, key: Val, name: str, found: Found)
     -> Val needs { Sys } fails { PyErr } {
+    if found.kind == FOUND_BEXT {
+        return bext_load_for_import(w, mut t, found.source, name, true)?
+    }
     let m = module_new(w, mut t, key)
     let d = module_dict(w, mut t, m.bits)
     let spec = import_describe(w, mut t, d, key, name, found)
@@ -398,7 +401,20 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     if gcd != 0 {
         let timing = (ld(w, G_CLI_FLAGS) & CLIF_IMPORT_TIME) != 0
         if !timing {
-            return call1(w, mut t, ptr(gcd), key)?
+            let res = try { call1(w, mut t, ptr(gcd), key)? } catch {
+                PyErr { .. } => {
+                    if missing_exactly(w, mut t, key) {
+                        let bpath = bext_find_in_env(w, name)
+                        if bpath.len() > 0 {
+                            err_clear(w, mut t)
+                            return bext_load_for_import(w, mut t, bpath,
+                                name, true)?
+                        }
+                    }
+                    fail PyErr {}
+                }
+            }
+            return res
         }
         if ld(w, G_IMPORT_TIME_HDR) == 0 {
             st(w, G_IMPORT_TIME_HDR, 1)

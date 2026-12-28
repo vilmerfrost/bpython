@@ -7,7 +7,7 @@
 [![CI](https://github.com/jgarzik/bpython/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/bpython/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> Fork of [**jgarzik/bpython**](https://github.com/jgarzik/bpython) originally created by **Jeff Garzik** (MIT License), extended with macOS `arm64` support and persistent `--btest-worker` mode for [bloodtools](https://bloodtools.bloodpkgs.org/).
+> Fork of [**jgarzik/bpython**](https://github.com/jgarzik/bpython) originally created by **Jeff Garzik** (MIT License), extended with macOS `arm64` support, persistent `--btest-worker` mode, and native Blood shared-library extensions (`bext` v1 ABI) for [bloodtools](https://bloodtools.bloodpkgs.org/).
 
 A free-threaded Python 3.12 interpreter written in safe
 [Blood](https://blood-lang.org) (with isolated C11 FFI shims in `src/ffi/`
@@ -157,6 +157,31 @@ Response (one JSON object per line on stdout):
 
 ```json
 {"id": 1, "ok": true, "passed": 4, "failed": 0, "errors": 0, "skipped": 0, "duration_ms": 0.45, "stdout": "", "stderr": "", "failures": []}
+```
+
+### Native Blood Shared-Library Extensions (`bext` v1 ABI)
+
+`bpython` can dynamically load standalone pure-Blood shared libraries
+(`.bext.dylib` on macOS, `.bext.so` on Linux) with **zero CPython C API**
+via `src/ffi/bext_shim.c` and the built-in `_bext` module, seamlessly wired
+into `import <name>` (`sys.path`, `BEXT_PATH`, and `_imp.extension_suffixes()` /
+`_imp.create_dynamic()`).
+
+Each extension package is compiled with `blood build <pkg> --release --emit cdylib --rt-prefix <name>` and exports:
+
+- `bext_abi_version() -> u32` — returns `1`.
+- `bext_manifest(mut out: [u8]) -> i64` — returns a UTF-8 JSON manifest (`name`, `version`, `rt_prefix`, `doc`, and `functions` with `"mode": "json" | "bytes"`).
+- `bext_call(fn_name: [u8], args_json: [u8], mut out: [u8], mut err: [u8]) -> i64` — positional JSON args -> JSON result (with lossless binary `bytes` bridging and auto-growing output buffers).
+- `bext_call_bytes(fn_name: [u8], in_bytes: [u8], mut out: [u8], mut err: [u8]) -> i64` *(optional fast path)* — direct zero-serialization `(ptr, len)` bytes in -> `(ptr, len)` bytes out (~200–250 ns per call).
+
+Blood `cdylib` runtime traps are checked dynamically via `<rt_prefix>_last_trap_code()` / `<rt_prefix>_last_trap_msg()` and converted cleanly into Python `RuntimeError` without crashing the interpreter. Distinct `--rt-prefix` symbols allow loading multiple extensions simultaneously in one process with zero symbol collisions and full free-threaded concurrency.
+
+Build and test the two included reference extensions (`ext/bext_fastjson` and `ext/bext_crypto`):
+
+```sh
+./ext/build_exts.sh                        # builds ext/bext_fastjson.bext.{dylib,so} & ext/bext_crypto.bext.{dylib,so}
+./bpython tests/test_bext.py               # E2E tests (dual load, >64 KB growth, RFC Fernet, trap safety, threads)
+BEXT_PATH=./ext ./bpython -c "import bext_fastjson, bext_crypto; print(bext_fastjson.minify(b' { \"ok\": true } '))"
 ```
 
 ### Upstream attribution & license

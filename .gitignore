@@ -8,3 +8,6 @@ __pycache__/
 *.orig
 *.rej
 *~
+*.bext.dylib
+*.bext.so
+ext/*/.blood/

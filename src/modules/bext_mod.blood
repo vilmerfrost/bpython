@@ -1,0 +1,744 @@
+/// Native `_bext` module and host loader for Blood Native Shared-Library
+/// Extensions (`bext` v1 ABI: `.bext.dylib` on macOS, `.bext.so` on Linux).
+namespace bpython
+
+shareable extern service BextRaw {
+    fn suffix(mut dst: [u8]) -> u64 = "bp_bext_suffix"
+    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64
+        = "bp_bext_open"
+    fn close(hid: u64) -> i32 = "bp_bext_close"
+    fn manifest_len(hid: u64) -> u64 = "bp_bext_manifest_len"
+    fn manifest_copy(hid: u64, mut dst: [u8]) = "bp_bext_manifest_copy"
+    fn has_bytes(hid: u64) -> i32 = "bp_bext_has_bytes"
+    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64 = "bp_bext_call_json"
+    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64 = "bp_bext_call_bytes"
+    fn buf_take(bid: u64, mut dst: [u8]) = "bp_bext_buf_take"
+    fn buf_drop(bid: u64) = "bp_bext_buf_drop"
+    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64
+        = "bp_bext_loaded_json"
+}
+
+pub shareable service BextHost default BextHost.Live {
+    fn suffix(mut dst: [u8]) -> u64
+    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64
+    fn close(hid: u64) -> i32
+    fn manifest_len(hid: u64) -> u64
+    fn manifest_copy(hid: u64, mut dst: [u8])
+    fn has_bytes(hid: u64) -> i32
+    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64
+    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64
+    fn buf_take(bid: u64, mut dst: [u8])
+    fn buf_drop(bid: u64)
+    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64
+}
+
+pub layer BextHost.Live: BextHost needs { BextRaw } {
+    fn suffix(mut dst: [u8]) -> u64 { BextRaw.suffix(mut dst) }
+    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64 {
+        BextRaw.open(path, mut err_buf, mut err_len)
+    }
+    fn close(hid: u64) -> i32 { BextRaw.close(hid) }
+    fn manifest_len(hid: u64) -> u64 { BextRaw.manifest_len(hid) }
+    fn manifest_copy(hid: u64, mut dst: [u8]) {
+        BextRaw.manifest_copy(hid, mut dst)
+    }
+    fn has_bytes(hid: u64) -> i32 { BextRaw.has_bytes(hid) }
+    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64 {
+        BextRaw.call_json(hid, fn_name, args_json, mut small_out, mut big_id,
+            mut err_buf, mut err_len, mut is_trap)
+    }
+    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
+        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
+        mut err_len: i32, mut is_trap: i32) -> i64 {
+        BextRaw.call_bytes(hid, fn_name, in_bytes, mut small_out, mut big_id,
+            mut err_buf, mut err_len, mut is_trap)
+    }
+    fn buf_take(bid: u64, mut dst: [u8]) { BextRaw.buf_take(bid, mut dst) }
+    fn buf_drop(bid: u64) { BextRaw.buf_drop(bid) }
+    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64 {
+        BextRaw.loaded_json(mut small_out, mut big_id)
+    }
+}
+
+const BEXT_MODE_JSON: u64 = 0
+const BEXT_MODE_BYTES: u64 = 1
+
+const BEXT_FN_HANDLE: u64 = 3
+const BEXT_FN_MODE: u64 = 4
+const BEXT_FN_NAME: u64 = 5
+const BEXT_FN_DOC: u64 = 6
+const BEXT_FN_MOD: u64 = 7
+const BEXT_FN_WORDS: u64 = 8
+
+const BEXT_JSON_MAX_DEPTH: u64 = 128
+
+// @setup
+pub fn bext_mod_setup(w: World) {
+    type_spec(w, T_BEXT_FUNC, BEXT_FN_WORDS, PRE_GC, TPF_DOTTED)
+}
+
+// @modinit _bext
+pub fn bext_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+    dict_put_text(w, mut t, d, "ABI_VERSION", imm(1))
+    let suf = str_new(w, mut t, bext_suffix_str())
+    dict_put_text(w, mut t, d, "SUFFIX", suf)
+}
+
+/// Platform suffix for native Blood extensions (`.bext.dylib` or `.bext.so`).
+pub fn bext_suffix_str() -> str needs { Sys } {
+    let buf: [u8; 32] = [0u8; 32]
+    let n = BextHost.suffix(mut buf)
+    let lim = if n > 32 { 32 } else { n }
+    std.text.from_utf8_lossy(buf[0..lim])
+}
+
+/// Looks for `dir/<name><bext_suffix>` on disk. Returns "" when absent.
+pub fn bext_find_in_dir(dir: str, name: str) -> str needs { Sys } {
+    let suf = bext_suffix_str()
+    let cand = path_join(dir, "$name$suf")
+    if path_exists(cand) { return cand }
+    ""
+}
+
+/// Searches `BEXT_PATH` (colon-separated directories) for `<name><bext_suffix>`.
+pub fn bext_find_in_env(w: World, name: str) -> str needs { Sys } {
+    if name.len() == 0 || name.contains(".") || name.contains("/") {
+        return ""
+    }
+    let raw = world_env_get(w, "BEXT_PATH")
+    if raw.len() == 0 { return "" }
+    for part in raw.split(":") {
+        if part.len() == 0 { continue }
+        let dir = path_abs(part)
+        let hit = bext_find_in_dir(dir, name)
+        if hit.len() > 0 { return hit }
+    }
+    ""
+}
+
+// ---- base64 helpers for tagged binary bytes in JSON mode ---------------
+
+const BEXT_B64_CHARS: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+fn bext_b64_push(data: [u8], mut out: std.bytes.Bytes) {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 3 <= n {
+        let v: u32 = (data[i].to_u32() << 16)
+            | (data[i + 1].to_u32() << 8)
+            | data[i + 2].to_u32()
+        out.push_byte(BEXT_B64_CHARS[((v >> 18) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[((v >> 12) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[((v >> 6) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[(v & 63).to_u64()])
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let v: u32 = data[i].to_u32() << 16
+        out.push_byte(BEXT_B64_CHARS[((v >> 18) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[((v >> 12) & 63).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let v: u32 = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        out.push_byte(BEXT_B64_CHARS[((v >> 18) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[((v >> 12) & 63).to_u64()])
+        out.push_byte(BEXT_B64_CHARS[((v >> 6) & 63).to_u64()])
+        out.push_byte('=')
+    }
+}
+
+fn bext_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '+' || b == '-' { return 62 }
+    if b == '/' || b == '_' { return 63 }
+    -1
+}
+
+fn bext_b64_decode(inp: [u8]) -> Option<Vec<u8>> {
+    if inp.len() == 0 { return .Some([]) }
+    if (inp.len() % 4) != 0 { return .None }
+    let out = Vec.with_capacity<u8>((inp.len() / 4) * 3)
+    let i: u64 = 0
+    while i < inp.len() {
+        let a = bext_b64_val(inp[i])
+        let b = bext_b64_val(inp[i + 1])
+        if a < 0 || b < 0 { return .None }
+        let c_b = inp[i + 2]
+        let d_b = inp[i + 3]
+        if c_b == '=' {
+            if d_b != '=' || i + 4 != inp.len() { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+        } else if d_b == '=' {
+            if i + 4 != inp.len() { return .None }
+            let c = bext_b64_val(c_b)
+            if c < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+        } else {
+            let c = bext_b64_val(c_b)
+            let d = bext_b64_val(d_b)
+            if c < 0 || d < 0 { return .None }
+            out.push(((a << 2) | (b >> 4)).to_u8())
+            out.push((((b & 15) << 4) | (c >> 2)).to_u8())
+            out.push((((c & 3) << 6) | d).to_u8())
+        }
+        i += 4
+    }
+    .Some(out)
+}
+
+// ---- Python <-> JSON marshaling for `mode: "json"` ---------------------
+
+fn bext_py_to_json(w: World, mut t: Thread, v: Val,
+    mut out: std.bytes.Bytes, depth: u64) needs { Sys } fails { PyErr } {
+    if depth >= BEXT_JSON_MAX_DEPTH {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded marshaling bext argument")
+    }
+    if v.bits == NONE.bits { out.push_str("null"); return }
+    if v.bits == TRUE.bits { out.push_str("true"); return }
+    if v.bits == FALSE.bits { out.push_str("false"); return }
+    if is_str(w, v) {
+        std.json.push_str(mut out, str_text(w, v.bits))
+        return
+    }
+    if is_int(w, v) {
+        let s = int_repr(w, mut t, v)?
+        defer decref(w, mut t, s)
+        out.push_str(str_text(w, s.bits))
+        return
+    }
+    if has_flag(w, v, TPF_FLOAT) {
+        let fv = float_val(w, v)
+        if fv != fv || fv == 1.0 / 0.0 || fv == -1.0 / 0.0 {
+            fail value_error(w, mut t,
+                "Out of range float values are not JSON compliant")
+        }
+        let s = obj_repr(w, mut t, v)?
+        defer decref(w, mut t, s)
+        out.push_str(str_text(w, s.bits))
+        return
+    }
+    if has_flag(w, v, TPF_BYTES) || is_exact(w, v, T_BYTEARRAY)
+        || is_exact(w, v, T_MEMORYVIEW) {
+        let raw = bytes_like_vec(w, mut t, v)?
+        out.push_str("{\"__bext_bytes__\":\"")
+        bext_b64_push(raw.view_of(), mut out)
+        out.push_str("\"}")
+        return
+    }
+    if has_flag(w, v, TPF_LIST) || has_flag(w, v, TPF_TUPLE) {
+        let is_lst = has_flag(w, v, TPF_LIST)
+        let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
+        out.push_byte('[')
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let elem = if is_lst {
+                list_item(w, mut t, v, i.to_i64())?
+            } else {
+                newref(w, t, tuple_get(w, v.bits, i))
+            }
+            defer decref(w, mut t, elem)
+            bext_py_to_json(w, mut t, elem, mut out, depth + 1)?
+        }
+        out.push_byte(']')
+        return
+    }
+    if has_flag(w, v, TPF_DICT) {
+        out.push_byte('{')
+        let items = list_new(w, mut t)
+        defer decref(w, mut t, items)
+        let lk = obj_lock(w, mut t, v.bits)
+        let p: u64 = 0
+        loop {
+            let (e, np) = dict_next(w, v.bits, p)
+            if e == 0 { break }
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, newref(w, t, ldv(w, e + E_KEY)))
+            tuple_put(w, tup, 1, newref(w, t, ldv(w, e + E_VALUE)))
+            list_push(w, mut t, items.bits, ptr(tup))
+            p = np
+        }
+        obj_unlock(w, mut t, v.bits, lk)
+        let n = list_len(w, items.bits)
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let pair = list_get(w, items.bits, i)
+            let kv = tuple_get(w, pair.bits, 0)
+            let vv = tuple_get(w, pair.bits, 1)
+            if !is_str(w, kv) {
+                fail type_error(w, mut t,
+                    "bext JSON dict keys must be str, not ${tname(w, kv)}")
+            }
+            std.json.push_str(mut out, str_text(w, kv.bits))
+            out.push_byte(':')
+            bext_py_to_json(w, mut t, vv, mut out, depth + 1)?
+        }
+        out.push_byte('}')
+        return
+    }
+    fail type_error(w, mut t,
+        "Object of type ${tname(w, v)} is not bext JSON serializable")
+}
+
+fn bext_doc_to_py(w: World, mut t: Thread, node: std.json.DocNode,
+    depth: u64) -> Val needs { Sys } fails { PyErr } {
+    if depth >= BEXT_JSON_MAX_DEPTH {
+        fail raise_msg(w, mut t, T_RECURSION_ERROR,
+            "maximum recursion depth exceeded decoding bext result")
+    }
+    match node.kind() {
+        std.json.Kind.Null => NONE,
+        std.json.Kind.Bool => bool_val(node.as_bool() ?? false),
+        std.json.Kind.Number => {
+            let raw = node.raw_bytes()
+            let is_float = for b in raw {
+                if b == '.' || b == 'e' || b == 'E' { break true }
+            } else { false }
+            if !is_float {
+                if node.as_i64() is .Some(iv) {
+                    return int_from_i64(w, mut t, iv)
+                }
+                if node.as_u64() is .Some(uv) {
+                    return int_from_u64(w, mut t, uv)
+                }
+            }
+            float_new(w, mut t, node.as_f64() ?? 0.0)
+        }
+        std.json.Kind.Str => str_new(w, mut t, node.as_str() ?? ""),
+        std.json.Kind.Array => {
+            let lst = list_new(w, mut t)
+            errdefer decref(w, mut t, lst)
+            let it = node.elems()
+            loop {
+                let .Some(el) = it.next(node) else { break }
+                let pv = bext_doc_to_py(w, mut t, el, depth + 1)?
+                list_push(w, mut t, lst.bits, pv)
+            }
+            lst
+        }
+        std.json.Kind.Object => {
+            if node.len() == 1 {
+                if node.get("__bext_bytes__") is .Some(bn) {
+                    if bn.as_str_bytes() is .Some(b64) {
+                        if bext_b64_decode(b64) is .Some(raw) {
+                            return bytes_new(w, mut t, raw.view_of())
+                        }
+                    }
+                }
+            }
+            let d = dict_new(w, mut t)
+            errdefer decref(w, mut t, d)
+            let it = node.fields()
+            loop {
+                let .Some(f) = it.next(node) else { break }
+                let kv = str_new(w, mut t, f.key_str())
+                let vv = try {
+                    bext_doc_to_py(w, mut t, f.value, depth + 1)?
+                } catch {
+                    PyErr { .. } => {
+                        decref(w, mut t, kv)
+                        fail PyErr {}
+                    }
+                }
+                dict_set_str(w, mut t, d.bits, kv, vv)
+                decref(w, mut t, kv)
+                decref(w, mut t, vv)
+            }
+            d
+        }
+    }
+}
+
+// ---- Error mapping & output extraction ---------------------------------
+
+fn bext_raise_err(w: World, mut t: Thread, err_buf: [u8], elen: i32,
+    is_trap: i32) -> PyErr needs { Sys } {
+    let lim = if elen <= 0 { 0u64 } else {
+        let eu = elen.to_u64()
+        if eu > err_buf.len() { err_buf.len() } else { eu }
+    }
+    let msg = if lim == 0 {
+        if is_trap != 0 { "Blood extension trap" } else { "bext error" }
+    } else {
+        std.text.from_utf8_lossy(err_buf[0..lim])
+    }
+    if is_trap != 0 {
+        return runtime_error(w, mut t, msg)
+    }
+    if msg.starts_with("ValueError: ") {
+        return value_error(w, mut t, "${msg[12..]}")
+    }
+    if msg.starts_with("TypeError: ") {
+        return type_error(w, mut t, "${msg[11..]}")
+    }
+    if msg.starts_with("KeyError: ") {
+        let kv = str_new(w, mut t, "${msg[10..]}")
+        defer decref(w, mut t, kv)
+        return key_error(w, mut t, kv)
+    }
+    if msg.starts_with("IndexError: ") {
+        return raise_msg(w, mut t, T_INDEX_ERROR, "${msg[12..]}")
+    }
+    if msg.starts_with("OverflowError: ") {
+        return overflow_error(w, mut t, "${msg[15..]}")
+    }
+    runtime_error(w, mut t, msg)
+}
+
+fn bext_take_result_bytes(small: [u8], n: u64, big_id: u64) -> Vec<u8>
+    needs { Sys } {
+    if n == 0 {
+        if big_id != 0 { BextHost.buf_drop(big_id) }
+        return []
+    }
+    if big_id == 0 {
+        let out = Vec.with_capacity<u8>(n)
+        for i in 0..n { out.push(small[i]) }
+        return out
+    }
+    let v = Vec.filled<u8>(n, 0)
+    let bb = std.bytes.Bytes.from_vec(move v)
+    BextHost.buf_take(big_id, mut bb.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move bb)
+}
+
+// ---- T_BEXT_FUNC callable object ---------------------------------------
+
+fn bext_func_new(w: World, mut t: Thread, hid: u64, mode: u64,
+    fn_name: str, doc: str, mod_name: str) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_BEXT_FUNC, 0)
+    st(w, a + BEXT_FN_HANDLE, hid)
+    st(w, a + BEXT_FN_MODE, mode)
+    stv(w, a + BEXT_FN_NAME, str_new(w, mut t, fn_name))
+    let doc_v = if doc.len() > 0 { str_new(w, mut t, doc) } else { NONE }
+    stv(w, a + BEXT_FN_DOC, doc_v)
+    stv(w, a + BEXT_FN_MOD, str_new(w, mut t, mod_name))
+    ptr(a)
+}
+
+// @slot T_BEXT_FUNC.tp_dealloc
+pub fn bext_func_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    gc_untrack(w, a)
+    clear_slot(w, mut t, a + BEXT_FN_NAME)
+    clear_slot(w, mut t, a + BEXT_FN_DOC)
+    clear_slot(w, mut t, a + BEXT_FN_MOD)
+    obj_free(w, mut t, a)
+}
+
+// @slot T_BEXT_FUNC.tp_traverse
+pub fn bext_func_traverse(w: World, a: u64, mut out: Vec<u64>) {
+    out.push(ld(w, a + BEXT_FN_NAME))
+    out.push(ld(w, a + BEXT_FN_DOC))
+    out.push(ld(w, a + BEXT_FN_MOD))
+}
+
+// @slot T_BEXT_FUNC.tp_clear
+pub fn bext_func_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
+    clear_slot(w, mut t, a + BEXT_FN_NAME)
+    clear_slot(w, mut t, a + BEXT_FN_DOC)
+    clear_slot(w, mut t, a + BEXT_FN_MOD)
+}
+
+// @slot T_BEXT_FUNC.tp_repr
+pub fn bext_func_repr(w: World, mut t: Thread, f: Val) -> Val needs { Sys } {
+    let nv = ldv(w, f.bits + BEXT_FN_NAME)
+    let mv = ldv(w, f.bits + BEXT_FN_MOD)
+    let ns = if nv.bits != 0 && is_str(w, nv) { str_text(w, nv.bits) }
+        else { "?" }
+    let ms = if mv.bits != 0 && is_str(w, mv) { str_text(w, mv.bits) }
+        else { "?" }
+    str_new(w, mut t, "<bext function $ms.$ns>")
+}
+
+// @getter T_BEXT_FUNC.__name__
+pub fn bext_func_get_name(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } {
+    let v = ldv(w, f.bits + BEXT_FN_NAME)
+    if v.bits != 0 { newref(w, t, v) } else { NONE }
+}
+
+// @getter T_BEXT_FUNC.__doc__
+pub fn bext_func_get_doc(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } {
+    let v = ldv(w, f.bits + BEXT_FN_DOC)
+    if v.bits != 0 { newref(w, t, v) } else { NONE }
+}
+
+// @getter T_BEXT_FUNC.__module__
+pub fn bext_func_get_mod(w: World, mut t: Thread, f: Val) -> Val
+    needs { Sys } {
+    let v = ldv(w, f.bits + BEXT_FN_MOD)
+    if v.bits != 0 { newref(w, t, v) } else { NONE }
+}
+
+// @slot T_BEXT_FUNC.tp_call
+pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let a = f.bits
+    let hid = ld(w, a + BEXT_FN_HANDLE)
+    let mode = ld(w, a + BEXT_FN_MODE)
+    let nv = ldv(w, a + BEXT_FN_NAME)
+    let fn_name = str_text(w, nv.bits)
+    no_kwargs(w, mut t, args, fn_name)?
+
+    let fn_bytes = std.bytes.of_str(fn_name)
+    let small: [u8; 4096] = [0u8; 4096]
+    let big_id: u64 = 0
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: i32 = 0
+    let is_trap: i32 = 0
+
+    if mode == BEXT_MODE_BYTES {
+        check_args(w, mut t, args, fn_name, 1, 1)?
+        let av = arg(w, args, 0)
+        let in_vec: Vec<u8> = if is_str(w, av) {
+            std.bytes.of_str(str_text(w, av.bits))
+        } else {
+            bytes_like_vec(w, mut t, av)?
+        }
+        let rc = BextHost.call_bytes(hid, fn_bytes.view_of(),
+            in_vec.view_of(), mut small, mut big_id, mut err_buf,
+            mut err_len, mut is_trap)
+        if rc < 0 {
+            if big_id != 0 { BextHost.buf_drop(big_id) }
+            fail bext_raise_err(w, mut t, err_buf, err_len, is_trap)
+        }
+        let n = rc.to_u64()
+        if n == 0 {
+            if big_id != 0 { BextHost.buf_drop(big_id) }
+            return bytes_empty(w)
+        }
+        if big_id == 0 {
+            return bytes_new(w, mut t, small[0..n])
+        }
+        let out_vec = bext_take_result_bytes(small, n, big_id)
+        return bytes_new(w, mut t, out_vec.view_of())
+    }
+
+    let jbuf = std.bytes.Bytes.with_capacity(128)
+    jbuf.push_byte('[')
+    for i in 0..args.n {
+        if i > 0 { jbuf.push_byte(',') }
+        bext_py_to_json(w, mut t, arg(w, args, i), mut jbuf, 0)?
+    }
+    jbuf.push_byte(']')
+
+    let rc = BextHost.call_json(hid, fn_bytes.view_of(), jbuf.view_of(),
+        mut small, mut big_id, mut err_buf, mut err_len, mut is_trap)
+    if rc < 0 {
+        if big_id != 0 { BextHost.buf_drop(big_id) }
+        fail bext_raise_err(w, mut t, err_buf, err_len, is_trap)
+    }
+    let res_vec = bext_take_result_bytes(small, rc.to_u64(), big_id)
+    let doc = try {
+        std.json.Doc.parse_bytes(res_vec.view_of())?
+    } catch {
+        std.json.Bad { .. } => {
+            fail runtime_error(w, mut t,
+                "bext function '$fn_name' returned malformed JSON")
+        }
+    }
+    bext_doc_to_py(w, mut t, doc.root(), 0)?
+}
+
+// ---- Module loader -----------------------------------------------------
+
+/// Loads a `.bext.dylib` / `.bext.so` shared library into a real Python
+/// module object populated with callable `T_BEXT_FUNC` entries.
+pub fn bext_load_for_import(w: World, mut t: Thread, path: str,
+    mod_name_override: str, register_sys_modules: bool) -> Val
+    needs { Sys } fails { PyErr } {
+    let pbytes = std.bytes.of_str(path)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: i32 = 0
+    let hid = BextHost.open(pbytes.view_of(), mut err_buf, mut err_len)
+    if hid == 0 {
+        let lim = if err_len <= 0 { 0u64 } else {
+            let eu = err_len.to_u64()
+            if eu > err_buf.len() { err_buf.len() } else { eu }
+        }
+        let msg = if lim > 0 {
+            std.text.from_utf8_lossy(err_buf[0..lim])
+        } else {
+            "failed to load bext extension '$path'"
+        }
+        let name_v = if mod_name_override.len() > 0 {
+            str_new(w, mut t, mod_name_override)
+        } else { NULL }
+        defer decref(w, mut t, name_v)
+        let path_v = str_new(w, mut t, path)
+        defer decref(w, mut t, path_v)
+        fail import_error(w, mut t, T_IMPORT_ERROR, msg, name_v, path_v)
+    }
+
+    let mlen = BextHost.manifest_len(hid)
+    let mv = Vec.filled<u8>(mlen, 0)
+    let mbb = std.bytes.Bytes.from_vec(move mv)
+    if mlen > 0 {
+        BextHost.manifest_copy(hid, mut mbb.slice_mut(0, mlen))
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(mbb.view_of())?
+    } catch {
+        std.json.Bad { .. } => {
+            fail raise_msg(w, mut t, T_IMPORT_ERROR,
+                "invalid bext manifest JSON in '$path'")
+        }
+    }
+    let root = doc.root()
+    let man_name = match root.get("name") {
+        .Some(n) => n.as_str() ?? "bext_ext",
+        .None => "bext_ext",
+    }
+    let mod_name = if mod_name_override.len() > 0 {
+        mod_name_override
+    } else {
+        man_name
+    }
+    let version = match root.get("version") {
+        .Some(n) => n.as_str() ?? "0.0.0",
+        .None => "0.0.0",
+    }
+    let mod_doc = match root.get("doc") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let has_bytes = BextHost.has_bytes(hid) != 0
+
+    let m = module_new_text(w, mut t, mod_name)
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+    let file_v = str_new(w, mut t, path)
+    dict_put_text(w, mut t, d, "__file__", file_v)
+    let pkg_v = str_new(w, mut t, "")
+    dict_put_text(w, mut t, d, "__package__", pkg_v)
+    if mod_doc.len() > 0 {
+        let doc_v = str_new(w, mut t, mod_doc)
+        dict_put_text(w, mut t, d, "__doc__", doc_v)
+    }
+    dict_put_text(w, mut t, d, "__bext_abi__", imm(1))
+    let ver_v = str_new(w, mut t, version)
+    dict_put_text(w, mut t, d, "__bext_version__", ver_v)
+
+    if root.get("functions") is .Some(fns) {
+        if fns.is_array() {
+            let it = fns.elems()
+            loop {
+                let .Some(fn_obj) = it.next(fns) else { break }
+                let fname = match fn_obj.get("name") {
+                    .Some(n) => n.as_str() ?? "",
+                    .None => "",
+                }
+                if fname.len() == 0 { continue }
+                let fmode_s = match fn_obj.get("mode") {
+                    .Some(n) => n.as_str() ?? "json",
+                    .None => "json",
+                }
+                let fdoc = match fn_obj.get("doc") {
+                    .Some(n) => n.as_str() ?? "",
+                    .None => "",
+                }
+                let mode = if fmode_s == "bytes" && has_bytes {
+                    BEXT_MODE_BYTES
+                } else {
+                    BEXT_MODE_JSON
+                }
+                let fobj = bext_func_new(w, mut t, hid, mode, fname, fdoc,
+                    mod_name)
+                dict_put_text(w, mut t, d, fname, fobj)
+            }
+        }
+    }
+
+    if register_sys_modules {
+        let key = str_new(w, mut t, mod_name)
+        dict_set_str(w, mut t, ld(w, G_SYS_MODULES), key, m)
+        decref(w, mut t, key)
+    }
+    m
+}
+
+// ---- `_bext` Python module API -----------------------------------------
+
+// @func _bext.load
+pub fn bext_load_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [S_PATH, S_NAME]
+    let out: Vec<Val> = [NULL, NULL]
+    unpack_args(w, mut t, args, "load", names, 0, 2, 1, mut out)?
+    if !is_str(w, out[0]) {
+        fail type_error(w, mut t,
+            "load() argument 'path' must be str, not ${tname(w, out[0])}")
+    }
+    let path = str_text(w, out[0].bits)
+    let mod_name = ""
+    if out[1].bits != 0 && out[1].bits != NONE.bits {
+        if !is_str(w, out[1]) {
+            fail type_error(w, mut t,
+                "load() argument 'name' must be str or None, not ${tname(w, out[1])}")
+        }
+        mod_name = str_text(w, out[1].bits)
+    }
+    bext_load_for_import(w, mut t, path, mod_name, true)?
+}
+
+// @func0 _bext.suffix
+pub fn bext_suffix_f(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    str_new(w, mut t, bext_suffix_str())
+}
+
+// @func0 _bext.loaded
+pub fn bext_loaded_f(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let small: [u8; 4096] = [0u8; 4096]
+    let big_id: u64 = 0
+    let n = BextHost.loaded_json(mut small, mut big_id)
+    let raw = bext_take_result_bytes(small, n, big_id)
+    let doc = try {
+        std.json.Doc.parse_bytes(raw.view_of())?
+    } catch {
+        std.json.Bad { .. } => { return list_new(w, mut t) }
+    }
+    bext_doc_to_py(w, mut t, doc.root(), 0)?
+}
+
+test "bext suffix matches host platform" {
+    provide { Sys } {
+        let suf = bext_suffix_str()
+        assert suf == ".bext.dylib" || suf == ".bext.so"
+    }
+}
+
+test "bext base64 roundtrips binary payloads" {
+    let raw: Vec<u8> = [0u8, 1u8, 2u8, 127u8, 128u8, 254u8, 255u8]
+    let enc = std.bytes.Bytes.with_capacity(16)
+    bext_b64_push(raw.view_of(), mut enc)
+    let .Some(dec) = bext_b64_decode(enc.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.len() == raw.len()
+    for i in 0..raw.len() {
+        assert dec[i] == raw[i]
+    }
+}

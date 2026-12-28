@@ -227,6 +227,7 @@ pub bundle Sys = {
     CursesHost.Live,
     DbmHost.Live,
     ReadlineHost.Live,
+    BextHost.Live,
     std.sys.Threads.Live,
 }
 

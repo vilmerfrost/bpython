@@ -6,6 +6,7 @@ pub const FOUND_NONE: u64 = 0
 pub const FOUND_MODULE: u64 = 1
 pub const FOUND_PACKAGE: u64 = 2
 pub const FOUND_NAMESPACE: u64 = 3
+pub const FOUND_BEXT: u64 = 4
 
 /// The tag CPython 3.12 puts in the names of its compiled files.
 const CACHE_TAG: str = "cpython-312"
@@ -139,6 +140,13 @@ fn find_in_dir(dir: str, tail: str, mut found: Found) -> bool needs { Sys } {
         return true
     }
     if find_file(dir, tail, FOUND_MODULE, mut found) { return true }
+    let bext_hit = bext_find_in_dir(dir, tail)
+    if bext_hit.len() > 0 {
+        found.kind = FOUND_BEXT
+        found.source = bext_hit
+        found.pyc = ""
+        return true
+    }
     if is_dir { found.dirs.push(pkg) }
     false
 }
