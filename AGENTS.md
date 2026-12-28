@@ -13,13 +13,13 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Blood `0.0.25` Hard Laws
 - Pinned toolchain: Blood `0.0.25` (declared in `package.blood`).
-- Keep new or edited functions `<= 450` lines with minimal `needs` (legacy functions and `src/gen/` exempt; mechanically enforced in `btest`'s torture suite; prevents cold `--release` OOM).
+- Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly at the binary entrypoint and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
 
 ## Dogfood Local `bloodtools` (Already on `PATH`)
-- `bbrain index --db /tmp/bpython.bbrain.db --repo . --json` then `bbrain query --db /tmp/bpython.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation
-- `bcomp run --boundary tool-result -- blood test` to compress verbose test/build output before reading it
+- `bbrain index --db /tmp/bpython.bbrain.db --repo . --json` then `bbrain query --db /tmp/bpython.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)
+- `bcomp run -- blood test` to compress verbose test/build output before reading it (compresses by default even in non-TTY agent shells; `--raw`/`--verbatim` for raw; `--boundary tool-result` still supported)
 - `bsynth scan --repo . --json` for `~200 ms` (`197 ms` measured on `bpython`) race/lock/crash hazard checks before commit
 - `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
 - `bloodtools doctor` to verify toolchain and installed suite health
@@ -27,5 +27,5 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 ## Repo-Specific Notes (`bpython`)
 - **Upstream attribution:** Fork of Jeff Garzik's [`jgarzik/bpython`](https://github.com/jgarzik/bpython) (MIT License) — always preserve MIT attribution and never touch `LICENSE` or `logo/`.
 - **Generated tables (`src/gen/`):** After adding or editing native functions, static types, or static names, run `python3.12 tools/gen.py` and verify with `python3.12 tools/gen.py --check`.
-- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood`, `#ifdef __APPLE__` guards in `src/ffi/*.c`, and the persistent JSONL `--btest-worker` contract.
+- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (note: on macOS, `bpython` links Homebrew `openssl` and `xz`; no kill switch), `#ifdef __APPLE__` guards in `src/ffi/*.c`, and the persistent JSONL `--btest-worker` contract.
 - Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
