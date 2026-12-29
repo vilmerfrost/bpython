@@ -149,6 +149,33 @@ blood build --release -o bpython          # build ./bpython
 python3.12 tools/bench.py --rounds 5      # reproduce benchmark table
 ```
 
+### Project packages
+
+Run from a project with an existing virtual environment, or select one explicitly.
+
+```sh
+./bpython -c 'import yaml; print(yaml.safe_load("answer: 42"))'
+VIRTUAL_ENV=./env ./bpython script.py
+PYTHONPATH=./src ./bpython script.py
+```
+
+A nonempty `VIRTUAL_ENV` wins, even if it is stale. Otherwise bpython checks
+`.venv` then `venv` in the working directory, then at the nearest Git root.
+It prefers `<env>/lib/python3.12/site-packages`, falling back to the highest
+numeric Python 3 minor with that directory. Import order is `PYTHONPATH`,
+script directory, standard library, then project packages. Repeating the
+bundled standard library in `PYTHONPATH` gives it no priority over scripts.
+With `-m`, the working directory still comes first unless safe-path mode is on.
+Directory lines in `.pth` files support path-based editable installs. Executable lines are
+ignored. Packages must work without CPython C extensions.
+
+Use `BPYTHON_NO_VENV=1`, `-S`, `-E` or `-I` to skip discovery. Only `-E`
+and `-I` also ignore `PYTHONPATH`. Safe-path mode (`-P`) skips local
+discovery but allows an explicit `VIRTUAL_ENV`.
+
+bpython has no Blood package dependencies and writes no `btelemetry`
+events. Direct runs do not appear in `bloodtools stats`.
+
 ### macOS `arm64` (Darwin) support
 
 This fork adds native macOS Apple Silicon (`arm64`) Darwin support while

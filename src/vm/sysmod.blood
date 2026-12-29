@@ -136,9 +136,9 @@ fn stdlib_zip_path(stdlib: str) -> str needs { Sys } {
     path_join(path_join(path_dirname(abs), "lib"), "python312.zip")
 }
 
-/// `sys.path`: the script's directory (omitted under `-P`/`-I`), the entries
-/// of `PYTHONPATH` (omitted under `-E`/`-I`), the stdlib zip entry, then
-/// the standard library directory.
+/// Initial path for sys_init_opts. The CLI removes the script placeholder
+/// before bootstrap, then inserts the script after PYTHONPATH and appends
+/// project packages after site has run (see project_site.blood).
 fn sys_path(w: World, mut t: Thread, argv: [str]) -> Val needs { Sys } {
     let cf = ld(w, G_CLI_FLAGS)
     let safe_path = (cf & CLIF_SAFE_PATH) != 0

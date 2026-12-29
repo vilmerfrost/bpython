@@ -1,0 +1,149 @@
+/// Project import paths are added after site so discovery cannot execute
+/// .pth statements or load a project's sitecustomize during bootstrap.
+namespace bpython
+
+/// site may have normalized or deduplicated the initial PYTHONPATH entries.
+fn script_path_index(w: World, mut t: Thread, sp: Val, ignore_env: bool) -> u64 needs { Sys } {
+    if ignore_env { return 0 }
+    let extra = world_env_get(w, "PYTHONPATH")
+    if extra.len() == 0 { return 0 }
+    let paths = Set.new<str>()
+    // Explicitly listing the bundled stdlib must not move it before a script.
+    let stdlib = stdlib_dir()
+    for part in extra.split(":") {
+        if part.len() == 0 { continue }
+        let path = path_abs(part)
+        if path != stdlib { let _ = paths.insert(move path) }
+    }
+    // A site hook may have started other threads. Read a private copy.
+    let snapshot = list_copy(w, mut t, sp)
+    defer decref(w, mut t, snapshot)
+    for i in 0..list_len(w, snapshot.bits) {
+        let v = list_get(w, snapshot.bits, i)
+        if !is_exact(w, v, T_STR) || !paths.contains(path_abs(str_text(w, v.bits))) {
+            return i
+        }
+    }
+    list_len(w, snapshot.bits)
+}
+
+fn project_is_dir(path: str) -> bool needs { Sys } {
+    let st: [i64; 13] = [0i64; 13]
+    try {
+        let _ = PosixExtHost.stat_at(-100i32, std.bytes.of_str(path).view_of(), 1i32, mut st)?
+        (st[0] & 0o170000) == 0o040000
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Only accept canonical python3.N names. Zero is a valid minor.
+fn project_minor(name: str) -> u64 {
+    if !name.starts_with("python3.") || name.len() <= 8 { return std.u64.MAX }
+    if name.len() > 9 && name.byte(8) == '0' { return std.u64.MAX }
+    for i in 8..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return std.u64.MAX }
+    }
+    std.num.parse_u64(name[8..name.len()]) ?? std.u64.MAX
+}
+
+fn project_packages(root: str) -> str needs { Sys } {
+    let lib = path_join(root, "lib")
+    let entries = try { std.sys.Fs.list(lib)? } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let best = ""
+    let highest: u64 = 0
+    for entry in entries {
+        let minor = project_minor(entry.name)
+        if minor == std.u64.MAX { continue }
+        if minor != 12 && best.len() > 0 && minor <= highest { continue }
+        let dir = path_join(path_join(lib, entry.name), "site-packages")
+        if !project_is_dir(dir) { continue }
+        if minor == 12 { return dir }
+        highest = minor
+        best = move dir
+    }
+    best
+}
+
+/// An explicit environment is authoritative, even if stale. Never inherit
+/// arbitrary parent directories. Outside cwd only try the nearest Git root.
+fn project_site(active: str, safe_path: bool) -> str needs { Sys } {
+    if active.len() > 0 { return project_packages(path_abs(active)) }
+    if safe_path { return "" }
+    let cwd = path_cwd()
+    let dir = cwd.clone()
+    while dir.starts_with("/") && dir != "/" {
+        let root = path_exists(path_join(dir, ".git"))
+        if dir == cwd || root {
+            for name in [".venv", "venv"] {
+                let found = project_packages(path_join(dir, name))
+                if found.len() > 0 { return found }
+            }
+        }
+        if root { break }
+        dir = path_dirname(dir)
+    }
+    ""
+}
+
+fn project_pth_entry(site: str, raw: str) -> str {
+    let line = raw.trim()
+    if line.len() == 0 || line.starts_with("#") || line.contains("\x00")
+        || line.starts_with("import ") || line.starts_with("import\t") { return "" }
+    if line.starts_with("/") { return path_normalize(line) }
+    path_normalize(path_join(site, line))
+}
+
+fn append_project_site(w: World, mut t: Thread, sp: Val, safe_path: bool) needs { Sys } {
+    let site = project_site(world_env_get(w, "VIRTUAL_ENV"), safe_path)
+    if site.len() == 0 { return }
+    let seen = Set.new<str>()
+    let snapshot = list_copy(w, mut t, sp)
+    defer decref(w, mut t, snapshot)
+    for i in 0..list_len(w, snapshot.bits) {
+        let v = list_get(w, snapshot.bits, i)
+        if is_exact(w, v, T_STR) { let _ = seen.insert(path_abs(str_text(w, v.bits))) }
+    }
+    if seen.insert(site.clone()) {
+        let sv = str_new(w, mut t, site)
+        list_push(w, mut t, sp.bits, sv)
+    }
+    // SystemFs lists names in lexical order. Ignore hidden and non-regular
+    // files, symlinks, and oversized input. Never block startup on a FIFO.
+    let entries = try { std.sys.Fs.list(site)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if !entry.name.ends_with(".pth") || entry.name.starts_with(".") { continue }
+        let file = path_join(site, entry.name)
+        let raw = try { std.sys.Fs.read_regular_bounded_nofollow(file, 1048576)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        let contents = try { raw.to_str()? } catch { std.Malformed { .. } => continue }
+        let start: u64 = if contents.starts_with("\u{feff}") { 3 } else { 0 }
+        for line in contents[start..contents.len()].lines() {
+            let path = project_pth_entry(site, line)
+            if path.len() == 0 || !seen.insert(path.clone()) || !project_is_dir(path) { continue }
+            let sv = str_new(w, mut t, path)
+            list_push(w, mut t, sp.bits, sv)
+        }
+    }
+}
+
+test "project site accepts only numeric Python 3 minors" {
+    assert project_minor("python3.12") == 12
+    assert project_minor("python3.9") < project_minor("python3.10")
+    assert project_minor("python3.") == std.u64.MAX
+    assert project_minor("python3.012") == std.u64.MAX
+    assert project_minor("python3.13t") == std.u64.MAX
+    assert project_minor("python2.7") == std.u64.MAX
+}
+
+test "project pth entries are paths only" {
+    assert project_pth_entry("/lib/site", "../src\r") == "/lib/src"
+    assert project_pth_entry("/lib/site", "/editable sources") == "/editable sources"
+    assert project_pth_entry("/lib/site", " # comment") == ""
+    assert project_pth_entry("/lib/site", "import side_effect") == ""
+    assert project_pth_entry("/lib/site", "import\tside_effect") == ""
+    assert project_pth_entry("/lib/site", "bad\x00path") == ""
+}

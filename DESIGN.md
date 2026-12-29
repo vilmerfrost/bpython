@@ -279,6 +279,25 @@ and swap `Thread.handled` across resume/suspend boundaries.
 
 ## Imports and strings
 
+The CLI uses raw OS arguments to preserve `sys.orig_argv` and the invoked
+symlink for executable `._pth` files on both platforms. An executable
+`._pth` replaces normal search paths. Otherwise, after `site` returns,
+`src/vm/project_site.blood` positions the script after explicit `PYTHONPATH`
+entries and appends one project environment. This leaves the interpreter's
+prefixes and bundled standard library intact. A project cannot supply
+startup hooks through these newly discovered paths.
+
+Discovery prefers `VIRTUAL_ENV`, then `.venv` or `venv` in the working
+directory or nearest Git root. Only the matching 3.12 or highest available
+numeric 3.x site directory is used. Process visible regular UTF-8 `.pth`
+files up to 1 MiB in filename order, without following file symlinks.
+Append existing directories once, resolving relative lines against the
+site directory. Ignore comments, blank lines and import statements.
+
+The interpreter has no external Blood package dependency. The current
+`btelemetry` writer opens, appends and sometimes rotates a file synchronously.
+Direct runs omit it to avoid blocking startup or exit on log I/O.
+
 At startup (`src/vm/import.blood`, `src/main.blood`), bpython executes
 CPython's unmodified `importlib._bootstrap`,
 `importlib._bootstrap_external`, and `site` (unless `-S` is passed) to

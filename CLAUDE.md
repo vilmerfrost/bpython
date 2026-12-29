@@ -1,5 +1,10 @@
 # CLAUDE.md — `bpython`
 
+For startup changes, run `python3.12 tools/check_project_site.py -v` against
+the release binary. Preserve the discovery order and isolation rules in
+[AGENTS.md](AGENTS.md). Project `.pth` files contribute directories only.
+Keep synchronous telemetry off the interpreter startup and exit paths.
+
 1. **Rule #1 (`blood guide` first):** Run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide ffi`, and `blood guide list` BEFORE writing Blood code. Never guess Rust or Zig syntax.
 2. **Read repo conventions:** Follow [AGENTS.md](AGENTS.md), [doc/blood-notes.md](doc/blood-notes.md), and `../bloodtools/skills/blood-engineering/SKILL.md`.
 3. **Dogfood local `bloodtools` on `PATH`:** Actively use `bbrain`, `bcomp run -- ...` (compresses by default even in non-TTY shells; `--raw`/`--verbatim` for raw), `bsynth scan --repo . --json`, `bdiff-live`, and `bloodtools doctor` during development.

@@ -56,13 +56,9 @@ pub fn path_dirname(path: str) -> str {
     "${path[0..slash]}"
 }
 
-/// The working directory. Linux reports it as the target of a link in
-/// /proc, which is the one way to learn it without a system call of its
-/// own in std.
+/// The working directory on both Darwin and Linux, without requiring procfs.
 pub fn path_cwd() -> str needs { Sys } {
-    try { std.sys.Fs.read_link("/proc/self/cwd")? } catch {
-        std.sys.IoError { .. } => ".",
-    }
+    std.sys.Fs.resolve(".") ?? "."
 }
 
 /// Drops empty and `.` components and resolves `..` textually, as

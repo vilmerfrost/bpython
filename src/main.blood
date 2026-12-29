@@ -1061,45 +1061,14 @@ fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
     (z, true, true)
 }
 
-/// Reads raw NUL-delimited `argv` bytes from `/proc/self/cmdline`.
-fn read_raw_cmdline() -> Vec<Vec<u8>> needs { Sys } {
-    let raw: Vec<u8> = []
-    let p = std.path.OsPath.from_str("/proc/self/cmdline")
-    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.open_mode_os(p, std.sys.OpenHow.Read, 0u32)?)
-    } catch { e => Result.Err(e) }
-    match fd_res {
-        Result.Err(_) => return [],
-        Result.Ok(fd) => {
-            let raw_fd = std.os.into_raw(move fd)
-            let chunk_v: Vec<u8> = Vec.with_capacity(4096)
-            for _ in 0..4096 { chunk_v.push(0) }
-            let bb = std.bytes.Bytes.from_vec(move chunk_v)
-            loop {
-                let got: i64 = try {
-                    FcntlHost.read(raw_fd, mut bb.slice_mut(0, 4096))?
-                } catch {
-                    std.os.Errno { code } => if code == 4 { -2 } else { 0 }
-                }
-                if got == -2 { continue }
-                if got <= 0 { break }
-                let view: [u8] = bb.view_of()
-                for i in 0..got.to_u64() { raw.push(view[i]) }
-            }
-            let _ = try std.sys.Fs.close(move std.os.from_raw(raw_fd))
-        }
-    }
+/// Preserve the invoked symlink for ._pth and the original argument bytes
+/// on both Darwin and Linux, including systems without a mounted procfs.
+fn read_raw_cmdline() -> Vec<Vec<u8>> needs { std.sys.Env } {
     let out: Vec<Vec<u8>> = []
-    let cur: Vec<u8> = []
-    for b in raw {
-        if b == 0 {
-            out.push(move cur)
-            cur = []
-        } else {
-            cur.push(b)
-        }
+    if std.sys.Env.arg0_bytes() is .Some(name) {
+        out.push(name.into_vec())
+        for arg in move std.os.args_bytes() { out.push(arg.into_vec()) }
     }
-    if cur.len() > 0 { out.push(move cur) }
     out
 }
 
@@ -1298,6 +1267,8 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         opts.utf8_mode = 1
         fs_ascii = false
     }
+    // Darwin decodes filesystem and argument bytes as UTF-8 even in the C locale.
+    if FcntlHost.is_darwin() != 0 { fs_ascii = false }
     // Match CPython's _Py_SetLocaleFromEnv(LC_CTYPE) so C libraries like
     // ncursesw observe the configured UTF-8 locale at startup.
     let lc_vals: [i32; 8] = [0i32; 8]
@@ -1330,7 +1301,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     }
     let (has_pth, pth_site, pth_entries) = load_underpth(raw_argv)
     if has_pth {
-        opts.no_site = !pth_site
+        opts.no_site = opts.no_site || !pth_site
         opts.safe_path = true
     }
     let env = std.sys.Env.snapshot()
@@ -1462,6 +1433,16 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         path_dirname(path_abs(opts.target))
     }
     sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
+    if raw_argv.len() > 0 {
+        let orig = list_new(w, mut t)
+        for arg in raw_argv {
+            let sv = try { posix_decode_fs(w, mut t, arg)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); str_new(w, mut t, std.text.from_utf8_lossy(arg)) }
+            }
+            list_push(w, mut t, orig.bits, sv)
+        }
+        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "orig_argv", orig)
+    }
     if opts.mode == CLI_FILE && opts.py_argv_raw_start > 0
         && raw_argv.len() == args.len() + 1
         && opts.py_argv_raw_start < raw_argv.len() {
@@ -1534,14 +1515,23 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
             }
         }
     }
-    if code == 0 && !opts.safe_path {
+    if code == 0 && !has_pth && !opts.isolated {
         let sys_d = ld(w, G_SYS_DICT)
         let pk = str_new(w, mut t, "path")
         let sp = dict_get_str(w, t, sys_d, pk)
         decref(w, mut t, pk)
         if is_exact(w, sp, T_LIST) {
-            let fp = str_new(w, mut t, first_path)
-            list_splice(w, mut t, sp.bits, 0, 0, [fp])
+            if !opts.safe_path {
+                // -m starts the module search in cwd, even with a zip on PYTHONPATH.
+                let at = if opts.mode == CLI_MOD { 0 } else {
+                    script_path_index(w, mut t, sp, opts.ignore_env)
+                }
+                let fp = str_new(w, mut t, first_path)
+                list_splice(w, mut t, sp.bits, at, at, [fp])
+            }
+            if !opts.no_site && !opts.ignore_env && world_env_get(w, "BPYTHON_NO_VENV") != "1" {
+                append_project_site(w, mut t, sp, opts.safe_path)
+            }
         }
         decref(w, mut t, sp)
     }
