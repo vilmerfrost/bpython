@@ -50,7 +50,26 @@ struct CliOpts {
 
 fn usage() -> u8 needs { Sys } {
     std.sys.Stdio.write_out(
-        "usage: bpython [option] ... [-c cmd | -m mod | file | -] [arg] ...\n"
+        r#"usage: bpython [option] ... [-c cmd | -m mod | file | -] [arg] ...
+
+-c cmd, -m mod   Run code or a module. Use - for standard input.
+-h, --help       Show help. Use -V for Python version or -VV for build details.
+-i, -q, -u, -x   Inspect after running, be quiet, unbuffer streams, skip line one.
+-E, -I, -P       Ignore Python environment, isolate, omit unsafe import paths.
+-s, -S           Disable user site or skip site initialization.
+-O, -OO          Optimize assertions, then also remove docstrings.
+-b, -d, -v       Bytes warnings, parser debug flag, verbose imports.
+-W arg, -X opt   Warning filter or option (dev, utf8, importtime, tracemalloc,
+                 no_debug_ranges, faulthandler, warn_default_encoding).
+-B, -R           Accepted for compatibility.
+--check-hash-based-pycs default|always|never
+--btest-worker   Read JSON lines with file and mode (unittest, pytest, exec).
+                 For unittest, select names with "tests": ["T.test_a"].
+
+BPYTHON_NO_VENV=1            Disable project package discovery.
+BPYTHON_NO_BYTECODE_CACHE=1  Disable the bpython bytecode cache.
+BEXT_PATH                    Colon-separated extension search paths.
+"#
     ) ?? ()
     0
 }
@@ -1147,23 +1166,24 @@ fn path_norm(p: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Checks for `<exe>._pth` next to the invoked executable path (preserving
-/// symlinks from `argv[0]`). Returns `(found, import_site, entries)`.
-fn load_underpth(raw_argv: [Vec<u8>]) -> (bool, bool, Vec<str>) needs { Sys } {
-    let exe_path = ""
-    if raw_argv.len() > 0 {
-        let a0 = std.text.from_utf8_lossy(raw_argv[0])
-        let has_slash = false
-        for i in 0..a0.len() {
-            if a0.byte(i) == '/' { has_slash = true; break }
-        }
-        if has_slash {
-            exe_path = path_abs(a0)
+/// Keep the link used to enter a venv, including a bare name found on PATH.
+fn invoked_executable(raw: [Vec<u8>]) -> str needs { Sys, std.sys.Env } {
+    if raw.len() > 0 && raw[0].len() > 0 {
+        let name = std.text.from_utf8_lossy(raw[0])
+        if name.contains("/") { return path_abs(name) }
+        let path = std.sys.Env.var("PATH") ?? ""
+        for dir in path.split(":") {
+            let candidate = path_join(dir, name)
+            let bytes = std.bytes.of_str(candidate)
+            if PosixExtHost.faccessat(-100, bytes.view_of(), 1, 0, 1) != 0
+                && !project_is_dir(candidate) { return path_abs(candidate) }
         }
     }
-    if exe_path.len() == 0 {
-        exe_path = std.sys.Process.self_path() ?? ""
-    }
+    std.sys.Process.self_path() ?? ""
+}
+
+/// Checks for `<exe>._pth` next to the invoked executable.
+fn load_underpth(exe_path: str) -> (bool, bool, Vec<str>) needs { Sys } {
     if exe_path.len() == 0 { return (false, false, []) }
     let pth_path = "${exe_path}._pth"
     let raw = try { std.sys.Fs.read(pth_path)? } catch {
@@ -1242,7 +1262,11 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         return 2
     }
     if opts.mode == CLI_VERSION {
-        std.sys.Stdio.write_out("Python 3.12.12\n") ?? ()
+        if args.len() > 0 && args[0] == "-VV" {
+            std.sys.Stdio.write_out("Python $SYS_VERSION\n") ?? ()
+        } else {
+            std.sys.Stdio.write_out("Python 3.12.12\n") ?? ()
+        }
         return 0
     }
     if opts.mode == CLI_HELP {
@@ -1299,7 +1323,8 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
             }
         }
     }
-    let (has_pth, pth_site, pth_entries) = load_underpth(raw_argv)
+    let invoked = invoked_executable(raw_argv)
+    let (has_pth, pth_site, pth_entries) = load_underpth(invoked)
     if has_pth {
         opts.no_site = opts.no_site || !pth_site
         opts.safe_path = true
@@ -1432,7 +1457,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     } else {
         path_dirname(path_abs(opts.target))
     }
-    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02")
+    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02", invoked)
     if raw_argv.len() > 0 {
         let orig = list_new(w, mut t)
         for arg in raw_argv {
@@ -1498,6 +1523,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
             PyErr { .. } => { err_clear(w, mut t); false }
         }
     }
+    let before_site = sys_get(w, mut t, S_PATH)
     if !opts.no_site {
         let _ = try {
             let sm = import_module(w, mut t, "site")?
@@ -1516,14 +1542,12 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         }
     }
     if code == 0 && !has_pth && !opts.isolated {
-        let sys_d = ld(w, G_SYS_DICT)
-        let pk = str_new(w, mut t, "path")
-        let sp = dict_get_str(w, t, sys_d, pk)
-        decref(w, mut t, pk)
+        let sp = sys_get(w, mut t, S_PATH)
         if is_exact(w, sp, T_LIST) {
             if !opts.safe_path {
-                // -m starts the module search in cwd, even with a zip on PYTHONPATH.
-                let at = if opts.mode == CLI_MOD { 0 } else {
+                // A replacement path supplied by sitecustomize has no
+                // interpreter-owned PYTHONPATH prefix. Prepend path0.
+                let at = if opts.mode == CLI_MOD || sp.bits != before_site.bits { 0 } else {
                     script_path_index(w, mut t, sp, opts.ignore_env)
                 }
                 let fp = str_new(w, mut t, first_path)
@@ -1535,6 +1559,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         }
         decref(w, mut t, sp)
     }
+    decref(w, mut t, before_site)
     let sigint_exit = false
     if code == 0 && opts.faulthandler {
         fh_enable_startup(w)

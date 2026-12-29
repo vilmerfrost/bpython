@@ -217,6 +217,11 @@ fn codec_is_shortcut(norm: str) -> bool {
     }
 }
 
+// Explicit error handlers still need dev-mode validation in the full codec.
+fn codec_fast_utf8(w: World, enc: Val, errors: Val) -> bool {
+    errors.bits == 0 && (enc.bits == 0 || codec_find(str_text(w, enc.bits)) == CODEC_UTF8)
+}
+
 /// The codec an `encoding` argument names, and whether CPython reaches
 /// it through the codec registry.
 fn codec_resolve_how(w: World, mut t: Thread, encoding: Val, verb: str)

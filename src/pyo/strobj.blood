@@ -259,7 +259,7 @@ pub fn str_concat(w: World, mut t: Thread, a: u64, b: u64) -> Val
     let lb = str_len(w, b)
     if la == 0 { return str_exact(w, mut t, ptr(b)) }
     if lb == 0 { return str_exact(w, mut t, ptr(a)) }
-    let r = str_alloc(w, mut t, la + lb, str_max(w, a) | str_max(w, b))
+    let r = str_alloc_raw(w, mut t, la + lb, str_max(w, a) | str_max(w, b))
     str_copy(w, r, 0, a, 0, la)
     str_copy(w, r, la, b, 0, lb)
     ptr(r)

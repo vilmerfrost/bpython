@@ -360,6 +360,37 @@ fn import_child(w: World, mut t: Thread, key: Val, name: str, parent: Val,
     loaded
 }
 
+// Hide all frozen machinery for ImportError. For other exceptions hide
+// only runs ending at importlib's explicit frame-removal marker.
+fn trim_import_frames(w: World, mut t: Thread) needs { Sys } {
+    if t.exc.bits == 0 || ((ld(w, G_CLI_FLAGS) >> CLIF_VERBOSE_SHIFT) & 15) != 0 {
+        return
+    }
+    let exc = err_take(mut t)
+    let all = is_instance_plain(w, exc, T_IMPORT_ERROR)
+    let link = exc.bits + EXC_TB
+    let start = link
+    while ld(w, link) != 0 {
+        let tb = ld(w, link)
+        let code = ld(w, ld(w, tb + TB_FRAME) + F_CODE)
+        let file = ld(w, code + CODE_FILENAME)
+        if str_is(w, file, "<frozen importlib._bootstrap>")
+            || str_is(w, file, "<frozen importlib._bootstrap_external>") {
+            if all || str_is(w, ld(w, code + CODE_NAME), "_call_with_frames_removed") {
+                let tail = newref(w, t, ldv(w, tb + TB_NEXT))
+                set_slot(w, mut t, start, tail)
+                link = start
+            } else {
+                link = tb + TB_NEXT
+            }
+        } else {
+            link = tb + TB_NEXT
+            start = link
+        }
+    }
+    let _ = err_restore(w, mut t, exc)
+}
+
 /// The module `name`, loading it and its parent packages as needed.
 pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     needs { Sys } fails { PyErr } {
@@ -367,6 +398,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     defer decref(w, mut t, key)
     let m = import_loaded(w, mut t, key)?
     let gcd = ld(w, G_IMPORTLIB_GCD)
+    errdefer trim_import_frames(w, mut t)
     if m.bits != 0 {
         if gcd != 0 {
             let spec = if is_exact(w, m, T_MODULE) {

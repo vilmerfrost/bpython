@@ -308,8 +308,9 @@ compilation, and runtime events. Both `.py` source files (compiled by
 supported. In addition, `compile_bytes()` (`src/comp/driver.blood`)
 maintains a transparent, content-addressed native bytecode cache
 (`$XDG_CACHE_HOME/bpython/bpyc-v2`, opt-out via `BPYTHON_NO_BYTECODE_CACHE=1`)
-keyed by 128-bit WyHash of raw source bytes, filename, and optimization/debug
-flags (skipping sources that emit `SyntaxWarning`), avoiding repeated stdlib
+keyed by a 128-bit hash of raw source bytes, filename, optimization/debug
+flags and a generated digest of `src/comp` (skipping sources that emit
+`SyntaxWarning`), avoiding repeated stdlib
 re-lexing/re-parsing even under `-B` without touching source directories.
 The 48-byte header includes a separate 128-bit checksum of the marshalled
 body seeded by the source key. Validate it before decoding. The checksum
@@ -317,6 +318,31 @@ detects accidental corruption. Only use a trusted cache directory. If XDG
 does not supply an absolute path, use an absolute `HOME` plus `.cache`,
 or skip caching when neither is available. Exclusive creation protects
 concurrent writers from truncating another writer's temporary file.
+A zero low byte of the first key word selects about one store in 256 for
+cleanup. It removes regular `.bpyc` files older than 14 days and older
+numbered cache directories. Symlinks and newer versions stay in place.
+
+The VM can extend an exact string inside its allocation when the stack and
+the next store's local own the only references. It preserves zero padding,
+recomputes the ASCII flag and clears the hash. Aliases, tracing, interned
+strings, wider data and threaded execution use ordinary concatenation.
+A dict item iterator can reuse its pair once the consumer releases it.
+The collector visits that pair and tracks it again when its contents change.
+Dense dict copies duplicate the key layout and retain each entry. Sparse
+copies rebuild it. The compiler replaces a two- or three-item tuple build
+and unpack with a stack swap only inside one control-flow path.
+
+The CLI resolves the invoked name on `PATH` without resolving symlinks.
+It uses that name for `._pth`, `sys.executable` and `pyvenv.cfg`, and the
+real executable for stdlib discovery. The bundled `site` sets the environment
+prefix. Compatible module subclasses can replace a module's class, as
+required by bundled pip. The same layout checks apply to both classes.
+Import failures hide frozen loader frames for ImportError and runs ending
+in `_call_with_frames_removed` for other exceptions. Verbose mode keeps them.
+
+Default UTF-8 conversion copies ASCII directly between string and bytes
+storage. Text iteration slices complete lines out of the decoded buffer
+for a live built-in reader. Split lines still use the full readline path.
 
 The JSON buffer encoder handles exact lists, tuples and unsorted dictionaries.
 It hands off before invoking user callbacks so a later fallback cannot repeat

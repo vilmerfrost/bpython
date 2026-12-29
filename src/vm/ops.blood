@@ -95,9 +95,40 @@ pub fn float_binop_fast(a: Val, b: Val, op: u64) -> Val {
     if f64_is_imm(r) { fimm(r) } else { NULL }
 }
 
+// The stack and the destination local must be the only two owners.
+// Leave the local intact until STORE_FAST so a failed growth is atomic.
+fn try_append_local(w: World, t: Thread, ev: Eval, a: Val, b: Val) -> bool {
+    if ld(w, G_THREADED) != 0 || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0
+        || !is_exact(w, a, T_STR) || !is_exact(w, b, T_STR)
+        || refcount(w, a.bits) != 2 { return false }
+    let next = ld(w, ev.instr + ev.pc)
+    if (next & 255) != OP_STORE_FAST || ld(w, ev.lp + (next >> 8)) != a.bits {
+        return false
+    }
+    let info = ld(w, a.bits + STR_INFO)
+    let kind = info & STR_KIND_MASK
+    if (info & STR_INTERNED) != 0 || kind != str_kind(w, b.bits) { return false }
+    let n = str_len(w, a.bits)
+    let m = str_len(w, b.bits)
+    let words = str_data_words(n + m, kind)
+    if STR_DATA + words > block_capacity(w, a.bits) { return false }
+    // Newly exposed slack can contain stale data. Keep tail padding zero.
+    if words > str_data_words(n, kind) { st(w, a.bits + STR_DATA + words - 1, 0) }
+    str_copy(w, a.bits, n, b.bits, 0, m)
+    st(w, a.bits + STR_LEN, n + m)
+    st(w, a.bits + STR_INFO, kind | (info & ld(w, b.bits + STR_INFO) & STR_ASCII))
+    st(w, a.bits + STR_HASH, 0)
+    true
+}
+
 @cold
 pub fn op_binary_slow(w: World, mut t: Thread, mut ev: Eval, a: Val, b: Val,
     op: u64) needs { Sys } fails { PyErr } {
+    if (op == BNB_ADD || op == BNB_INPLACE_ADD) && try_append_local(w, t, ev, a, b) {
+        push(w, mut ev, a)
+        decref(w, mut t, b)
+        return
+    }
     defer decref(w, mut t, a)
     defer decref(w, mut t, b)
     let r = binary_slow(w, mut t, a, b, op)?
@@ -209,6 +240,12 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
             rangeiter_next(w, mut t, it)
         } else if tp == T_LIST_ITER && ld(w, G_THREADED) == 0 {
             listiter_next(w, mut t, it)
+        } else if ld(w, G_THREADED) == 0 {
+            if tp == T_TUPLE_ITER { tupleiter_next(w, mut t, it) }
+            else if tp == T_DICT_KEYITER { dictiter_next_key(w, mut t, it)? }
+            else if tp == T_DICT_VALUEITER { dictiter_next_value(w, mut t, it)? }
+            else if tp == T_DICT_ITEMITER { dictiter_next_item(w, mut t, it)? }
+            else { iter_next(w, mut t, it)? }
         } else {
             iter_next(w, mut t, it)?
         }

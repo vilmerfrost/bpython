@@ -606,6 +606,24 @@ fn module_file(w: World, mut t: Thread, m: Val) -> Val needs { Sys } {
     file
 }
 
+fn sibling_extension(file: str, name: str) -> bool needs { Sys } {
+    let dir = path_dirname(file)
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let abi = "$name.abi3.so"
+    let prefix = "$name.cpython-"
+    for entry in entries {
+        if entry.name != abi && !(entry.name.starts_with(prefix)
+            && entry.name.ends_with(".so")) { continue }
+        let path = path_join(dir, entry.name)
+        let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+            catch { std.sys.IoError { .. } => continue }
+        if stat.kind == std.sys.FileKind.File { return true }
+    }
+    false
+}
+
 /// The ImportError of `from module import name` for a missing name. It
 /// says so when the module is still running its body.
 fn import_from_error(w: World, mut t: Thread, from: Val, name: Val) -> PyErr
@@ -626,7 +644,9 @@ fn import_from_error(w: World, mut t: Thread, from: Val, name: Val) -> PyErr
     defer decref(w, mut t, spec)
     if t.exc.bits != 0 { err_clear(w, mut t) }
     let text = "cannot import name $n from $shown (unknown location)"
-    if file.bits != 0 && spec_is_initializing(w, mut t, spec) {
+    if file.bits != 0 && sibling_extension(str_text(w, file.bits), str_text(w, name.bits)) {
+        text = "$n is a CPython C extension, which bpython cannot load; use python3 or a pure-Python build"
+    } else if file.bits != 0 && spec_is_initializing(w, mut t, spec) {
         text = "cannot import name $n from partially initialized module "
         text = "$text$shown (most likely due to a circular import) "
         text = "$text(${str_text(w, file.bits)})"

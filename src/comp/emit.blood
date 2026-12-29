@@ -161,6 +161,28 @@ pub fn emit_op(mut em: Emitter, op: u64, arg: u64, sp: Span) {
     })
 }
 
+// A 2- or 3-item reversal swaps just the outer pair. Never rewrite a
+// join point: another branch may already have a tuple on its stack.
+fn emit_unpack(mut em: Emitter, n: u64, sp: Span) {
+    let end = em.insns.len()
+    if (n == 2 || n == 3) && end != 0 {
+        let last = em.insns[end - 1]
+        if last.op == OP_BUILD_TUPLE && last.arg == n
+            && last.exc_id == cur_exc(em) && last.cold == (em.cold_depth > 0) {
+            for target in em.labels {
+                if target == end.to_i64() {
+                    emit_op(mut em, OP_UNPACK_SEQUENCE, n, sp)
+                    return
+                }
+            }
+            em.insns[end - 1].op = OP_SWAP
+            em.insns[end - 1].span = sp
+            return
+        }
+    }
+    emit_op(mut em, OP_UNPACK_SEQUENCE, n, sp)
+}
+
 pub fn emit_jump(mut em: Emitter, op: u64, target: u32, sp: Span) {
     let exc_id = cur_exc(em)
     em.insns.push(Ins {

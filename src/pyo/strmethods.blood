@@ -124,7 +124,7 @@ pub fn strm_zfill(w: World, mut t: Thread, slf: Val, width: Val) -> Val
     if n >= want { return str_exact(w, mut t, slf) }
     let fill = (want - n).to_u64()
     let r = str_pad(w, mut t, slf, fill, 0, '0')?
-    let sign = str_char(w, r.bits, fill)
+    let sign: u32 = if n == 0 { 0 } else { str_char(w, r.bits, fill) }
     if sign == '+' || sign == '-' {
         str_put(w, r.bits, 0, sign)
         str_put(w, r.bits, fill, '0')
@@ -492,6 +492,12 @@ pub fn strm_encode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     unpack_args(w, mut t, args, "encode", names, 0, 2, 0, mut got)?
     str_codec_arg(w, mut t, "encode", "argument 'encoding'", got[0])?
     str_codec_arg(w, mut t, "encode", "argument 'errors'", got[1])?
+    let n = str_len(w, slf.bits)
+    if n > 1 && str_is_ascii(w, slf.bits) && codec_fast_utf8(w, got[0], got[1]) {
+        let b = bytes_alloc_raw(w, mut t, n)
+        mem_copy(w, b + BYTES_DATA, slf.bits + STR_DATA, words_for_bytes(n))
+        return ptr(b)
+    }
     let out = std.bytes.Bytes.new()
     codec_encode(w, mut t, slf.bits, got[0], got[1], mut out)?
     bytes_new(w, mut t, out.view_of())

@@ -8,9 +8,8 @@
 # uncaught FileNotFoundError raised while the helper is being imported, so the
 # module dies before its first test -- 40 of CPython's test modules did.
 #
-# The path comes from /proc/self/exe, not argv[0]: main() shifts argv past -t,
-# so argv[0] is sometimes "-t", and a bare "./apython" would not survive a
-# chdir.  prefix and the three names beside it follow from its directory.
+# Capture the original process argv[0] before parsing Python arguments.
+# An absolute path survives chdir and preserves a venv's executable link.
 
 import os
 import sys
@@ -43,9 +42,7 @@ import os as _os
 print("argv0 names this file:",
       _os.path.basename(sys.argv[0]).startswith("test_sys_executable"))
 
-# The flags script_helper passes must all be accepted.  They are no-ops here:
-# apython has no site machinery and no environment-driven configuration, so
-# ignoring them is the correct behaviour rather than a stub.
+# The flags script_helper passes must all be present as integers.
 for name in ("ignore_environment", "isolated", "no_site", "no_user_site",
              "dont_write_bytecode", "verbose", "quiet", "optimize"):
     print("flag", name, isinstance(getattr(sys.flags, name), int))

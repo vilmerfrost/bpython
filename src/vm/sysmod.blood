@@ -1,7 +1,6 @@
 /// The `sys` module.
 namespace bpython
 
-pub const SYS_VERSION: str = "3.12.12 (main, Dec 27 2026, 00:00:00) [Blood 0.0.25]"
 const SYS_HEXVERSION: i64 = 0x030C0CF0
 
 fn sys_put_text(w: World, mut t: Thread, d: u64, name: str, text: str)
@@ -448,7 +447,7 @@ fn sys_hash_info(w: World, mut t: Thread) -> Val needs { Sys } {
     ptr(a)
 }
 
-fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
+fn sys_constants(w: World, mut t: Thread, d: u64, exe_path: str) needs { Sys } {
     sys_put_text(w, mut t, d, "version", SYS_VERSION)
     sys_put_text(w, mut t, d, "_framework", "")
     sys_put_text(w, mut t, d, "copyright",
@@ -482,15 +481,15 @@ fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
     sys_put_text(w, mut t, d, "platlibdir", platlib)
     sys_put_text(w, mut t, d, "abiflags", "")
     sys_put_text(w, mut t, d, "float_repr_style", "short")
-    let exe_path = std.sys.Process.self_path() ?? ""
+    let real_exe = std.sys.Process.self_path() ?? "$exe_path"
     let venv_home = sys_pyvenv_home(exe_path)
     let base_pfx = if venv_home.len() > 0 {
         venv_home
-    } else if exe_path.len() > 0 {
-        path_dirname(exe_path)
+    } else if real_exe.len() > 0 {
+        path_dirname(real_exe)
     } else { "" }
     sys_put_text(w, mut t, d, "executable", exe_path)
-    sys_put_text(w, mut t, d, "_base_executable", exe_path)
+    sys_put_text(w, mut t, d, "_base_executable", real_exe)
     sys_put_text(w, mut t, d, "prefix", base_pfx)
     sys_put_text(w, mut t, d, "exec_prefix", base_pfx)
     sys_put_text(w, mut t, d, "base_prefix", base_pfx)
@@ -498,7 +497,9 @@ fn sys_constants(w: World, mut t: Thread, d: u64) needs { Sys } {
     dict_put_text(w, mut t, d, "dont_write_bytecode", TRUE)
     dict_put_text(w, mut t, d, "pycache_prefix", NONE)
     let git_name = str_new(w, mut t, "bpython")
-    let git_t = tuple3(w, mut t, git_name, str_empty(w), str_empty(w))
+    let rev = str_new(w, mut t, BUILD_COMMIT)
+    let git_t = tuple3(w, mut t, git_name, str_empty(w), rev)
+    decref(w, mut t, rev)
     decref(w, mut t, git_name)
     dict_put_text(w, mut t, d, "_git", git_t)
     dict_put_text(w, mut t, d, "__spec__", NONE)
@@ -600,7 +601,7 @@ fn sys_stdlib_module_names(w: World, mut t: Thread) -> Val needs { Sys } {
 
 /// Creates the `sys` module with optional CLI warning options.
 pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
-    first_path: str) needs { Sys } {
+    first_path: str, exe_path: str) needs { Sys } {
     let m = module_new_text(w, mut t, "sys")
     let d = module_dict(w, mut t, m.bits)
     st(w, G_SYS_DICT, d)
@@ -618,7 +619,7 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
     if bh.bits != 0 { dict_put_text(w, mut t, d, "__breakpointhook__", bh) }
     mon_init(w, mut t, d)
     dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "sys", m)
-    sys_constants(w, mut t, d)
+    sys_constants(w, mut t, d, exe_path)
     sys_streams(w, mut t, d)
     sys_import_state(w, mut t, d)
     if warnopts.len() > 0 {
@@ -690,7 +691,7 @@ pub fn sys_set_xoptions(w: World, mut t: Thread, xopts: [str]) needs { Sys } {
 /// Creates the `sys` module. `argv` is the script path followed by its
 /// arguments.
 priv fn sys_init(w: World, mut t: Thread, argv: [str]) needs { Sys } {
-    sys_init_opts(w, mut t, argv, [], "\x01")
+    sys_init_opts(w, mut t, argv, [], "\x01", std.sys.Process.self_path() ?? "")
 }
 
 /// An attribute of `sys` by name, with a new reference, or NULL.

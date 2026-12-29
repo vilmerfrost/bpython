@@ -1380,7 +1380,7 @@ fn compile_import(w: World, mut t: Thread, mut c: CompCtx,
         emit_load_const_val(w, mut t, mut c, imm(0), a.span)
         emit_load_const_val(w, mut t, mut c, NONE, a.span)
         let nidx = emit_add_name(w, mut t, mut c.units[ui].em, a.name)
-        emit_op(mut c.units[ui].em, OP_IMPORT_NAME, nidx, a.span)
+        emit_op(mut c.units[ui].em, OP_IMPORT_NAME, nidx, sp)
         if a.has_asname {
             // Walk dotted module path: a.b.c -> IMPORT_FROM b, IMPORT_FROM c
             let len = a.name.len()
@@ -3099,7 +3099,7 @@ fn compile_target(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
                 }
             }
             if star < 0 {
-                emit_op(mut c.units[ui].em, OP_UNPACK_SEQUENCE, n, sp)
+                emit_unpack(mut c.units[ui].em, n, sp)
             } else {
                 let before = star.to_u64()
                 if before >= 256 {

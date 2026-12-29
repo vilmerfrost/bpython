@@ -69,7 +69,7 @@ Measured on Apple Silicon (`Darwin arm64`, 10 CPUs, Blood `0.0.26` pinned in
 Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
 
 - **Subprocess fast path (`src/ffi/posix_ext_shim.c`):** Replaced the 1,048,576-iteration `close(fd)` fallback loop on macOS (`RLIM_INFINITY`) with async-signal-safe `proc_pidinfo(PROC_PIDLISTFDS)` (macOS) and `/proc/self/fd` `SYS_getdents64` fallback (Linux when `close_range(2)` is unavailable), plus a macOS `posix_spawn()` fast path (`POSIX_SPAWN_CLOEXEC_DEFAULT` + `addchdir`/`addinherit_np`) that avoids `fork()` page-table duplication on common spawns.
-- **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level and debug ranges. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it.
+- **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it.
 - **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
 - **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates, and periodic GC hygiene in `--btest-worker`.
 
@@ -149,6 +149,23 @@ blood build --release -o bpython          # build ./bpython
 python3.12 tools/bench.py --rounds 5      # reproduce benchmark table
 ```
 
+Run `./bpython -h` for options and environment variables. Use `-VV` or
+`sys.version` for the source revision and pinned Blood version.
+
+### Virtual environments
+
+```sh
+./bpython -m venv v1
+v1/bin/python -c 'import sys, sysconfig; print(sys.prefix, sysconfig.get_path("purelib"))'
+```
+
+The interpreter keeps the invoked path in `sys.executable`, including
+symlinks found on `PATH`. The standard library comes from the base install.
+The environment's `pyvenv.cfg` tells `site` where to load installed packages.
+A missing import backed by a sibling CPython extension needs a pure-Python
+build or CPython. Import errors omit frozen loader frames by default.
+Use `-v` to see them.
+
 ### Project packages
 
 Run from a project with an existing virtual environment, or select one explicitly.
@@ -166,6 +183,8 @@ numeric Python 3 minor with that directory. Import order is `PYTHONPATH`,
 script directory, standard library, then project packages. Repeating the
 bundled standard library in `PYTHONPATH` gives it no priority over scripts.
 With `-m`, the working directory still comes first unless safe-path mode is on.
+If `sitecustomize` replaces `sys.path`, bpython prepends the script or command
+entry to the replacement list unless safe-path mode is on.
 Directory lines in `.pth` files support path-based editable installs. Executable lines are
 ignored. Packages must work without CPython C extensions.
 
@@ -209,8 +228,16 @@ Request (one JSON object per line on stdin):
 {"id": 1, "mode": "unittest", "file": "/abs/path/test_foo.py", "repo": "/abs/repo", "sys_path": ["/abs/repo"], "env": {"K": "V"}, "cwd": "/abs/dir"}
 ```
 
-Supported `mode` values: `"unittest"`, `"pytest"`, and `"exec"`. Send
-`{"cmd": "quit"}` or close stdin (EOF) for a clean exit (`0`).
+The worker accepts `unittest` (default), `pytest` and `exec`. An unknown mode
+returns a request error without running the file. To rerun selected unittest
+methods, send names relative to the loaded module.
+
+```json
+{"id": 2, "file": "test_foo.py", "tests": ["T.test_a"]}
+```
+
+Omit `tests` to run the whole module. Only unittest accepts this field.
+Send `{"cmd": "quit"}` or close stdin (EOF) for a clean exit (`0`).
 
 Response (one JSON object per line on stdout):
 

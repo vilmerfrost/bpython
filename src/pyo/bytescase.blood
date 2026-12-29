@@ -403,6 +403,11 @@ pub fn bytesm_decode(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     unpack_args(w, mut t, args, "decode", names, 0, 2, 0, mut got)?
     str_codec_arg(w, mut t, "decode", "argument 'encoding'", got[0])?
     str_codec_arg(w, mut t, "decode", "argument 'errors'", got[1])?
+    if is_exact(w, slf, T_BYTES) && bytes_len(w, slf.bits) > 1
+        && codec_fast_utf8(w, got[0], got[1]) {
+        let s = decode_ascii_bytes(w, mut t, slf.bits, false)
+        if s.bits != 0 { return s }
+    }
     let data = bv_vec(w, bytes_like_view(w, slf))
     codec_decode(w, mut t, data, got[0], got[1])?
 }

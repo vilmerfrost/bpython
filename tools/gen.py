@@ -28,7 +28,9 @@ is "__init__".
 Run from the repository root: python3 tools/gen.py [--check]
 """
 
+import hashlib
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -553,6 +555,32 @@ def emit(path, text, check):
     return True
 
 
+def gen_build():
+    digest = hashlib.sha256()
+    for path in sorted((SRC / "comp").rglob("*.blood")):
+        digest.update(path.relative_to(SRC).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    manifest = (ROOT / "package.blood").read_text()
+    blood = re.search(r'toolchain:\s*"([\d.]+)"', manifest)[1]
+    # Exclude the stamp itself so regenerating it is idempotent.
+    rev = ""
+    # Archives and shallow CI checkouts have no reliable source history.
+    if (ROOT / ".git").exists() and not (ROOT / ".git/shallow").exists():
+        rev = subprocess.check_output(
+            ["git", "log", "-1", "--format=%H", "--", "src", "package.blood",
+             "tools/gen.py", ":(exclude)src/gen/build.blood"],
+            cwd=ROOT, text=True).strip()[:12]
+    stamp = GEN / "build.blood"
+    if not rev and stamp.exists():
+        match = re.search(r'BUILD_COMMIT: str = "([0-9a-f]{12})"', stamp.read_text())
+        if match:
+            rev = match[1]
+    rev = rev or "unknown"
+    return (HEADER + f'\npub const BPYC_COMPILER_HASH: u64 = 0x{digest.hexdigest()[:16]}u64\n'
+            f'pub const BUILD_COMMIT: str = "{rev}"\n'
+            f'pub const SYS_VERSION: str = "3.12.12 (bpython {rev}) [Blood {blood}]"\n')
+
+
 def main():
     check = "--check" in sys.argv[1:]
     GEN.mkdir(exist_ok=True)
@@ -561,6 +589,7 @@ def main():
     nat.collect(names)
     scan_name_tokens(names)
     changed = [
+        emit(GEN / "build.blood", gen_build(), check),
         emit(GEN / "types.blood", gen_types(read_types()), check),
         emit(GEN / "names.blood", gen_names(names), check),
         emit(GEN / "natives.blood", gen_natives(nat, names), check),

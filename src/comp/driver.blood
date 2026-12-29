@@ -123,7 +123,7 @@ fn bpyc_key(w: World, raw: [u8], filename: str, optimize: i64)
     let opt_u = (optimize + 2).to_u64()
     let fn_bytes: [u8] = filename
     let (fh1, fh2) = bpyc_hash_bytes(fn_bytes,
-        0x2D35_8DCC_AA6C_78A5u64 ^ opt_u,
+        0x2D35_8DCC_AA6C_78A5u64 ^ BPYC_COMPILER_HASH ^ opt_u,
         0x8BB8_4B93_962E_ACC9u64 ^ (no_dbg << 16))
     bpyc_hash_bytes(raw, fh1, fh2)
 }
@@ -203,6 +203,35 @@ fn bpyc_write_atomic_nofsync(path: str, data: [u8], tag: u64) -> bool
     renamed
 }
 
+// Cache maintenance is best effort. Never follow sibling links or remove
+// unrelated directories that happen to start with "bpyc-v".
+fn bpyc_prune(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cutoff = std.sys.Clock.wall().ns - 1_209_600_000_000_000i64
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if !entry.name.ends_with(".bpyc") { continue }
+        let path = path_join(dir, entry.name)
+        let info = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if info.kind == std.sys.FileKind.File && info.modified.ns < cutoff {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+    let root = path_dirname(dir)
+    let siblings = std.sys.Fs.list(root) ?? []
+    for entry in siblings {
+        if !entry.name.starts_with("bpyc-v") { continue }
+        let version = std.num.parse_u64(entry.name[6..]) ?? std.u64.MAX
+        if version >= BPYC_VERSION.to_u64() || entry.name != "bpyc-v$version" { continue }
+        let old = path_join(root, entry.name)
+        let info = try { std.sys.Fs.stat(old)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if info.kind == std.sys.FileKind.Dir { std.sys.Fs.remove_tree(old) ?? () }
+    }
+}
+
 fn bpyc_try_store(w: World, mut t: Thread, path: str, raw_len: u64,
     h1: u64, h2: u64, code: Val) needs { Sys } {
     let body = try { marshal_dumps_raw(w, mut t, code, 4)? } catch {
@@ -228,6 +257,8 @@ fn bpyc_try_store(w: World, mut t: Thread, path: str, raw_len: u64,
     let tag = (pid << 16) ^ (t.tid & 0xFFFFu64)
     if !bpyc_write_atomic_nofsync(path, out.view_of(), tag) {
         t.bpyc_state = 2u8
+    } else if (h1 & 255) == 0 {
+        bpyc_prune(t.bpyc_dir)
     }
 }
 

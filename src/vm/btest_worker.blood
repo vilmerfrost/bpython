@@ -116,9 +116,10 @@ def _load_isolated_module(filepath, mod_name):
     return mod
 
 
-def _run_unittest_module(mod):
+def _run_unittest_module(mod, tests):
     loader = unittest.defaultTestLoader
-    suite = loader.loadTestsFromModule(mod)
+    suite = (loader.loadTestsFromModule(mod) if tests is None else
+             loader.loadTestsFromNames(tests, mod))
     res = _BtestResult()
     suite.run(res)
     failed = len(res.failures) + len(res.unexpectedSuccesses)
@@ -267,6 +268,7 @@ def _run_pytest_module(mod, mod_name):
 def _handle_request(req, seq):
     req_id = req.get("id", seq)
     mode = req.get("mode", "unittest")
+    tests = req.get("tests")
     filepath = req.get("file", "")
     repo = req.get("repo")
     extra_paths = req.get("sys_path")
@@ -326,7 +328,20 @@ def _handle_request(req, seq):
         sys.stdout = cap_out
         sys.stderr = cap_err
 
-        if not filepath:
+        if mode not in ("unittest", "pytest", "exec"):
+            errors = 1
+            failures.append({
+                "name": "<request>",
+                "traceback": f"ValueError: unknown mode {mode!r}, expected unittest, pytest or exec\n",
+            })
+        elif "tests" in req and (mode != "unittest" or not isinstance(tests, list)
+                                 or not all(isinstance(s, str) and s for s in tests)):
+            errors = 1
+            failures.append({
+                "name": "<request>",
+                "traceback": "ValueError: 'tests' must be a list of unittest names in unittest mode\n",
+            })
+        elif not filepath:
             errors = 1
             failures.append({
                 "name": "<request>",
@@ -364,7 +379,7 @@ def _handle_request(req, seq):
         else:
             try:
                 mod = _load_isolated_module(filepath, mod_name)
-                passed, failed, errors, skipped, failures = _run_unittest_module(mod)
+                passed, failed, errors, skipped, failures = _run_unittest_module(mod, tests)
             except BaseException:
                 errors = 1
                 failures.append({

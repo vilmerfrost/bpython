@@ -7,7 +7,8 @@ pub const DI_DICT: u64 = 3      // NULL once exhausted
 pub const DI_USED: u64 = 4      // the dict's size when iteration began
 pub const DI_POS: u64 = 5       // next entry number; signed when reversed
 pub const DI_LEN: u64 = 6       // items left to yield
-pub const DI_WORDS: u64 = 7
+pub const DI_RESULT: u64 = 7   // reusable pair, item iterators only
+pub const DI_WORDS: u64 = 8
 
 /// Replaces `DI_USED` once a size change is reported, so that every
 /// later step reports it again.
@@ -121,12 +122,40 @@ pub fn dictiter_next_value(w: World, mut t: Thread, it: Val) -> Val
     newref(w, t, ldv(w, e + E_VALUE))
 }
 
+fn dictiter_items(tp: u64) -> bool {
+    tp == T_DICT_ITEMITER || tp == T_DICT_REVITEMITER
+}
+
+fn dictiter_pair(w: World, mut t: Thread, it: u64, e: u64) -> Val needs { Sys } {
+    let k = ldv(w, e + E_KEY)
+    let v = ldv(w, e + E_VALUE)
+    if ld(w, G_THREADED) != 0 { return tuple2(w, mut t, k, v) }
+    let pair = ld(w, it + DI_RESULT)
+    if pair == 0 {
+        let first = tuple2(w, mut t, k, v)
+        stv(w, it + DI_RESULT, newref(w, t, first))
+        return first
+    }
+    if refcount(w, pair) != 1 { return tuple2(w, mut t, k, v) }
+    // Own the result before releasing old values. Their finalizers can
+    // re-enter next(), and the GC may have untracked this tuple.
+    let result = newref(w, t, ptr(pair))
+    let old_k = tuple_get(w, pair, 0)
+    let old_v = tuple_get(w, pair, 1)
+    tuple_put(w, pair, 0, newref(w, t, k))
+    tuple_put(w, pair, 1, newref(w, t, v))
+    if !gc_is_tracked(w, pair) { gc_track(w, pair) }
+    decref(w, mut t, old_k)
+    decref(w, mut t, old_v)
+    result
+}
+
 // @slot T_DICT_ITEMITER.tp_iternext
 pub fn dictiter_next_item(w: World, mut t: Thread, it: Val) -> Val
     needs { Sys } fails { PyErr } {
     let e = dictiter_step(w, mut t, it.bits)?
     if e == 0 { return NULL }
-    tuple2(w, mut t, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))
+    dictiter_pair(w, mut t, it.bits, e)
 }
 
 // @slot T_DICT_REVKEYITER.tp_iternext
@@ -150,7 +179,7 @@ pub fn dictiter_prev_item(w: World, mut t: Thread, it: Val) -> Val
     needs { Sys } fails { PyErr } {
     let e = dictiter_step_back(w, mut t, it.bits)?
     if e == 0 { return NULL }
-    tuple2(w, mut t, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))
+    dictiter_pair(w, mut t, it.bits, e)
 }
 
 // @slot T_DICT_KEYITER.tp_iter
@@ -241,6 +270,9 @@ pub fn dictiter_length_hint(w: World, mut t: Thread, it: Val) -> Val
 pub fn dictview_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     gc_untrack(w, a)
     decref(w, mut t, ldv(w, a + DV_DICT))
+    if dictiter_items(obj_type(w, a)) {
+        decref(w, mut t, ldv(w, a + DI_RESULT))
+    }
     obj_free(w, mut t, a)
 }
 
@@ -255,6 +287,9 @@ pub fn dictview_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 // @slot T_DICT_ITEMS.tp_traverse
 pub fn dictview_traverse(w: World, a: u64, mut out: Vec<u64>) {
     out.push(ld(w, a + DV_DICT))
+    if dictiter_items(obj_type(w, a)) {
+        out.push(ld(w, a + DI_RESULT))
+    }
 }
 
 // @slot T_DICT_KEYITER.tp_clear
@@ -268,6 +303,9 @@ pub fn dictview_traverse(w: World, a: u64, mut out: Vec<u64>) {
 // @slot T_DICT_ITEMS.tp_clear
 pub fn dictview_clear(w: World, mut t: Thread, a: u64) needs { Sys } {
     clear_slot(w, mut t, a + DV_DICT)
+    if dictiter_items(obj_type(w, a)) {
+        clear_slot(w, mut t, a + DI_RESULT)
+    }
 }
 
 // ---- views ---------------------------------------------------------------

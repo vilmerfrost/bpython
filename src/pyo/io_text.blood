@@ -148,9 +148,8 @@ fn io_find_line_end_str(w: World, s: u64, start: u64, end: u64, univ: bool,
     trans: bool, readnl: Val) -> (u64, bool) {
     if trans {
         // Universal translated: lines end with '\n'.
-        for i in start..end {
-            if str_char(w, s, i) == '\n' { return (i + 1, true) }
-        }
+        let hit = str_find_char(w, s, '\n', start, end)
+        if hit >= 0 { return (hit.to_u64() + 1, true) }
         return (end, false)
     }
     if univ {
@@ -175,9 +174,8 @@ fn io_find_line_end_str(w: World, s: u64, start: u64, end: u64, univ: bool,
         '\n'
     }
     if nlen == 1 {
-        for i in start..end {
-            if str_char(w, s, i) == c0 { return (i + 1, true) }
-        }
+        let hit = str_find_char(w, s, c0, start, end)
+        if hit >= 0 { return (hit.to_u64() + 1, true) }
         return (end, false)
     }
     let c1 = str_char(w, readnl.bits, 1)
@@ -1053,27 +1051,19 @@ fn tio_try_decode_bytes_ascii(w: World, mut t: Thread, a: u64, chunk: Val)
     }
     let pin = ld(w, a + TIO_PENDING_IN)
     if pin != 0 && bytearray_len(w, pin) != 0 { return NULL }
-    let blen = bytes_len(w, chunk.bits)
+    decode_ascii_bytes(w, mut t, chunk.bits, cid == CODEC_LATIN1)
+}
+
+fn decode_ascii_bytes(w: World, mut t: Thread, chunk: u64, latin1: bool)
+    -> Val needs { Sys } {
+    let blen = bytes_len(w, chunk)
     if blen == 0 { return str_empty(w) }
     let words = words_for_bytes(blen)
-    let src = chunk.bits + BYTES_DATA
-    if cid != CODEC_LATIN1 {
-        for wi in 0..words {
-            if (ld(w, src + wi) & 0x8080_8080_8080_8080u64) != 0 {
-                return NULL
-            }
-        }
-        let s = str_alloc_raw(w, mut t, blen, 0x7F)
-        mem_copy(w, s + STR_DATA, src, words)
-        return ptr(s)
-    }
-    let any_hi = false
-    for wi in 0..words {
-        if (ld(w, src + wi) & 0x8080_8080_8080_8080u64) != 0 {
-            any_hi = true
-            break
-        }
-    }
+    let src = chunk + BYTES_DATA
+    let any_hi = for wi in 0..words {
+        if (ld(w, src + wi) & 0x8080_8080_8080_8080u64) != 0 { break true }
+    } else { false }
+    if any_hi && !latin1 { return NULL }
     let s = str_alloc_raw(w, mut t, blen, if any_hi { 0xFF } else { 0x7F })
     mem_copy(w, s + STR_DATA, src, words)
     ptr(s)
@@ -1880,11 +1870,44 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     tio_join_chunks(w, mut t, chunks)
 }
 
+// Only bypass readable()/closed for a live built-in reader. Custom
+// buffers, pending output and lines crossing a chunk use readline.
+fn tio_buffered_line(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
+    let dec = ld(w, a + TIO_DECODED)
+    if dec == 0 || ld(w, G_THREADED) != 0 { return NULL }
+    let buf = ldv(w, a + TIO_BUF)
+    let flags = ld(w, a + TIO_FLAGS)
+    if (flags & TIO_F_OK) == 0 || !is_exact(w, buf, T_BUFFERED_READER)
+        || (ld(w, buf.bits + BUF_STATE) & BUF_S_OK) == 0 { return NULL }
+    let raw = ldv(w, buf.bits + BUF_RAW)
+    if !is_exact(w, raw, T_FILE_IO) || fio_fd(w, raw.bits) < 0 { return NULL }
+    let pending = ld(w, a + TIO_PENDING_OUT)
+    if pending != 0 && bytearray_len(w, pending) != 0 { return NULL }
+    let used = ld(w, a + TIO_DECODED_USED)
+    let n = str_len(w, dec)
+    if used >= n { return NULL }
+    let (cut, found) = io_find_line_end_str(w, dec, used, n,
+        (flags & TIO_F_READ_UNIV) != 0, (flags & TIO_F_READ_TRANS) != 0,
+        ldv(w, a + TIO_READNL))
+    if !found { return NULL }
+    let line = str_slice(w, mut t, dec, used, cut)
+    if cut == n {
+        clear_slot(w, mut t, a + TIO_DECODED)
+        clear_slot(w, mut t, a + TIO_SNAP_RAW)
+        st(w, a + TIO_DECODED_USED, 0)
+    } else {
+        st(w, a + TIO_DECODED_USED, cut)
+    }
+    line
+}
+
 // @slot T_TEXT_IO_WRAPPER.tp_iternext
 pub fn textio_iternext(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
     st_rel(w, a + TIO_TELLING_DISABLED, 1)
+    let ready = tio_buffered_line(w, mut t, a)
+    if ready.bits != 0 { return ready }
     let empty = Args { base: 0, n: 0, kw: NULL }
     let line = textio_readline(w, mut t, slf, empty)?
     if str_len(w, line.bits) == 0 {

@@ -1,0 +1,263 @@
+"""Run with python3.12 after building ./bpython. All writes stay in a temp dir."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = ROOT / "bpython"
+
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env = dict(os.environ, XDG_CACHE_HOME=str(self.root / "cache"),
+                        BPYTHON_NO_BYTECODE_CACHE="0", BPYTHON_NO_VENV="1")
+        for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+            self.env.pop(key, None)
+
+    def cli(self, *args, exe=EXE, status=0, stdin=None):
+        p = subprocess.run([exe, *args], input=stdin, env=self.env, cwd=self.root,
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual(p.returncode, status, p.stderr)
+        return p.stderr if status else p.stdout
+
+    def code(self, source, **kw):
+        return self.cli("-c", textwrap.dedent(source), **kw)
+
+    def test_zfill_boundary(self):
+        self.code("""
+            for i in range(100000):
+                churn = [(i, j) for j in range(8)]
+                assert ''.zfill(8) == '00000000'
+                assert ''.zfill(16) == '0' * 16
+                assert '-5'.zfill(8) == '-0000005'
+        """)
+
+    def test_append(self):
+        self.code("""
+            import sys
+            def append(chunk):
+                s = ''
+                reused = 0
+                for i in range(80000):
+                    old = id(s)
+                    s += chunk
+                    reused += id(s) == old
+                assert s == chunk * 80000 and reused > 79000
+                alias = s
+                s += chunk
+                assert alias == chunk * 80000
+                assert s == chunk * 80001
+            for chunk in ('abcd', 'é', '€', '😀'):
+                append(chunk)
+            def mixed():
+                s = 'x' * 15
+                hash(s)
+                s = s + 'é'
+                assert not s.isascii() and hash(s) == hash('x' * 15 + 'é')
+                s += '😀'
+                assert s == 'x' * 15 + 'é😀'
+                s += s
+                assert s == ('x' * 15 + 'é😀') * 2
+                t = sys.intern(s)
+                s += 'x'
+                assert t + 'x' == s
+            mixed()
+        """)
+
+    def test_venv(self):
+        self.cli("-m", "venv", "v1")
+        root = self.root / "v1"
+        lib = root / "lib/python3.12/site-packages"
+        (lib / "local_probe.py").write_text("answer = 42\n")
+        self.env["PATH"] = str(root / "bin") + os.pathsep + self.env["PATH"]
+        for exe in ("v1/bin/python", "python"):
+            self.code("""
+                import os, sys, sysconfig, local_probe, pip
+                root = os.path.abspath('v1')
+                assert sys.executable == root + '/bin/python', sys.executable
+                assert sys.prefix == sys.exec_prefix == root != sys.base_prefix
+                assert sysconfig.get_path('purelib') == root + '/lib/python3.12/site-packages'
+                assert local_probe.answer == 42 and pip.__file__.startswith(root + '/')
+            """, exe=exe)
+
+    def test_module_class(self):
+        self.code("""
+            from types import ModuleType
+            class M(ModuleType): pass
+            m = ModuleType('probe')
+            m.x = 2
+            m.__class__ = M
+            assert type(m) is M and m.x == 2
+            m.__class__ = ModuleType
+            try: m.__class__ = dict
+            except TypeError: pass
+            else: raise AssertionError
+        """)
+
+    def test_lines(self):
+        self.code(r"""
+            from pathlib import Path
+            p = Path('lines')
+            p.write_bytes(b'hello\n' * 50000)
+            with p.open() as f:
+                assert list(f) == ['hello\n'] * 50000
+                assert f.tell() == p.stat().st_size
+            data = 'a\r\nb\rc\n' + 'x' * 8190 + '\r\né\n€\n😀'
+            p.write_bytes(data.encode())
+            for nl in (None, '', '\n', '\r', '\r\n'):
+                with p.open(newline=nl) as f, p.open(newline=nl) as ref:
+                    assert list(f) == list(iter(ref.readline, ''))
+            f = p.open()
+            next(f)
+            f.close()
+            try: next(f)
+            except ValueError: pass
+            else: raise AssertionError
+        """)
+
+    def test_codecs(self):
+        self.code(r"""
+            for n in (0, 1, 2, 7, 8, 9, 9000, 9001):
+                s, b = 'a'*n, b'a'*n
+                for args in ((), ('utf-8',), ('UTF8',)):
+                    assert s.encode(*args) == b and b.decode(*args) == s
+                    assert (s + 'é').encode(*args) == b + b'\xc3\xa9'
+                    assert (b + b'\xc3\xa9').decode(*args) == s + 'é'
+            assert bytearray(b'abc').decode() == 'abc'
+            assert b'a\xff'.decode(errors='replace') == 'a�'
+            assert 'abc'.encode('utf-16-le') == b'a\0b\0c\0'
+        """)
+
+    def test_dict(self):
+        self.code("""
+            import gc
+            d = dict.fromkeys(range(1000), 1)
+            c = d.copy()
+            assert d == c and c.__sizeof__() == d.__sizeof__()
+            del d[0]
+            assert list(d.copy().items()) == list(d.items()) and 0 in c
+            for it in (iter(c.items()), reversed(c.items())):
+                pair = next(it)
+                old = id(pair)
+                del pair
+                gc.collect()
+                held = next(it)
+                assert id(held) == old
+                saved = tuple(list(held))
+                assert next(it) != held and held == saved
+            d = {'a': 1, 'b': []}
+            it = iter(d.items())
+            next(it)
+            gc.collect()
+            assert gc.is_tracked(next(it))
+            c = d.copy()
+            c['b'].append(c)
+            assert d['b'][0] is c
+            assert [(k,v) for k,v in {1:2,3:4}.items()] == [(1,2),(3,4)]
+            assert [x for x in (3,2,1)] == [3,2,1]
+        """)
+
+    def test_cache(self):
+        digest = hashlib.sha256()
+        for p in sorted((ROOT / "src/comp").rglob("*.blood")):
+            digest.update(p.relative_to(ROOT / "src").as_posix().encode() + b"\0")
+            digest.update(p.read_bytes() + b"\0")
+        self.assertIn(digest.hexdigest()[:16], (ROOT / "src/gen/build.blood").read_text())
+        cache = self.root / "cache/bpython"
+        active = cache / "bpyc-v2"
+        active.mkdir(parents=True)
+        for folder in ("bpyc-v1", "bpyc-v3", "bpyc-vbackup"):
+            (cache / folder).mkdir()
+            (cache / folder / "entry.bpyc").touch()
+        (cache / "bpyc-v0").symlink_to(cache / "bpyc-v3")
+        old = active / "old.bpyc"
+        old.touch()
+        os.utime(old, (1, 1))
+        (active / "fresh.bpyc").touch()
+        self.code("""
+            import os
+            for i in range(8192):
+                compile(b'#' + b'x' * 1200, f'probe{i}.py', 'exec')
+                if not os.path.exists('cache/bpython/bpyc-v1'): break
+        """)
+        self.assertFalse(old.exists())
+        self.assertFalse((cache / "bpyc-v1").exists())
+        self.assertTrue((cache / "bpyc-v0").is_symlink())
+        for name in ("bpyc-v3/entry.bpyc", "bpyc-vbackup/entry.bpyc", "bpyc-v2/fresh.bpyc"):
+            self.assertTrue((cache / name).is_file())
+
+    def test_swap(self):
+        self.code("""
+            import dis
+            for n, stmt in [(2,'a,b=b,a'), (3,'a,b,c=c,a,b')]:
+                ops = [(i.opname, i.arg) for i in dis.get_instructions(compile(stmt, 'x', 'exec'))]
+                assert ('SWAP',n) in ops and ('BUILD_TUPLE',n) not in ops, ops
+            a,b,c = 1,2,3
+            a,b,c = c,a,b
+            assert (a,b,c) == (3,1,2)
+            for flag in (True,False):
+                a,b = (c,1) if flag else (c,2)
+                assert (a,b) == (2,1 if flag else 2)
+            a,*b = (1,2,3)
+            assert b == [2,3]
+        """)
+
+    def test_tracebacks(self):
+        (self.root / "outer.py").write_text("import inner\n")
+        for src in ("import missing_probe\n", "raise ValueError('oops')\n"):
+            (self.root / "inner.py").write_text(src)
+            err = self.cli("outer.py", status=1)
+            for needle in ("outer.py", "inner.py"):
+                self.assertIn(needle, err)
+            self.assertNotIn("<frozen importlib.", err)
+            self.assertNotIn("^", err)
+
+    def test_extension(self):
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("from . import _core\n")
+        for suffix in ("abi3", "cpython-312-test"):
+            file = pkg / f"_core.{suffix}.so"
+            file.touch()
+            err = self.code("import pkg", status=1)
+            self.assertIn("CPython C extension", err)
+            self.assertIn("python3 or a pure-Python build", err)
+            self.assertNotIn("circular import", err)
+            file.unlink()
+        self.assertIn("circular import", self.code("import pkg", status=1))
+
+    def test_help_version(self):
+        help_text = self.cli("-h")
+        for opt in ("-c", "-m", "--btest-worker", "BPYTHON_NO_VENV",
+                    "BPYTHON_NO_BYTECODE_CACHE", "BEXT_PATH"):
+            self.assertIn(opt, help_text)
+        version = self.cli("-VV")
+        self.assertRegex(version, r"bpython [0-9a-f]{12}\) \[Blood 0\.0\.26\]")
+        self.assertIn(self.code("import sys; print(sys.version)").strip(), version)
+
+    def test_worker(self):
+        p = self.root / "test_sample.py"
+        p.write_text("import unittest\nclass T(unittest.TestCase):\n"
+                     " def test_a(self): pass\n def test_b(self): self.fail()\n")
+        requests = [{"mode": "bad"}, {"tests": ["T.test_a"]}, {"tests": ["T.test_b"]},
+                    {"tests": ["T.missing"]}, {}, {"tests": "wrong"}]
+        data = "".join(json.dumps(dict(r, file=str(p))) + "\n" for r in requests)
+        rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=data).splitlines()]
+        self.assertEqual(len(rows), len(requests))
+        for mode in ("bad", "unittest", "pytest", "exec"):
+            self.assertIn(mode, rows[0]["failures"][0]["traceback"])
+        self.assertEqual([(r["passed"], r["failed"], r["errors"]) for r in rows],
+                         [(0,0,1), (1,0,0), (0,1,0), (0,0,1), (1,1,0), (0,0,1)])
+
+
+if __name__ == "__main__":
+    unittest.main()

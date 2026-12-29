@@ -679,6 +679,25 @@ pub fn dict_copy(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
     defer obj_unlock(w, mut t, d, lk)
     let used = dict_len(w, d)
     if used == 0 { return out }
+    let keys = ld(w, d + DICT_KEYS)
+    if used == ld(w, keys + DK_NENTRIES) {
+        let size = ld(w, keys + DK_SIZE)
+        let copy = dk_new(w, mut t, size)
+        let base = dk_entries(w, keys)
+        mem_copy(w, copy, keys, base - keys + used * E_WORDS)
+        for i in 0..used {
+            let e = base + i * E_WORDS
+            let k = ldv(w, e + E_KEY)
+            let v = ldv(w, e + E_VALUE)
+            incref(w, t, k)
+            incref(w, t, v)
+            dict_maybe_track(w, out.bits, k, v)
+        }
+        st(w, out.bits + DICT_KEYS, copy)
+        st(w, out.bits + DICT_USED, used)
+        dict_bump_version(w, out.bits)
+        return out
+    }
     dict_resize(w, mut t, out.bits, used * 3)
     let pos: u64 = 0
     loop {

@@ -1,5 +1,13 @@
 # AGENTS.md — `bpython`
 
+Run `python3.12 tools/check_runtime.py -v` against the release binary for
+string and dict ownership, text iteration, codecs, cache pruning, swaps,
+venvs, import errors, help, build identity and worker test selection.
+Keep `tests` relative to the unittest module. Reject unknown worker modes
+before loading the file. Preserve the invoked symlink when finding a venv.
+Refresh the generated build stamp after committing runtime changes.
+It identifies the last source commit and excludes the stamp itself.
+
 ## Rule #1 — ALWAYS Run `blood guide` First
 Before writing or editing Blood code, run:
 - `blood guide` (core syntax, 5 laws, workflow)
@@ -27,7 +35,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 ## Repo-Specific Notes (`bpython`)
 - **Project imports:** Run `python3.12 tools/check_project_site.py -v` after a release build. Preserve `PYTHONPATH` before the script, the bundled stdlib before project packages, and `VIRTUAL_ENV` before local discovery. Skip discovery for `-S`, `-E`, `-I`, executable `._pth` and `BPYTHON_NO_VENV=1`. Never execute project `.pth` lines. Direct runs emit no `btelemetry` events.
 - **Upstream attribution:** Fork of Jeff Garzik's [`jgarzik/bpython`](https://github.com/jgarzik/bpython) (MIT License) — always preserve MIT attribution and never touch `LICENSE` or `logo/`.
-- **Generated tables (`src/gen/`):** After adding or editing native functions, static types, or static names, run `python3.12 tools/gen.py` and verify with `python3.12 tools/gen.py --check`.
+- **Generated tables (`src/gen/`):** After changing compiler sources, native functions, static types, static names or the toolchain pin, run `python3.12 tools/gen.py` and verify with `python3.12 tools/gen.py --check`.
 - **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (note: on macOS, `bpython` links Homebrew `openssl` and `xz`; no kill switch), `#ifdef __APPLE__` guards in `src/ffi/*.c` (including `proc_pidinfo`/`posix_spawn` subprocess fast paths on Darwin and `close_range`/`/proc/self/fd` on Linux), and the persistent JSONL `--btest-worker` contract (with periodic `gc.collect()` RSS hygiene).
 - **Performance hot paths:** Preserve the content-addressed bytecode cache (`src/comp/driver.blood`, `BPYTHON_NO_BYTECODE_CACHE=1` opt-out, warning-safe, payload checksum, non-fsync atomic rename), `str_alloc_raw`/`bytes_alloc_raw` uninitialized-body allocators, zero-copy `TextIOWrapper`/`World.mem` ASCII decoding, single-buffer `_json` encoder + direct int/float scanner, SWAR `str`/`sre` fast paths, and the O(1) lock-free early return in `heap_room()`. Run `./bpython tools/check_perf_paths.py -v` for focused regressions.
 - Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

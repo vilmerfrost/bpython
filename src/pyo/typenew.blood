@@ -182,8 +182,15 @@ pub fn object_get_class(w: World, mut t: Thread, v: Val) -> Val
     newref(w, t, ptr(type_of(w, v)))
 }
 
-/// `obj.__class__ = cls`, allowed between heap classes whose instances
-/// are laid out alike.
+fn class_change_allowed(w: World, old: u64, new: u64) -> bool {
+    if type_is_subtype(w, old, T_MODULE) && type_is_subtype(w, new, T_MODULE) {
+        return true
+    }
+    type_is_heap(w, old) && type_is_heap(w, new)
+        && ((type_flags(w, old) | type_flags(w, new)) & TPF_IMMUTABLE) == 0
+}
+
+/// Mutable classes and module subclasses must also agree on layout.
 // @setter T_OBJECT.__class__
 pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     needs { Sys } fails { PyErr } {
@@ -196,9 +203,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     }
     let old = type_of(w, v)
     let new = cls.bits
-    if !type_is_heap(w, old) || !type_is_heap(w, new)
-        || (type_flags(w, old) & TPF_IMMUTABLE) != 0
-        || (type_flags(w, new) & TPF_IMMUTABLE) != 0 {
+    if !class_change_allowed(w, old, new) {
         fail type_error2(w, mut t, "__class__ assignment only supported ",
             "for mutable types or ModuleType subclasses")
     }
@@ -214,8 +219,7 @@ pub fn object_set_class(w: World, mut t: Thread, v: Val, cls: Val)
     let lk = obj_lock_leaf(w, v.bits)
     let cur = ld(w, v.bits + OB_TYPE)
     if cur != old {
-        if !type_is_heap(w, cur)
-            || (type_flags(w, cur) & TPF_IMMUTABLE) != 0
+        if !class_change_allowed(w, cur, new)
             || ld(w, cur + TP_BASICSIZE) != ld(w, new + TP_BASICSIZE)
             || ld(w, cur + TP_PRE) != ld(w, new + TP_PRE)
             || solid_base(w, cur) != solid_base(w, new)
