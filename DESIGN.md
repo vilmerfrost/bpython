@@ -344,6 +344,10 @@ Default UTF-8 conversion copies ASCII directly between string and bytes
 storage. Text iteration slices complete lines out of the decoded buffer
 for a live built-in reader. Split lines still use the full readline path.
 
+The generated build stamp records the latest source revision, excluding
+the stamp itself, and the Blood pin from `package.blood`. Archives retain
+the recorded revision. Both `-VV` and `sys.version` read the same value.
+
 The JSON buffer encoder handles exact lists, tuples and unsorted dictionaries.
 It hands off before invoking user callbacks so a later fallback cannot repeat
 `default`, `items` or a sequence subclass's iterator. Text stream snapshots
