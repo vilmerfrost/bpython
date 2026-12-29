@@ -211,6 +211,61 @@ pub fn nld_new_native(w: World, mut t: Thread, decoder: Val, translate: bool)
     ptr(a)
 }
 
+/// Scans a 1-byte (`kind == 1`) string 8 bytes per word for CR (`\r`) and
+/// LF (`\n`). Returns `(has_cr, has_lf)`.
+@overflow(wrap)
+fn nld_scan_u8(w: World, data: u64, olen: u64) -> (bool, bool) {
+    let ones: u64 = 0x0101_0101_0101_0101u64
+    let high: u64 = 0x8080_8080_8080_8080u64
+    let cr_pat: u64 = 0x0D0D_0D0D_0D0D_0D0Du64
+    let lf_pat: u64 = 0x0A0A_0A0A_0A0A_0A0Au64
+    let has_lf = false
+    let full = olen >> 3
+    for wi in 0..full {
+        let word = ld(w, data + wi)
+        let xcr = word ^ cr_pat
+        if ((xcr - ones) & ~xcr & high) != 0 { return (true, has_lf) }
+        if !has_lf {
+            let xlf = word ^ lf_pat
+            if ((xlf - ones) & ~xlf & high) != 0 { has_lf = true }
+        }
+    }
+    let i = full << 3
+    while i < olen {
+        let b = wldb(w, data, i)
+        if b == '\r' { return (true, has_lf) }
+        if b == '\n' { has_lf = true }
+        i += 1
+    }
+    (false, has_lf)
+}
+
+/// Scans a 2-byte (`kind == 2`) string 4 code units per word for CR (`\r`)
+/// and LF (`\n`). Returns `(has_cr, has_lf)`.
+fn nld_scan_u16(w: World, data: u64, olen: u64) -> (bool, bool) {
+    let has_lf = false
+    let full = olen >> 2
+    for wi in 0..full {
+        let word = ld(w, data + wi)
+        let c0 = word & 0xFFFFu64
+        let c1 = (word >> 16) & 0xFFFFu64
+        let c2 = (word >> 32) & 0xFFFFu64
+        let c3 = word >> 48
+        if c0 == 13 || c1 == 13 || c2 == 13 || c3 == 13 { return (true, has_lf) }
+        if !has_lf && (c0 == 10 || c1 == 10 || c2 == 10 || c3 == 10) {
+            has_lf = true
+        }
+    }
+    let i = full << 2
+    while i < olen {
+        let c = ld16(w, data, i)
+        if c == '\r' { return (true, has_lf) }
+        if c == '\n' { has_lf = true }
+        i += 1
+    }
+    (false, has_lf)
+}
+
 /// Runs `IncrementalNewlineDecoder.decode(input, final)`.
 pub fn nld_decode_impl(w: World, mut t: Thread, a: u64, input: Val,
     final_: bool) -> Val needs { Sys } fails { PyErr } {
@@ -251,7 +306,146 @@ pub fn nld_decode_impl(w: World, mut t: Thread, a: u64, input: Val,
     }
 
     if olen > 0 {
-        if !translate {
+        let is_u8 = str_kind(w, output.bits) == 1
+        if is_u8 {
+            let (has_cr, has_lf) = nld_scan_u8(w, output.bits + STR_DATA, olen)
+            if !has_cr {
+                if has_lf { seennl |= NLD_SEEN_LF }
+            } else if str_kind(w, output.bits) == 2 {
+            let (has_cr, has_lf) = nld_scan_u16(w, output.bits + STR_DATA, olen)
+            if !has_cr {
+                if has_lf { seennl |= NLD_SEEN_LF }
+            } else if !translate {
+                let data = output.bits + STR_DATA
+                let i: u64 = 0
+                while i < olen {
+                    let c = ld16(w, data, i)
+                    i += 1
+                    if c == '\n' {
+                        seennl |= NLD_SEEN_LF
+                    } else if c == '\r' {
+                        if i < olen && ld16(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                    }
+                }
+            } else {
+                let data = output.bits + STR_DATA
+                let out: Vec<u32> = Vec.with_capacity(olen)
+                let i: u64 = 0
+                while i < olen {
+                    let c = ld16(w, data, i)
+                    i += 1
+                    if c == '\n' {
+                        seennl |= NLD_SEEN_LF
+                        out.push('\n')
+                    } else if c == '\r' {
+                        if i < olen && ld16(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                        out.push('\n')
+                    } else {
+                        out.push(c)
+                    }
+                }
+                decref(w, mut t, output)
+                output = str_from_chars(w, mut t, out)
+            }
+        } else if !translate {
+                let data = output.bits + STR_DATA
+                let i: u64 = 0
+                while i < olen {
+                    let b = wldb(w, data, i)
+                    i += 1
+                    if b == '\n' {
+                        seennl |= NLD_SEEN_LF
+                    } else if b == '\r' {
+                        if i < olen && wldb(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                    }
+                }
+            } else {
+                let data = output.bits + STR_DATA
+                let out: Vec<u32> = Vec.with_capacity(olen)
+                let i: u64 = 0
+                while i < olen {
+                    let b = wldb(w, data, i)
+                    i += 1
+                    if b == '\n' {
+                        seennl |= NLD_SEEN_LF
+                        out.push('\n')
+                    } else if b == '\r' {
+                        if i < olen && wldb(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                        out.push('\n')
+                    } else {
+                        out.push(b.to_u32())
+                    }
+                }
+                decref(w, mut t, output)
+                output = str_from_chars(w, mut t, out)
+            }
+        } else if str_kind(w, output.bits) == 2 {
+            let (has_cr, has_lf) = nld_scan_u16(w, output.bits + STR_DATA, olen)
+            if !has_cr {
+                if has_lf { seennl |= NLD_SEEN_LF }
+            } else if !translate {
+                let data = output.bits + STR_DATA
+                let i: u64 = 0
+                while i < olen {
+                    let c = ld16(w, data, i)
+                    i += 1
+                    if c == '\n' {
+                        seennl |= NLD_SEEN_LF
+                    } else if c == '\r' {
+                        if i < olen && ld16(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                    }
+                }
+            } else {
+                let data = output.bits + STR_DATA
+                let out: Vec<u32> = Vec.with_capacity(olen)
+                let i: u64 = 0
+                while i < olen {
+                    let c = ld16(w, data, i)
+                    i += 1
+                    if c == '\n' {
+                        seennl |= NLD_SEEN_LF
+                        out.push('\n')
+                    } else if c == '\r' {
+                        if i < olen && ld16(w, data, i) == '\n' {
+                            seennl |= NLD_SEEN_CRLF
+                            i += 1
+                        } else {
+                            seennl |= NLD_SEEN_CR
+                        }
+                        out.push('\n')
+                    } else {
+                        out.push(c)
+                    }
+                }
+                decref(w, mut t, output)
+                output = str_from_chars(w, mut t, out)
+            }
+        } else if !translate {
             let i: u64 = 0
             while i < olen {
                 let c = str_char(w, output.bits, i)
@@ -278,7 +472,7 @@ pub fn nld_decode_impl(w: World, mut t: Thread, a: u64, input: Val,
                 if c == '\n' { seennl |= NLD_SEEN_LF }
             }
             if has_cr {
-                let out: Vec<u32> = []
+                let out: Vec<u32> = Vec.with_capacity(olen)
                 let i: u64 = 0
                 while i < olen {
                     let c = str_char(w, output.bits, i)
@@ -517,13 +711,18 @@ fn tio_decode_bytes(w: World, mut t: Thread, a: u64, raw: [u8],
     final_: bool) -> Val needs { Sys } fails { PyErr } {
     let pin = ld(w, a + TIO_PENDING_IN)
     let plen = if pin != 0 { bytearray_len(w, pin) } else { 0 }
-    let combined = std.bytes.Bytes.with_capacity(plen + raw.len())
-    if plen > 0 {
-        bv_out(w, bytearray_view(w, pin), mut combined)
-        bytearray_resize(w, mut t, pin, 0)?
+    if plen == 0 {
+        return tio_decode_slice(w, mut t, a, pin, raw, final_)?
     }
+    let combined = std.bytes.Bytes.with_capacity(plen + raw.len())
+    bv_out(w, bytearray_view(w, pin), mut combined)
+    bytearray_resize(w, mut t, pin, 0)?
     if raw.len() > 0 { combined.push_bytes(raw) }
-    let data = combined.view_of()
+    tio_decode_slice(w, mut t, a, pin, combined.view_of(), final_)?
+}
+
+fn tio_decode_slice(w: World, mut t: Thread, a: u64, pin: u64, data: [u8],
+    final_: bool) -> Val needs { Sys } fails { PyErr } {
     if data.len() == 0 { return str_empty(w) }
 
     let cid = ld(w, a + TIO_CODEC_ID)
@@ -887,6 +1086,53 @@ pub fn textio_construct(w: World, mut t: Thread, buffer: Val, enc: Val,
     ptr(a)
 }
 
+/// Zero-copy World.mem-to-World.mem ASCII fast path for decoding a `T_BYTES`
+/// object directly into a `T_STR` when `TIO_PENDING_IN` is empty and the codec
+/// is UTF-8 / ASCII / Latin-1. Returns `NULL` if non-ASCII or special handling
+/// is needed.
+fn tio_try_decode_bytes_ascii(w: World, mut t: Thread, a: u64, chunk: Val)
+    -> Val needs { Sys } {
+    if !is_exact(w, chunk, T_BYTES) { return NULL }
+    let cid = ld(w, a + TIO_CODEC_ID)
+    if cid != CODEC_UTF8 && cid != CODEC_ASCII && cid != CODEC_LATIN1 {
+        return NULL
+    }
+    let pin = ld(w, a + TIO_PENDING_IN)
+    if pin != 0 && bytearray_len(w, pin) != 0 { return NULL }
+    let blen = bytes_len(w, chunk.bits)
+    if blen == 0 { return str_empty(w) }
+    let words = words_for_bytes(blen)
+    let src = chunk.bits + BYTES_DATA
+    if cid != CODEC_LATIN1 {
+        for wi in 0..words {
+            if (ld(w, src + wi) & 0x8080_8080_8080_8080u64) != 0 {
+                return NULL
+            }
+        }
+        let s = str_alloc_raw(w, mut t, blen, 0x7F)
+        mem_copy(w, s + STR_DATA, src, words)
+        return ptr(s)
+    }
+    let any_hi = false
+    for wi in 0..words {
+        if (ld(w, src + wi) & 0x8080_8080_8080_8080u64) != 0 {
+            any_hi = true
+            break
+        }
+    }
+    let s = str_alloc_raw(w, mut t, blen, if any_hi { 0xFF } else { 0x7F })
+    mem_copy(w, s + STR_DATA, src, words)
+    ptr(s)
+}
+
+fn tio_decode_chunk_val(w: World, mut t: Thread, a: u64, chunk: Val,
+    final_: bool) -> Val needs { Sys } fails { PyErr } {
+    let fast = tio_try_decode_bytes_ascii(w, mut t, a, chunk)
+    if fast.bits != 0 { return fast }
+    let raw_v = bytes_like_vec(w, mut t, chunk)?
+    tio_decode_bytes(w, mut t, a, raw_v, final_)?
+}
+
 /// Reads and decodes one chunk from `buffer` into `TIO_DECODED`.
 /// Returns true if any characters were decoded, false on EOF.
 fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
@@ -925,15 +1171,14 @@ fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
                 "underlying read() should have returned a bytes object")
         }
         let eof = bytes_len(w, chunk.bits) == 0
-        let raw_snap = std.bytes.Bytes.new()
         let pin = ld(w, a + TIO_PENDING_IN)
-        if pin != 0 && bytearray_len(w, pin) > 0 {
+        let plen = if pin != 0 { bytearray_len(w, pin) } else { 0 }
+        let raw_snap = std.bytes.Bytes.new()
+        if seekable && plen > 0 {
             bv_out(w, bytearray_view(w, pin), mut raw_snap)
+            bytes_out_all(w, chunk.bits, mut raw_snap)
         }
-        bytes_out_all(w, chunk.bits, mut raw_snap)
-
-        let raw_v = bytes_like_vec(w, mut t, chunk)?
-        let text = tio_decode_bytes(w, mut t, a, raw_v, eof)?
+        let text = tio_decode_chunk_val(w, mut t, a, chunk, eof)?
         let nld = ld(w, a + TIO_NLDEC)
         if nld != 0 {
             let trans = try { nld_decode_impl(w, mut t, nld, text, eof)? }
@@ -950,8 +1195,16 @@ fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
             set_slot(w, mut t, a + TIO_DECODED, text)
             st(w, a + TIO_DECODED_USED, 0)
             st(w, a + TIO_SNAP_POS, snap_pos)
-            let sraw = bytes_new(w, mut t, raw_snap.view_of())
-            set_slot(w, mut t, a + TIO_SNAP_RAW, sraw)
+            if seekable {
+                let sraw = if plen > 0 {
+                    bytes_new(w, mut t, raw_snap.view_of())
+                } else {
+                    newref(w, t, chunk)
+                }
+                set_slot(w, mut t, a + TIO_SNAP_RAW, sraw)
+            } else {
+                clear_slot(w, mut t, a + TIO_SNAP_RAW)
+            }
             return true
         }
         decref(w, mut t, text)
@@ -1446,6 +1699,18 @@ pub fn textio_write(w: World, mut t: Thread, slf: Val, s: Val) -> Val
     imm(orig_len.to_i64())
 }
 
+fn tio_join_chunks(w: World, mut t: Thread, chunks: [Val]) -> Val
+    needs { Sys } {
+    let res = if chunks.len() == 0 {
+        str_empty(w)
+    } else if chunks.len() == 1 {
+        newref(w, t, chunks[0])
+    } else {
+        str_concat_vals(w, mut t, chunks)
+    }
+    res
+}
+
 // @meth T_TEXT_IO_WRAPPER.read
 pub fn textio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
@@ -1463,7 +1728,61 @@ pub fn textio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     tio_writeflush(w, mut t, a)?
     if size == 0 { return str_empty(w) }
 
-    let out: Vec<u32> = []
+    if size < 0 {
+        // Read-all fast path (matches CPython): drain decoded buffer, then
+        // call buffer.read() once and decode directly with zero Vec<u32> copy.
+        let prefix = NULL
+        let dec0 = ld(w, a + TIO_DECODED)
+        if dec0 != 0 {
+            let dlen = str_len(w, dec0)
+            let used = ld(w, a + TIO_DECODED_USED)
+            if used < dlen {
+                prefix = if used == 0 {
+                    newref(w, t, ptr(dec0))
+                } else {
+                    str_slice(w, mut t, dec0, used, dlen)
+                }
+            }
+            clear_slot(w, mut t, a + TIO_DECODED)
+            st(w, a + TIO_DECODED_USED, 0)
+            clear_slot(w, mut t, a + TIO_SNAP_RAW)
+        }
+        defer decref(w, mut t, prefix)
+        let raw_chunk = call_method0(w, mut t, buf0, S_READ)?
+        defer decref(w, mut t, raw_chunk)
+        if !is_bytes(w, raw_chunk) {
+            fail type_error(w, mut t,
+                "underlying read() should have returned a bytes object")
+        }
+        let text = tio_decode_chunk_val(w, mut t, a, raw_chunk, true)?
+        let nld = ld(w, a + TIO_NLDEC)
+        if nld != 0 {
+            let trans = try { nld_decode_impl(w, mut t, nld, text, true)? }
+                catch {
+                    PyErr { .. } => {
+                        decref(w, mut t, text)
+                        fail PyErr {}
+                    }
+                }
+            decref(w, mut t, text)
+            text = trans
+        }
+        if prefix.bits == 0 { return text }
+        if str_len(w, text.bits) == 0 {
+            decref(w, mut t, text)
+            return newref(w, t, prefix)
+        }
+        let joined = str_concat(w, mut t, prefix.bits, text.bits)
+        decref(w, mut t, text)
+        return joined
+    }
+
+    let want = size.to_u64()
+    let got_chars: u64 = 0
+    let chunks: Vec<Val> = []
+    defer {
+        for i in 0..chunks.len() { decref(w, mut t, chunks[i]) }
+    }
     loop {
         let dec = ld(w, a + TIO_DECODED)
         if dec != 0 {
@@ -1471,13 +1790,15 @@ pub fn textio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             let used = ld(w, a + TIO_DECODED_USED)
             if used < dlen {
                 let avail = dlen - used
-                let take = if size < 0 { avail } else {
-                    let need = size.to_u64() - out.len()
-                    if need < avail { need } else { avail }
+                let need = want - got_chars
+                let take = if need < avail { need } else { avail }
+                let piece = if used == 0 && take == dlen {
+                    newref(w, t, ptr(dec))
+                } else {
+                    str_slice(w, mut t, dec, used, used + take)
                 }
-                for i in used..(used + take) {
-                    out.push(str_char(w, dec, i))
-                }
+                chunks.push(piece)
+                got_chars += take
                 if used + take >= dlen {
                     clear_slot(w, mut t, a + TIO_DECODED)
                     st(w, a + TIO_DECODED_USED, 0)
@@ -1485,12 +1806,12 @@ pub fn textio_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 } else {
                     st(w, a + TIO_DECODED_USED, used + take)
                 }
-                if size >= 0 && out.len() >= size.to_u64() { break }
+                if got_chars >= want { break }
             }
         }
         if !tio_read_chunk(w, mut t, a)? { break }
     }
-    str_from_chars(w, mut t, out)
+    tio_join_chunks(w, mut t, chunks)
 }
 
 // @meth T_TEXT_IO_WRAPPER.readline
@@ -1521,7 +1842,12 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let crlf_nl = !univ && readnl.bits != 0 && str_len(w, readnl.bits) == 2
         && str_char(w, readnl.bits, 0) == '\r'
         && str_char(w, readnl.bits, 1) == '\n'
-    let out: Vec<u32> = []
+    let chunks: Vec<Val> = []
+    let got_chars: u64 = 0
+    let last_was_cr = false
+    defer {
+        for i in 0..chunks.len() { decref(w, mut t, chunks[i]) }
+    }
 
     loop {
         let dec = ld(w, a + TIO_DECODED)
@@ -1529,9 +1855,10 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             let dlen = str_len(w, dec)
             let used = ld(w, a + TIO_DECODED_USED)
             if used < dlen {
-                if crlf_nl && out.len() > 0 && out[out.len() - 1] == '\r'
+                if crlf_nl && last_was_cr
                     && str_char(w, dec, used) == '\n' {
-                    out.push('\n')
+                    chunks.push(str_from_char(w, mut t, '\n'))
+                    got_chars += 1
                     if used + 1 >= dlen {
                         clear_slot(w, mut t, a + TIO_DECODED)
                         st(w, a + TIO_DECODED_USED, 0)
@@ -1542,12 +1869,21 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                     break
                 }
                 let end = if limit < 0 { dlen } else {
-                    let need = limit.to_u64() - out.len()
+                    let need = limit.to_u64() - got_chars
                     if used + need < dlen { used + need } else { dlen }
                 }
                 let (cut, found) = io_find_line_end_str(w, dec, used, end,
                     univ, trans, readnl)
-                for i in used..cut { out.push(str_char(w, dec, i)) }
+                let piece = if used == 0 && cut == dlen {
+                    newref(w, t, ptr(dec))
+                } else {
+                    str_slice(w, mut t, dec, used, cut)
+                }
+                if cut > used {
+                    last_was_cr = str_char(w, dec, cut - 1) == '\r'
+                }
+                chunks.push(piece)
+                got_chars += cut - used
                 if cut >= dlen {
                     clear_slot(w, mut t, a + TIO_DECODED)
                     st(w, a + TIO_DECODED_USED, 0)
@@ -1555,14 +1891,14 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 } else {
                     st(w, a + TIO_DECODED_USED, cut)
                 }
-                if found || (limit >= 0 && out.len() >= limit.to_u64()) {
+                if found || (limit >= 0 && got_chars >= limit.to_u64()) {
                     break
                 }
             }
         }
         if !tio_read_chunk(w, mut t, a)? { break }
     }
-    str_from_chars(w, mut t, out)
+    tio_join_chunks(w, mut t, chunks)
 }
 
 // @slot T_TEXT_IO_WRAPPER.tp_iternext

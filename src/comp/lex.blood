@@ -1172,6 +1172,7 @@ fn lex_read_hex_n(s: [u8], at: u64, count: u64) -> (u32, u64, bool) {
 fn lex_syntax_warning(w: World, mut t: Thread, lx: Lexer, msg: str,
     sp: Span) needs { Sys } fails { PyErr } {
     if lx.allow_error_tokens { return }
+    t.compile_warns += 1
     let ok = try {
         warn_syntax_explicit(w, mut t, msg, lx.filename, sp.lineno.to_u64())?
         true

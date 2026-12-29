@@ -457,6 +457,15 @@ fn marshal_check_version(w: World, mut t: Thread, v: Val) -> i64
     n
 }
 
+pub fn marshal_dumps_raw(w: World, mut t: Thread, v: Val, version: i64)
+    -> std.bytes.Bytes needs { Sys } fails { PyErr } {
+    let mw = mw_new(version)
+    errdefer mw_release_keep(w, mut t, mut mw)
+    w_object(w, mut t, mut mw, v)?
+    mw_release_keep(w, mut t, mut mw)
+    move mw.out
+}
+
 pub fn marshal_dumps(w: World, mut t: Thread, v: Val, version: i64) -> Val
     needs { Sys } fails { PyErr } {
     audit2(w, mut t, "marshal.dumps", v, imm(version))?

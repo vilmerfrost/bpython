@@ -144,7 +144,9 @@ fn sre_acquire_input(w: World, mut t: Thread, string: Val)
     if is_str(w, string) {
         let inp = SreInput {
             isbytes: false,
+            kind: str_kind(w, string.bits).to_u8(),
             base: string.bits,
+            data: string.bits + STR_DATA,
             off: 0,
             len: str_len(w, string.bits),
         }
@@ -159,7 +161,9 @@ fn sre_acquire_input(w: World, mut t: Thread, string: Val)
     }
     let inp = SreInput {
         isbytes: true,
+        kind: 1u8,
         base: buf.base,
+        data: buf.base,
         off: buf.off.to_u64(),
         len: buf.len,
     }
@@ -1187,7 +1191,7 @@ fn sre_pat_subx(w: World, mut t: Thread, slf: Val, args: Args, name: str,
         } catch {
             PyErr { .. } => {
                 err_clear(w, mut t)
-                (SreInput { isbytes: false, base: 0, off: 0, len: 0 },
+                (SreInput { isbytes: false, kind: 1u8, base: 0, data: 0, off: 0, len: 0 },
                     pybuf_empty())
             }
         }

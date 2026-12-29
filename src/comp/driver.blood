@@ -30,10 +30,224 @@ pub fn compile_str(w: World, mut t: Thread, src: str, filename: str,
     compile_ast(w, mut t, arena, optimize, flags)?
 }
 
+const BPYC_MAGIC_0: u8 = 'B'
+const BPYC_MAGIC_1: u8 = 'P'
+const BPYC_MAGIC_2: u8 = 'Y'
+const BPYC_MAGIC_3: u8 = 'C'
+const BPYC_VERSION: u32 = 1u32
+const BPYC_HEADER_LEN: u64 = 32
+const BPYC_MIN_BYTES: u64 = 1024
+
+@overflow(wrap)
+fn bpyc_hash_bytes(data: [u8], seed1: u64, seed2: u64) -> (u64, u64) {
+    let h1 = seed1 ^ (data.len() * 0x9E37_79B9_7F4A_7C15u64)
+    let h2 = seed2 ^ (data.len() * 0xBF58_476D_1CE4_E5B9u64)
+    let i: u64 = 0
+    let n = data.len()
+    while i + 8 <= n {
+        let w0 = std.bytes.load_u64_le(data, i)
+        let m1 = (h1 ^ w0).mul_wide(0xA076_1D64_78BD_642Fu64)
+        h1 = m1.hi ^ m1.lo
+        let m2 = (h2 ^ w0).mul_wide(0xE703_7ED1_A0B4_28DBu64)
+        h2 = m2.hi ^ m2.lo
+        i += 8
+    }
+    if i < n {
+        let tail: u64 = 0
+        let sh: u64 = 0
+        while i < n {
+            tail |= data[i].to_u64() << sh
+            sh += 8
+            i += 1
+        }
+        let m1 = (h1 ^ tail).mul_wide(0xA076_1D64_78BD_642Fu64)
+        h1 = m1.hi ^ m1.lo
+        let m2 = (h2 ^ tail).mul_wide(0xE703_7ED1_A0B4_28DBu64)
+        h2 = m2.hi ^ m2.lo
+    }
+    let f1 = h1.mul_wide(0x94D0_49BB_1331_11EBu64)
+    let f2 = h2.mul_wide(0x2545_F491_4F6C_DD1Du64)
+    (f1.hi ^ f1.lo, f2.hi ^ f2.lo)
+}
+
+fn bpyc_hex16(mut out: std.bytes.Bytes, v: u64) {
+    let sh: u64 = 60
+    loop {
+        let d = ((v >> sh) & 0xFu64).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+        if sh == 0 { break }
+        sh -= 4
+    }
+}
+
+/// Initializes the content-addressed bytecode cache directory from startup env.
+pub fn bpyc_init_from_world(w: World, mut t: Thread) needs { Sys } {
+    let off = world_env_get(w, "BPYTHON_NO_BYTECODE_CACHE")
+    if off == "1" {
+        t.bpyc_state = 2u8
+        return
+    }
+    let xdg = world_env_get(w, "XDG_CACHE_HOME")
+    let dir = if xdg.len() > 0 {
+        "$xdg/bpython/bpyc-v1"
+    } else {
+        let home = world_env_get(w, "HOME")
+        if home.len() > 0 {
+            "$home/.cache/bpython/bpyc-v1"
+        } else {
+            let tmp = world_env_get(w, "TMPDIR")
+            if tmp.len() > 0 { "$tmp/bpython-bpyc-v1" }
+            else { "/tmp/bpython-bpyc-v1" }
+        }
+    }
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        t.bpyc_state = 2u8
+        return
+    }
+    t.bpyc_dir = dir
+    t.bpyc_state = 1u8
+}
+
+fn bpyc_resolve_dir(t: Thread) -> bool {
+    t.bpyc_state == 1u8
+}
+
+fn bpyc_key(w: World, raw: [u8], filename: str, optimize: i64)
+    -> (u64, u64) {
+    let no_dbg: u64 = if (ld(w, G_CLI_FLAGS) & CLIF_NO_DEBUG_RANGES) != 0 {
+        1u64
+    } else { 0u64 }
+    let opt_u = (optimize + 2).to_u64()
+    let fn_bytes: [u8] = filename
+    let (fh1, fh2) = bpyc_hash_bytes(fn_bytes,
+        0x2D35_8DCC_AA6C_78A5u64 ^ opt_u,
+        0x8BB8_4B93_962E_ACC9u64 ^ (no_dbg << 16))
+    bpyc_hash_bytes(raw, fh1, fh2)
+}
+
+fn bpyc_path_for(dir: str, h1: u64, h2: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(dir.len() + 40)
+    b.push_str(dir)
+    b.push_byte('/')
+    bpyc_hex16(mut b, h1)
+    bpyc_hex16(mut b, h2)
+    b.push_str(".bpyc")
+    b.to_str() ?? ""
+}
+
+fn bpyc_try_load(w: World, mut t: Thread, path: str, raw_len: u64,
+    h1: u64, h2: u64) -> Val needs { Sys } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return NULL,
+    }
+    if data.len() <= BPYC_HEADER_LEN { return NULL }
+    if data[0] != BPYC_MAGIC_0 || data[1] != BPYC_MAGIC_1
+        || data[2] != BPYC_MAGIC_2 || data[3] != BPYC_MAGIC_3 {
+        return NULL
+    }
+    let ver = std.bytes.load_u32_le(data, 4)
+    if ver != BPYC_VERSION { return NULL }
+    if std.bytes.load_u64_le(data, 8) != raw_len { return NULL }
+    if std.bytes.load_u64_le(data, 16) != h1 { return NULL }
+    if std.bytes.load_u64_le(data, 24) != h2 { return NULL }
+    let code = try { marshal_loads(w, mut t, data[BPYC_HEADER_LEN..])? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            return NULL
+        }
+    }
+    if !is_exact(w, code, T_CODE) {
+        decref(w, mut t, code)
+        return NULL
+    }
+    code
+}
+
+fn bpyc_write_atomic_nofsync(path: str, data: [u8], tag: u64) -> bool
+    needs { Sys } {
+    let tmp = "$path.tmp.$tag"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),
+            std.sys.OpenHow.Truncate, 0o600u32)?
+    } catch { std.sys.IoError { .. } => return false }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let closed = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote || !closed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        return false
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp, path)?  // bsynth-ok: reconstructible content-hashed bytecode cache validated on read
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    renamed
+}
+
+fn bpyc_try_store(w: World, mut t: Thread, path: str, raw_len: u64,
+    h1: u64, h2: u64, code: Val) needs { Sys } {
+    let body = try { marshal_dumps_raw(w, mut t, code, 4)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            return
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(BPYC_HEADER_LEN + body.len())
+    out.push_byte(BPYC_MAGIC_0)
+    out.push_byte(BPYC_MAGIC_1)
+    out.push_byte(BPYC_MAGIC_2)
+    out.push_byte(BPYC_MAGIC_3)
+    out.push_u32_le(BPYC_VERSION)
+    out.push_u64_le(raw_len)
+    out.push_u64_le(h1)
+    out.push_u64_le(h2)
+    out.push_bytes(body.view_of())
+    let pid = std.sys.Process.pid().to_u64()
+    let tag = (pid << 16) ^ (t.tid & 0xFFFFu64)
+    if !bpyc_write_atomic_nofsync(path, out.view_of(), tag) {
+        t.bpyc_state = 2u8
+    }
+}
+
 /// Decodes raw source bytes (BOM + PEP 263 cookie) and compiles them.
 pub fn compile_bytes(w: World, mut t: Thread, raw: [u8], filename: str,
     mode: u8, flags: u64, optimize: i64) -> Val
     needs { Sys } fails { PyErr } {
+    let cacheable = mode == PARSE_EXEC && flags == 0
+        && raw.len() >= BPYC_MIN_BYTES && filename.ends_with(".py")
+        && ld(w, G_SYS_DICT) != 0
+    if cacheable && bpyc_resolve_dir(t) {
+        let (h1, h2) = bpyc_key(w, raw, filename, optimize)
+        let cpath = bpyc_path_for(t.bpyc_dir, h1, h2)
+        if cpath.len() > 0 {
+            let hit = bpyc_try_load(w, mut t, cpath, raw.len(), h1, h2)
+            if hit.bits != 0 { return hit }
+        }
+        let warns0 = t.compile_warns
+        let src = lex_decode_source(w, mut t, raw, filename)?
+        let code = compile_str(w, mut t, src, filename, mode, flags, optimize)?
+        if cpath.len() > 0 && t.compile_warns == warns0
+            && is_exact(w, code, T_CODE) {
+            bpyc_try_store(w, mut t, cpath, raw.len(), h1, h2, code)
+        }
+        return code
+    }
     let src = lex_decode_source(w, mut t, raw, filename)?
     compile_str(w, mut t, src, filename, mode, flags, optimize)?
 }
@@ -145,21 +359,15 @@ fn check_ast_mode(w: World, mut t: Thread, root: AstMod, mode: u8,
 fn source_bytes_like(w: World, mut t: Thread, v: Val) -> (Vec<u8>, bool)
     needs { Sys } fails { PyErr } {
     if has_flag(w, v, TPF_BYTES) {
-        let out = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.with_capacity(bytes_len(w, v.bits))
         bytes_out_all(w, v.bits, mut out)
-        let vec: Vec<u8> = []
-        let view: [u8] = out.view_of()
-        for b in view { vec.push(b) }
-        return (vec, true)
+        return (std.bytes.Bytes.into_vec(move out), true)
     }
     if is_bytearray(w, v) {
         let bv = bytearray_view(w, v.bits)
-        let out = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.with_capacity(bv.len)
         bytes_out(w, bv.base, bv.off, bv.len, mut out)
-        let vec: Vec<u8> = []
-        let view: [u8] = out.view_of()
-        for b in view { vec.push(b) }
-        return (vec, true)
+        return (std.bytes.Bytes.into_vec(move out), true)
     }
     if is_exact(w, v, T_MEMORYVIEW) {
         let b = try { call_method0(w, mut t, v, S_TOBYTES)? } catch {

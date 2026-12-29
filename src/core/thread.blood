@@ -78,6 +78,13 @@ pub linear struct Thread {
     pub trace_frame: u64
     /// Per-thread net allocated blocks delta for `sys.getallocatedblocks()`.
     pub alloc_blocks: i64
+    /// Counter bumped on SyntaxWarning during compilation (prevents caching
+    /// sources that emit compile-time warnings).
+    pub compile_warns: u64
+    /// Cached directory for content-addressed bytecode cache (`0`=unchecked,
+    /// `1`=enabled, `2`=disabled).
+    pub bpyc_dir: str
+    pub bpyc_state: u8
     /// 8-word node on `G_THREAD_REG` exposing `tid`, `frame`, and `handled`.
     pub state_node: u64
     /// Optional owned handle to the shared `World` (populated on live OS threads
@@ -128,6 +135,9 @@ pub fn Thread.new(tid: u64) -> Thread {
         trace_event: 0,
         trace_frame: 0,
         alloc_blocks: 0,
+        compile_warns: 0,
+        bpyc_dir: "",
+        bpyc_state: 0u8,
         state_node: 0,
         world_owner: [],
     }

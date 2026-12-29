@@ -380,10 +380,15 @@ priv fn block_is_live(w: World, a: u64) -> bool {
 /// both never-used heap top and coalesced free extents in `G_BUMP_FREE`.
 pub fn heap_room(w: World) -> u64 {
     let end = ld(w, G_HEAP_END)
+    let top = ld_acq(w, G_HEAP_TOP)
+    let tail = if top >= end { 0 } else { end - top }
+    // Every coalesced extent in G_BUMP_FREE lies within [HEAP_BASE, top),
+    // so when tail >= top, tail is strictly larger than any free extent.
+    if tail >= top { return tail }
     if ld(w, G_GLOBAL_FREE) != 0 && ld_acq(w, G_BUMP_FREE) != 0 {
         spin_lock(w, G_GLOBAL_FREE_LOCK)
-        let top = ld_acq(w, G_HEAP_TOP)
-        let best = if top >= end { 0 } else { end - top }
+        let cur_top = ld_acq(w, G_HEAP_TOP)
+        let best = if cur_top >= end { 0 } else { end - cur_top }
         let cur = ld(w, G_BUMP_FREE)
         while cur != 0 {
             let len = ld(w, cur + 1)
@@ -393,6 +398,5 @@ pub fn heap_room(w: World) -> u64 {
         spin_unlock(w, G_GLOBAL_FREE_LOCK)
         return best
     }
-    let top = ld_acq(w, G_HEAP_TOP)
-    if top >= end { 0 } else { end - top }
+    tail
 }

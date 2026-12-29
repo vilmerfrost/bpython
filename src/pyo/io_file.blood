@@ -621,20 +621,11 @@ pub fn fileio_flush(w: World, mut t: Thread, slf: Val) -> Val
 
 const FIO_MAX_SINGLE_READ: u64 = 16_777_216
 
-/// Reads up to `n` bytes from FileIO `a`, appending into `buf`.
-/// Returns `.Some(got)` on success (including `0` at EOF), or `.None` on
-/// non-blocking `EAGAIN`/`EWOULDBLOCK`.
-fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
-    mut buf: std.bytes.Bytes) -> Option<u64> needs { Sys } fails { PyErr } {
-    let fd = fio_check_closed(w, mut t, a)?
-    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
-        fail io_unsupported(w, mut t, "File not open for reading")
-    }
-    if n == 0 { return .Some(0) }
-    let cap = if n < FIO_MAX_SINGLE_READ { n } else { FIO_MAX_SINGLE_READ }
-    let v: Vec<u8> = Vec.with_capacity(cap)
-    for _ in 0..cap { v.push(0) }
-    let bb = std.bytes.Bytes.from_vec(move v)
+/// Reads up to `cap` bytes from raw `fd` into reusable scratch buffer `bb`,
+/// appending the read bytes into `buf`.
+fn fio_read_into_scratch(w: World, mut t: Thread, fd: i32,
+    mut bb: std.bytes.Bytes, cap: u64, mut buf: std.bytes.Bytes)
+    -> Option<u64> needs { Sys } fails { PyErr } {
     loop {
         thread_detach(w, mut t)
         let r: Result<i64, std.os.Errno> = try {
@@ -645,8 +636,7 @@ fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
             Result.Ok(got) => {
                 let g = got.to_u64()
                 if g > 0 {
-                    let view: [u8] = bb.view_of()
-                    for i in 0..g { buf.push_byte(view[i]) }
+                    buf.push_bytes(bb.view_of()[0..g])
                 }
                 return .Some(g)
             }
@@ -662,23 +652,46 @@ fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
     }
 }
 
+/// Reads up to `n` bytes from FileIO `a`, appending into `buf`.
+/// Returns `.Some(got)` on success (including `0` at EOF), or `.None` on
+/// non-blocking `EAGAIN`/`EWOULDBLOCK`.
+fn fio_read_chunk(w: World, mut t: Thread, a: u64, n: u64,
+    mut buf: std.bytes.Bytes) -> Option<u64> needs { Sys } fails { PyErr } {
+    let fd = fio_check_closed(w, mut t, a)?
+    if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
+        fail io_unsupported(w, mut t, "File not open for reading")
+    }
+    if n == 0 { return .Some(0) }
+    let cap = if n < FIO_MAX_SINGLE_READ { n } else { FIO_MAX_SINGLE_READ }
+    let bb = std.bytes.Bytes.from_vec(Vec.filled(cap, 0u8))
+    fio_read_into_scratch(w, mut t, fd, mut bb, cap, mut buf)?
+}
+
 // @meth0 T_FILE_IO.readall
 pub fn fileio_readall(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
     let a = slf.bits
-    let _ = fio_check_closed(w, mut t, a)?
+    let fd = fio_check_closed(w, mut t, a)?
     if (fio_flags(w, a) & FIO_F_READABLE) == 0 {
         fail io_unsupported(w, mut t, "File not open for reading")
     }
+    // Start with a 16 KiB reusable scratch buffer (grown to 64 KiB on large
+    // reads) so small files avoid allocating/zeroing 128 KiB across 2 calls.
+    let cap: u64 = 16384
+    let bb = std.bytes.Bytes.from_vec(Vec.filled(cap, 0u8))
     let buf = std.bytes.Bytes.new()
     loop {
-        match fio_read_chunk(w, mut t, a, 65536, mut buf)? {
+        match fio_read_into_scratch(w, mut t, fd, mut bb, cap, mut buf)? {
             .None => {
                 if buf.len() == 0 { return NONE }
                 break
             }
             .Some(got) => {
                 if got == 0 { break }
+                if got == cap && cap < 65536 {
+                    cap = 65536
+                    bb = std.bytes.Bytes.from_vec(Vec.filled(cap, 0u8))
+                }
             }
         }
     }

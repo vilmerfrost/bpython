@@ -763,12 +763,21 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let out = std.bytes.Bytes.new()
     let avail = buf_unread(w, a)
     if size < 0 {
-        if avail > 0 { buf_take_rbuf(w, mut t, a, avail, mut out)? }
         let raw = newref(w, t, ldv(w, a + BUF_RAW))
         defer decref(w, mut t, raw)
         let rall = lookup_attr_id(w, mut t, raw, S_READALL)?
         if rall.bits != 0 {
             defer decref(w, mut t, rall)
+            if avail == 0 {
+                let rest = call0(w, mut t, rall)?
+                if rest.bits == NONE.bits { return bytes_empty(w) }
+                if !is_bytes(w, rest) {
+                    decref(w, mut t, rest)
+                    fail type_error(w, mut t, "readall() should return bytes")
+                }
+                return rest
+            }
+            buf_take_rbuf(w, mut t, a, avail, mut out)?
             let rest = call0(w, mut t, rall)?
             if rest.bits != NONE.bits {
                 defer decref(w, mut t, rest)
@@ -779,6 +788,7 @@ pub fn buf_read(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             }
             return bytes_new(w, mut t, out.view_of())
         }
+        if avail > 0 { buf_take_rbuf(w, mut t, a, avail, mut out)? }
         let bsz = ld(w, a + BUF_SIZE)
         loop {
             let chunk = buf_raw_read_once(w, mut t, raw, bsz)?

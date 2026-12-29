@@ -9,10 +9,10 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
-- Pinned toolchain: Blood `0.0.25` (declared in `package.blood`).
+## Blood `0.0.26` Hard Laws
+- Pinned toolchain: Blood `0.0.26` (declared in `package.blood`).
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly at the binary entrypoint and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
@@ -27,5 +27,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 ## Repo-Specific Notes (`bpython`)
 - **Upstream attribution:** Fork of Jeff Garzik's [`jgarzik/bpython`](https://github.com/jgarzik/bpython) (MIT License) — always preserve MIT attribution and never touch `LICENSE` or `logo/`.
 - **Generated tables (`src/gen/`):** After adding or editing native functions, static types, or static names, run `python3.12 tools/gen.py` and verify with `python3.12 tools/gen.py --check`.
-- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (note: on macOS, `bpython` links Homebrew `openssl` and `xz`; no kill switch), `#ifdef __APPLE__` guards in `src/ffi/*.c`, and the persistent JSONL `--btest-worker` contract.
+- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (note: on macOS, `bpython` links Homebrew `openssl` and `xz`; no kill switch), `#ifdef __APPLE__` guards in `src/ffi/*.c` (including `proc_pidinfo`/`posix_spawn` subprocess fast paths on Darwin and `close_range`/`/proc/self/fd` on Linux), and the persistent JSONL `--btest-worker` contract (with periodic `gc.collect()` RSS hygiene).
+- **Performance hot paths:** Preserve the content-addressed bytecode cache (`src/comp/driver.blood`, `BPYTHON_NO_BYTECODE_CACHE=1` opt-out, warning-safe, non-fsync atomic rename), `str_alloc_raw`/`bytes_alloc_raw` uninitialized-body allocators, zero-copy `TextIOWrapper`/`World.mem` ASCII decoding, single-buffer `_json` encoder + direct int/float scanner, SWAR `str`/`sre` fast paths, and O(1) lock-free `heap_room()`.
 - Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

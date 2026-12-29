@@ -238,6 +238,7 @@ fn comp_is_literal_type(arena: AstArena, eid: u32) -> str {
 
 fn comp_syntax_warning(w: World, mut t: Thread, arena: AstArena, msg: str,
     sp: Span) needs { Sys } fails { PyErr } {
+    t.compile_warns += 1
     let ok = try {
         warn_syntax_explicit(w, mut t, msg, arena.filename,
             sp.lineno.to_u64())?

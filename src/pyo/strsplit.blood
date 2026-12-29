@@ -162,11 +162,60 @@ pub fn strm_rsplit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     str_rsplit_sep(w, mut t, slf, sep, limit)?
 }
 
+/// Fast ASCII line-break check: `\n`, `\r`, `\x0b`, `\x0c`, `\x1c`, `\x1d`, `\x1e`.
+@inline(always)
+fn ascii_is_linebreak(b: u8) -> bool {
+    if b >= 0x20u8 { return false }
+    b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+        || (b >= 0x1Cu8 && b <= 0x1Eu8)
+}
+
+/// Returns true if any byte in `word` is `< 0x20` (SWAR control-char check).
+@inline(always)
+@overflow(wrap)
+fn swar_has_ctrl(word: u64) -> bool {
+    // A byte `b < 0x20` has bit 7 == 0 and `(b + 0x60)` has bit 7 == 0,
+    // whereas `0x20..0x7F` has `(b + 0x60) >= 0x80`. Since input is ASCII,
+    // all bytes have bit 7 == 0, so `~((word + 0x6060...) & 0x8080...)`
+    // has bit 7 set iff a byte is `< 0x20`.
+    let high: u64 = 0x8080_8080_8080_8080u64
+    let add60: u64 = 0x6060_6060_6060_6060u64
+    (((word + add60) & high) ^ high) != 0
+}
+
 /// The lines of a str, with their line breaks when `keepends`.
 pub fn str_splitlines(w: World, mut t: Thread, a: u64, keepends: bool) -> Val
     needs { Sys } {
     let list = list_new(w, mut t)
     let n = str_len(w, a)
+    if str_is_ascii(w, a) {
+        let data = a + STR_DATA
+        let i: u64 = 0
+        while i < n {
+            let from = i
+            // Skip aligned 8-byte chunks containing only bytes >= 0x20.
+            while i < n && (i & 7) != 0 && !ascii_is_linebreak(wldb(w, data, i)) {
+                i += 1
+            }
+            if i < n && (i & 7) == 0 {
+                while i + 8 <= n && !swar_has_ctrl(ld(w, data + (i >> 3))) {
+                    i += 8
+                }
+                while i < n && !ascii_is_linebreak(wldb(w, data, i)) {
+                    i += 1
+                }
+            }
+            let eol = i
+            if i < n {
+                let crlf = wldb(w, data, i) == '\r' && i + 1 < n
+                    && wldb(w, data, i + 1) == '\n'
+                i += if crlf { 2 } else { 1 }
+                if keepends { eol = i }
+            }
+            str_split_add(w, mut t, list.bits, a, from, eol)
+        }
+        return list
+    }
     let i: u64 = 0
     while i < n {
         let from = i

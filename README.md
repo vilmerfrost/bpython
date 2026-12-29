@@ -45,6 +45,34 @@ CPython `Lib/test/` suites via `tools/run_cpython_tests.py`, with
 `test_xml_etree_c`, `test_zipfile`, `test_zlib`, and `test_zoneinfo`).
 See [doc/roadmap.md](doc/roadmap.md) for remaining work and platform limits.
 
+## Performance & low-memory optimizations (Blood `0.0.26`)
+
+Measured on Apple Silicon (`Darwin arm64`, 10 CPUs, Blood `0.0.26` pinned in
+`package.blood`, release build, compared against baseline `bpython` commit
+`73bee21` and CPython):
+
+| Workload | Before | After | Speedup | Notes / Peak RSS |
+|----------|--------|-------|---------|------------------|
+| Combined I/O + subprocess + regex + JSON + str microbench (wall) | 1,778.7 ms | **106.6 ms** | **16.7x** | CPython: 84.0 ms |
+| `subprocess.run` (`15x`, `cwd` + `capture_output=True`) | 1,543.8 ms | **11.7 ms** | **131.9x** | **1.85x faster than CPython** (21.6 ms) |
+| `Path.read_text()` (`200x` 12 KB UTF-8 file) | 19.6 ms | **3.6 ms** | **5.4x** | Zero-copy `TextIOWrapper` + `World.mem` ASCII decode |
+| `json.dumps` (`50x` 400-item nested object) | 29.4 ms | **7.1 ms** | **4.1x** | Ties CPython C `_json` (6.9 ms) |
+| `json` round-trip (`30x` dumps + loads) | 29.1 ms | **12.2 ms** | **2.4x** | Direct buffer encoder + immediate int/float scanner |
+| `str` ops (`400x` `.count()` + `.splitlines()`) | 51.5 ms | **34.2 ms** | **1.51x** | Specialized `u8`/`u16` search + SWAR `splitlines` |
+| Stdlib boot (`import unittest, re, json, pathlib, subprocess, tempfile, sqlite3`) | 174.6 ms (35.8 MB RSS) | **50.2 ms** (**27.4 MB RSS**) | **3.5x** | **-23% max RSS**, **-30% peak footprint**, 4.6x fewer instructions |
+| `--btest-worker` (20 sequential unittest modules, end-to-end) | 207.7 ms | **92.6 ms** | **2.24x** | `0.41 ms/module`, periodic `gc.collect()` |
+| Subprocess-heavy `git`/CLI unittest suite (23–27 tests) | 51.50 s | **3.39 s** | **15.2x** | CPython: 3.04 s; max RSS 109.3 → 99.8 MB (-9%) |
+| Multi-process CLI fixture unittest suite (48 tests) | 19.99 s | **6.20 s** | **3.22x** | User CPU 27.85 → 6.34 s (4.4x); max RSS 71.8 → 57.0 MB (-21%) |
+| Multi-file UTF-8/UCS-2 scan & regex unittest suite | 11.24 s | **3.74 s** | **3.01x** | User CPU 9.59 → 2.86 s (3.35x) |
+| Small unittest suite (8 tests, stdlib boot dominated) | 0.29 s | **0.07 s** | **4.14x** | Ties CPython (0.07 s); max RSS 40.7 → 35.0 MB (-14%) |
+
+Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
+
+- **Subprocess fast path (`src/ffi/posix_ext_shim.c`):** Replaced the 1,048,576-iteration `close(fd)` fallback loop on macOS (`RLIM_INFINITY`) with async-signal-safe `proc_pidinfo(PROC_PIDLISTFDS)` (macOS) and `/proc/self/fd` `SYS_getdents64` fallback (Linux when `close_range(2)` is unavailable), plus a macOS `posix_spawn()` fast path (`POSIX_SPAWN_CLOEXEC_DEFAULT` + `addchdir`/`addinherit_np`) that avoids `fork()` page-table duplication on common spawns.
+- **Content-addressed native bytecode cache (`src/comp/driver.blood`):** Caches compiled `CodeType` objects (`>= 1 KiB` `.py` files, `PARSE_EXEC`, zero `SyntaxWarning`s) keyed by 128-bit WyHash of source bytes + filename + optimize/debug flags under `$XDG_CACHE_HOME/bpython/bpyc-v1` (or `$HOME/.cache/bpython/bpyc-v1`) using atomic non-fsync temp+rename; disable with `BPYTHON_NO_BYTECODE_CACHE=1`.
+- **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
+- **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, O(1) lock-free `heap_room()`, and periodic GC hygiene in `--btest-worker`.
+
 ## Conformance and benchmarks
 
 Measured on Linux x86-64 (24 CPUs, Blood `0.0.25` pinned in
@@ -58,10 +86,10 @@ and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
-| Blood unit tests (`blood test`) | **451 / 451** passed |
+| Blood unit tests (`blood test`) | **454 / 454** passed (macOS `arm64` & Linux `x86_64`) |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,320 / 1,408** passed (93.8%, 0 regressions) |
-| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK, 0 crashes/timeouts) |
+| CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
 
 ### Performance vs CPython 3.12
 
@@ -109,7 +137,7 @@ interpreters:
 ## Quick start
 
 Install the Blood toolchain pinned in `package.blood` (`blood toolchain
-install 0.0.25`), then:
+install 0.0.26`), then:
 
 ```sh
 blood build --release -o bpython          # build ./bpython

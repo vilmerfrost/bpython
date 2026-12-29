@@ -205,8 +205,12 @@ fn sre_category(cat: u32, c: u32) -> bool {
 @derive(Copy)
 pub struct SreInput {
     pub isbytes: bool
+    /// Cached string width (1, 2, or 4); 1 for bytes.
+    pub kind: u8
     /// `str` object address when `!isbytes`; backing word base when `isbytes`.
     pub base: u64
+    /// Direct packed data word address (`base + STR_DATA` for `str`, `base` for bytes).
+    pub data: u64
     /// Byte offset into `base` when `isbytes`; 0 for `str`.
     pub off: u64
     /// Total character length of the subject.
@@ -215,8 +219,9 @@ pub struct SreInput {
 
 @inline(always)
 fn sre_ch(w: World, inp: SreInput, pos: u64) -> u32 needs { PosixExtHost } {
-    if inp.isbytes { ldb(w, inp.base, inp.off + pos).to_u32() }
-    else { str_char(w, inp.base, pos) }
+    if inp.isbytes { return ldb(w, inp.base, inp.off + pos).to_u32() }
+    if inp.kind == 1u8 { return wldb(w, inp.data, pos).to_u32() }
+    if inp.kind == 2u8 { ld16(w, inp.data, pos) } else { ld32(w, inp.data, pos) }
 }
 
 pub struct SreRepeat {
@@ -1785,12 +1790,26 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
     }
 
     let inp = st.inp
+    let fast_u8 = !inp.isbytes && inp.kind == 1u8
+    let fast_u16 = !inp.isbytes && inp.kind == 2u8
     if prefix_len == 1 {
         let c = code[prefix_pos]
+        if fast_u8 && c >= 256 { return 0 }
+        if fast_u16 && c >= 0x1_0000 { return 0 }
         st.must_advance = false
         while ptr < end {
-            while ptr < end && sre_ch(w, inp, ptr) != c { ptr += 1 }
-            if ptr >= end { return 0 }
+            if fast_u8 {
+                let hit = str_find_byte(w, inp.data, c, ptr, end)
+                if hit < 0 { return 0 }
+                ptr = hit.to_u64()
+            } else if fast_u16 {
+                let hit = str_find_char(w, inp.base, c, ptr, end)
+                if hit < 0 { return 0 }
+                ptr = hit.to_u64()
+            } else {
+                while ptr < end && sre_ch(w, inp, ptr) != c { ptr += 1 }
+                if ptr >= end { return 0 }
+            }
             st.start = ptr
             st.ptr = ptr + prefix_skip
             if (flags & SRE_INFO_LITERAL) != 0 { return 1 }
@@ -1807,10 +1826,22 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
     if prefix_len > 1 {
         if prefix_len > end - ptr { return 0 }
         let c0 = code[prefix_pos]
+        if fast_u8 && c0 >= 256 { return 0 }
+        if fast_u16 && c0 >= 0x1_0000 { return 0 }
         st.must_advance = false
         while ptr < end {
-            while ptr < end && sre_ch(w, inp, ptr) != c0 { ptr += 1 }
-            ptr += 1
+            if fast_u8 {
+                let hit = str_find_byte(w, inp.data, c0, ptr, end)
+                if hit < 0 { return 0 }
+                ptr = hit.to_u64() + 1
+            } else if fast_u16 {
+                let hit = str_find_char(w, inp.base, c0, ptr, end)
+                if hit < 0 { return 0 }
+                ptr = hit.to_u64() + 1
+            } else {
+                while ptr < end && sre_ch(w, inp, ptr) != c0 { ptr += 1 }
+                ptr += 1
+            }
             if ptr >= end { return 0 }
             let i: u64 = 1
             loop {
@@ -1841,10 +1872,23 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
 
     if has_charset {
         st.must_advance = false
+        let fast_bitmap = fast_u8 && code[charset_pos] == SRE_OP_CHARSET
+            && code[charset_pos + 9] == SRE_OP_FAILURE
         loop {
-            while ptr < end
-                && !sre_charset(code, charset_pos, sre_ch(w, inp, ptr)) {
-                ptr += 1
+            if fast_bitmap {
+                while ptr < end {
+                    let b = wldb(w, inp.data, ptr).to_u32()
+                    if ((code[charset_pos + 1 + (b >> 5).to_u64()]
+                        >> (b & 31)) & 1) != 0 {
+                        break
+                    }
+                    ptr += 1
+                }
+            } else {
+                while ptr < end
+                    && !sre_charset(code, charset_pos, sre_ch(w, inp, ptr)) {
+                    ptr += 1
+                }
             }
             if ptr >= end { return 0 }
             st.start = ptr

@@ -174,7 +174,7 @@ pub fn str_fill(w: World, a: u64, from: u64, n: u64, c: u32) {
 pub fn str_dup(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
     let n = str_len(w, a)
     if n == 0 { return str_empty(w) }
-    let r = str_alloc(w, mut t, n, str_max(w, a))
+    let r = str_alloc_raw(w, mut t, n, str_max(w, a))
     mem_copy(w, r + STR_DATA, a + STR_DATA,
         str_data_words(n, str_kind(w, a)))
     ptr(r)
@@ -196,8 +196,34 @@ pub fn str_slice(w: World, mut t: Thread, a: u64, from: u64, to: u64) -> Val
     if n == str_len(w, a) && obj_type(w, a) == T_STR {
         return newref(w, t, ptr(a))
     }
-    let r = str_alloc(w, mut t, n, str_span_max(w, a, from, to))
+    let r = str_alloc_raw(w, mut t, n, str_span_max(w, a, from, to))
     str_copy(w, r, 0, a, from, n)
+    ptr(r)
+}
+
+/// Concatenates a slice of str `Val`s directly via word-level `str_copy`.
+pub fn str_concat_vals(w: World, mut t: Thread, parts: [Val]) -> Val
+    needs { Sys } {
+    if parts.len() == 0 { return str_empty(w) }
+    if parts.len() == 1 { return newref(w, t, parts[0]) }
+    let total: u64 = 0
+    let max: u32 = 0
+    for i in 0..parts.len() {
+        let a = parts[i].bits
+        total += str_len(w, a)
+        max |= str_max(w, a)
+    }
+    if total == 0 { return str_empty(w) }
+    let r = str_alloc_raw(w, mut t, total, max)
+    let off: u64 = 0
+    for i in 0..parts.len() {
+        let a = parts[i].bits
+        let n = str_len(w, a)
+        if n > 0 {
+            str_copy(w, r, off, a, 0, n)
+            off += n
+        }
+    }
     ptr(r)
 }
 

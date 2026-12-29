@@ -131,7 +131,11 @@ stacks and per-thread bump regions carved from `G_HEAP_TOP`. When
 multi-threaded, oversized per-thread free stacks spill back to
 `G_GLOBAL_FREE`, and exiting workers flush all cached blocks and unused
 bump extents via `alloc_flush_thread`. Block headers carry a live/free
-state tag so double frees abort immediately.
+state tag so double frees abort immediately. `heap_room()` returns the
+never-used tail in O(1) without locking whenever `G_HEAP_END - G_HEAP_TOP >= G_HEAP_TOP`,
+and `str_alloc_raw`/`bytes_alloc_raw` skip full-buffer zeroing (zeroing
+only headers and trailing padding words) when callers immediately fill
+all data words.
 
 `src/core/gc.blood` and `src/vm/gcmod.blood` implement a three-generation
 mark-and-sweep cycle collector modeled on CPython's `gc` module:
@@ -282,8 +286,24 @@ populate `sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec`
 machinery, with PEP 578 `sys.audit` hooks active across startup, imports,
 compilation, and runtime events. Both `.py` source files (compiled by
 `src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
-supported.
+supported. In addition, `compile_bytes()` (`src/comp/driver.blood`)
+maintains a transparent, content-addressed native bytecode cache
+(`$XDG_CACHE_HOME/bpython/bpyc-v1`, opt-out via `BPYTHON_NO_BYTECODE_CACHE=1`)
+keyed by 128-bit WyHash of raw source bytes, filename, and optimization/debug
+flags (skipping sources that emit `SyntaxWarning`), avoiding repeated stdlib
+re-lexing/re-parsing even under `-B` without touching source directories.
 
 Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
 arrays so indexing is `O(1)` and lone surrogates require no special
-encoding. Interned strings are immortal and compare by address.
+encoding. Interned strings are immortal and compare by address. Hot-path
+I/O (`FileIO`, `BufferedReader`, `TextIOWrapper`), UTF-8/newline decoding,
+`_json` encoding/scanning, `_sre` searching, and `str` search/`splitlines`
+use SWAR word scans, direct `World.mem`-to-`World.mem` ASCII transfers,
+and single-buffer encoding to minimize allocations and peak RSS.
+
+For POSIX subprocess creation (`src/ffi/posix_ext_shim.c`), `bp_fork_exec`
+uses a direct `posix_spawn()` fast path on macOS (`POSIX_SPAWN_CLOEXEC_DEFAULT`
++ `addchdir`/`addinherit_np`) with fallback to `fork()` + async-signal-safe
+`proc_pidinfo(PROC_PIDLISTFDS)` fd closing on Darwin and `close_range(2)` /
+`/proc/self/fd` (`SYS_getdents64`) on Linux, avoiding O(`RLIMIT_NOFILE`)
+`close()` loops.

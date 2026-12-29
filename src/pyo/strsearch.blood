@@ -46,8 +46,29 @@ pub fn str_find_char(w: World, a: u64, c: u32, from: u64, to: u64) -> i64 {
     let kind = str_kind(w, a)
     let data = a + STR_DATA
     if kind == 1 { return str_find_byte(w, data, c, from, to) }
+    if kind == 2 {
+        let cu = c.to_u64()
+        let i = from
+        while i < to && (i & 3) != 0 {
+            if ld16(w, data, i) == c { return i.to_i64() }
+            i += 1
+        }
+        while i + 4 <= to {
+            let word = ld(w, data + (i >> 2))
+            if (word & 0xFFFFu64) == cu { return i.to_i64() }
+            if ((word >> 16) & 0xFFFFu64) == cu { return (i + 1).to_i64() }
+            if ((word >> 32) & 0xFFFFu64) == cu { return (i + 2).to_i64() }
+            if (word >> 48) == cu { return (i + 3).to_i64() }
+            i += 4
+        }
+        while i < to {
+            if ld16(w, data, i) == c { return i.to_i64() }
+            i += 1
+        }
+        return -1
+    }
     for i in from..to {
-        if str_unit(w, data, kind, i) == c { return i.to_i64() }
+        if ld32(w, data, i) == c { return i.to_i64() }
     }
     -1
 }
@@ -176,12 +197,99 @@ fn str_find_twoway(w: World, a: u64, p: u64, from: u64, to: u64) -> i64 {
     -1
 }
 
+/// Specialized 1-byte substring search (avoids per-char `kind` dispatch).
+fn str_find_seq_u8(w: World, a: u64, p: u64, from: u64, to: u64) -> i64 {
+    let data = a + STR_DATA
+    let pdata = p + STR_DATA
+    let m = str_len(w, p)
+    let mlast = m - 1
+    let last = wldb(w, pdata, mlast).to_u32()
+    let gap = mlast
+    let bloom = str_bloom_bit(last)
+    for i in 0..mlast {
+        let c = wldb(w, pdata, i).to_u32()
+        bloom |= str_bloom_bit(c)
+        if c == last { gap = mlast - i - 1 }
+    }
+    let stop = to - m
+    let limit = (to - from) + 64
+    let work: u64 = 0
+    let i = from
+    while i <= stop {
+        let next_absent = i < stop
+            && (bloom & str_bloom_bit(wldb(w, data, i + m).to_u32())) == 0
+        if wldb(w, data, i + mlast).to_u32() == last {
+            let j: u64 = 0
+            while j < mlast && wldb(w, data, i + j) == wldb(w, pdata, j) {
+                j += 1
+            }
+            if j == mlast { return i.to_i64() }
+            work += j + 1
+            i += if next_absent { m } else { gap }
+            if work > limit {
+                return str_find_twoway(w, a, p, i + 1, to)
+            }
+        } else if next_absent {
+            i += m
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Specialized search for a 1-byte needle inside a 2-byte (UCS-2) haystack.
+fn str_find_seq_u16_u8(w: World, a: u64, p: u64, from: u64, to: u64) -> i64 {
+    let data = a + STR_DATA
+    let pdata = p + STR_DATA
+    let m = str_len(w, p)
+    let mlast = m - 1
+    let last = wldb(w, pdata, mlast).to_u32()
+    let gap = mlast
+    let bloom = str_bloom_bit(last)
+    for i in 0..mlast {
+        let c = wldb(w, pdata, i).to_u32()
+        bloom |= str_bloom_bit(c)
+        if c == last { gap = mlast - i - 1 }
+    }
+    let stop = to - m
+    let limit = (to - from) + 64
+    let work: u64 = 0
+    let i = from
+    while i <= stop {
+        let next_absent = i < stop
+            && (bloom & str_bloom_bit(ld16(w, data, i + m))) == 0
+        if ld16(w, data, i + mlast) == last {
+            let j: u64 = 0
+            while j < mlast
+                && ld16(w, data, i + j) == wldb(w, pdata, j).to_u32() {
+                j += 1
+            }
+            if j == mlast { return i.to_i64() }
+            work += j + 1
+            i += if next_absent { m } else { gap }
+            if work > limit {
+                return str_find_twoway(w, a, p, i + 1, to)
+            }
+        } else if next_absent {
+            i += m
+        }
+        i += 1
+    }
+    -1
+}
+
 /// The first match of the str `p`, two or more code points long, wholly
 /// inside `from..to`, or -1. The caller has checked that it can fit.
 fn str_find_seq(w: World, a: u64, p: u64, from: u64, to: u64) -> i64 {
     let kind = str_kind(w, a)
-    let data = a + STR_DATA
     let pkind = str_kind(w, p)
+    if kind == 1 && pkind == 1 {
+        return str_find_seq_u8(w, a, p, from, to)
+    }
+    if kind == 2 && pkind == 1 {
+        return str_find_seq_u16_u8(w, a, p, from, to)
+    }
+    let data = a + STR_DATA
     let pdata = p + STR_DATA
     let m = str_len(w, p)
     let mlast = m - 1

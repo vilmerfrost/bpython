@@ -71,13 +71,28 @@ pub fn bytes_alloc(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     a
 }
 
+/// Like `bytes_alloc`, but leaves the data words uninitialized (zeroing only
+/// header fields and the trailing partial word) for callers that write all bytes.
+pub fn bytes_alloc_raw(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
+    let dw = words_for_bytes(n)
+    let a = alloc_words_raw(w, mut t, PRE_PLAIN, BYTES_DATA + dw)
+    obj_init(w, t, a, T_BYTES)
+    st(w, a + BYTES_LEN, n)
+    st(w, a + BYTES_HASH, 0)
+    if dw > 0 { st(w, a + BYTES_DATA + dw - 1, 0) }
+    if ld(w, G_TM_ACTIVE) != 0 {
+        tm_adjust_size(w, mut t, a, BYTES_DATA * 8 + n)
+    }
+    a
+}
+
 /// A bytes object holding `data`. An empty or one-byte result is the
 /// shared object.
 pub fn bytes_new(w: World, mut t: Thread, data: [u8]) -> Val needs { Sys } {
     let n = data.len()
     if n == 0 { return bytes_empty(w) }
     if n == 1 { return bytes_from_byte(w, data[0]) }
-    let a = bytes_alloc(w, mut t, n)
+    let a = bytes_alloc_raw(w, mut t, n)
     bytes_in(w, a + BYTES_DATA, 0, data)
     ptr(a)
 }

@@ -9,6 +9,7 @@ namespace bpython
 
 const BTEST_WORKER_SRC: str = r#"
 import builtins
+import gc
 import io
 import json
 import linecache
@@ -381,6 +382,8 @@ def _handle_request(req, seq):
         _cleanup_modules(mod_name, pre_modules)
         if filepath:
             linecache.cache.pop(filepath, None)
+        if (seq & 7) == 0:
+            gc.collect()
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     ok = (failed == 0 and errors == 0)

@@ -12,7 +12,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef __APPLE__
+#ifdef __APPLE__
+#include <libproc.h>
+#else
 #include <sys/epoll.h>
 #endif
 #include <sys/ioctl.h>
@@ -3139,13 +3141,94 @@ static void bp_close_open_fds_from(int start_fd) {
     }
 }
 
+static int bp_fd_in_keep(int fd, const int32_t *keep, size_t nkeep) {
+    for (size_t i = 0; i < nkeep; i++) {
+        if ((int)keep[i] == fd) { return 1; }
+    }
+    return 0;
+}
+
+#ifndef __APPLE__
+/* Async-signal-safe fallback using /proc/self/fd + getdents64 when
+ * close_range(2) is unavailable or blocked. Returns 1 on success, 0 to fall
+ * back to iterating up to RLIMIT_NOFILE. */
+struct bp_linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[1];
+};
+
+static int bp_close_via_proc_fd(const int32_t *keep, size_t nkeep, int errfd) {
+#ifdef SYS_getdents64
+    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) { return 0; }
+    char buf[4096];
+    for (;;) {
+        long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+        if (nread < 0) {
+            (void)close(dfd);
+            return 0;
+        }
+        if (nread == 0) { break; }
+        long pos = 0;
+        while (pos < nread) {
+            struct bp_linux_dirent64 *de =
+                (struct bp_linux_dirent64 *)(void *)(buf + pos);
+            const char *name = de->d_name;
+            if (name[0] >= '0' && name[0] <= '9') {
+                int fd = 0;
+                int ok = 1;
+                for (const char *p = name; *p != '\0'; p++) {
+                    if (*p < '0' || *p > '9') { ok = 0; break; }
+                    if (fd > (INT_MAX - 9) / 10) { ok = 0; break; }
+                    fd = fd * 10 + (*p - '0');
+                }
+                if (ok && fd >= 3 && fd != dfd && fd != errfd
+                    && !bp_fd_in_keep(fd, keep, nkeep)) {
+                    (void)close(fd);
+                }
+            }
+            if (de->d_reclen == 0) { break; }
+            pos += (long)de->d_reclen;
+        }
+    }
+    (void)close(dfd);
+    return 1;
+#else
+    (void)keep;
+    (void)nkeep;
+    (void)errfd;
+    return 0;
+#endif
+}
+#endif
+
 static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
-    /* Build sorted keep list including errfd (keep is already sorted, <= nkeep).
-     * Do not clamp to sysconf(_SC_OPEN_MAX): RLIMIT_NOFILE may have been
-     * lowered below already-open fds (issue #21618). */
+#ifdef __APPLE__
+    /* macOS lacks close_range(2) and reports RLIM_INFINITY for RLIMIT_NOFILE
+     * (1M close() syscalls per child!). proc_pidinfo(PROC_PIDLISTFDS) is a
+     * direct Darwin syscall requiring zero heap allocation. */
+    struct proc_fdinfo fds[512];
+    int nb = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)sizeof(fds));
+    if (nb >= 0 && (size_t)nb < sizeof(fds)) {
+        size_t count = (size_t)nb / sizeof(struct proc_fdinfo);
+        for (size_t i = 0; i < count; i++) {
+            int fd = (int)fds[i].proc_fd;
+            if (fd >= 3 && fd != errfd && !bp_fd_in_keep(fd, keep, nkeep)) {
+                (void)close(fd);
+            }
+        }
+        return;
+    }
+#else
+#ifdef __NR_close_range
+    /* Fast O(keep) path on Linux >= 5.9: close gaps with close_range(2). */
     int prev = 3;
     size_t ki = 0;
     int err_done = (errfd < 3);
+    int cr_ok = 1;
     while (ki < nkeep || !err_done) {
         int next_k = INT_MAX;
         if (ki < nkeep && (int)keep[ki] < next_k) { next_k = (int)keep[ki]; }
@@ -3153,21 +3236,46 @@ static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
         if (next_k == INT_MAX) { break; }
         if (next_k >= 3) {
             if (prev < next_k) {
-                bp_close_open_fds_range(prev, next_k);
+                if (syscall(__NR_close_range, (unsigned int)prev,
+                        (unsigned int)(next_k - 1), 0U) != 0) {
+                    cr_ok = 0;
+                    break;
+                }
             }
             if (next_k + 1 > prev) { prev = next_k + 1; }
         }
         if (ki < nkeep && (int)keep[ki] == next_k) { ki++; }
         if (!err_done && errfd == next_k) { err_done = 1; }
     }
-    bp_close_open_fds_from(prev);
-}
-
-static int bp_fd_in_keep(int fd, const int32_t *keep, size_t nkeep) {
-    for (size_t i = 0; i < nkeep; i++) {
-        if ((int)keep[i] == fd) { return 1; }
+    if (cr_ok && syscall(__NR_close_range, (unsigned int)prev, ~0U, 0U) == 0) {
+        return;
     }
-    return 0;
+#endif
+    if (bp_close_via_proc_fd(keep, nkeep, errfd)) {
+        return;
+    }
+#endif
+    /* Final fallback: iterate sorted gaps up to RLIMIT_NOFILE.
+     * Do not clamp to sysconf(_SC_OPEN_MAX): RLIMIT_NOFILE may have been
+     * lowered below already-open fds (issue #21618). */
+    int prev2 = 3;
+    size_t ki2 = 0;
+    int err_done2 = (errfd < 3);
+    while (ki2 < nkeep || !err_done2) {
+        int next_k = INT_MAX;
+        if (ki2 < nkeep && (int)keep[ki2] < next_k) { next_k = (int)keep[ki2]; }
+        if (!err_done2 && errfd < next_k) { next_k = errfd; }
+        if (next_k == INT_MAX) { break; }
+        if (next_k >= 3) {
+            if (prev2 < next_k) {
+                bp_close_open_fds_range(prev2, next_k);
+            }
+            if (next_k + 1 > prev2) { prev2 = next_k + 1; }
+        }
+        if (ki2 < nkeep && (int)keep[ki2] == next_k) { ki2++; }
+        if (!err_done2 && errfd == next_k) { err_done2 = 1; }
+    }
+    bp_close_open_fds_from(prev2);
 }
 
 static int bp_make_inheritable(int fd) {
@@ -3369,6 +3477,136 @@ static void bp_child_exec_loop(char **execs, int32_t nexec, char **argv,
     _exit(255);
 }
 
+#ifdef __APPLE__
+/* Fast macOS posix_spawn() path for bp_fork_exec: avoids fork() + 1 GiB
+ * World.mem page-table copy and closes non-inherited fds in-kernel via
+ * POSIX_SPAWN_CLOEXEC_DEFAULT. Returns child pid (> 0) on success, or -1 to
+ * fall back cleanly to fork()+execve() (preserving exact errpipe diagnostics). */
+static pid_t bp_try_darwin_posix_spawn(
+    char **execs, int32_t nexec, char **argv, char **envp,
+    const char *cwd, const int64_t *fds10, const int64_t *opts8,
+    const int32_t *keep, size_t nkeep) {
+    int p2cread = (int)fds10[0];
+    int c2pwrite = (int)fds10[3];
+    int errwrite = (int)fds10[5];
+    int errpipe_write = (int)fds10[7];
+    int close_fds = (int)fds10[8];
+    int restore_signals = (int)fds10[9];
+
+    /* Only handle common case without setsid/pgid/uid/gid/groups/umask
+     * and with close_fds=1 and no stdio fd remapping collisions. */
+    if (!close_fds) { return -1; }
+    if (opts8[0] || opts8[1] != -1 || opts8[2] || opts8[4]
+        || opts8[6] || opts8[7] != -1) {
+        return -1;
+    }
+    if ((p2cread != -1 && p2cread <= 2)
+        || (c2pwrite != -1 && c2pwrite <= 2)
+        || (errwrite != -1 && errwrite <= 2)) {
+        return -1;
+    }
+    /* When cwd is set, require absolute executable paths so relative path
+     * lookup happens after chdir() via the fork() fallback. */
+    if (cwd != NULL) {
+        for (int32_t i = 0; i < nexec; i++) {
+            if (execs[i] == NULL || execs[i][0] != '/') { return -1; }
+        }
+    }
+
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) { return -1; }
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        return -1;
+    }
+
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;
+    int rc = 0;
+    if (restore_signals) {
+        sigset_t dfl;
+        sigemptyset(&dfl);
+#ifdef SIGPIPE
+        sigaddset(&dfl, SIGPIPE);
+#endif
+#ifdef SIGXFZ
+        sigaddset(&dfl, SIGXFZ);
+#endif
+#ifdef SIGXFSZ
+        sigaddset(&dfl, SIGXFSZ);
+#endif
+        flags |= POSIX_SPAWN_SETSIGDEF;
+        rc = posix_spawnattr_setsigdefault(&attr, &dfl);
+    }
+    if (rc == 0) {
+        rc = posix_spawnattr_setflags(&attr, flags);
+    }
+    if (rc == 0 && cwd != NULL) {
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+        rc = posix_spawn_file_actions_addchdir(&fa, cwd);
+#else
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        rc = posix_spawn_file_actions_addchdir_np(&fa, cwd);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#endif
+    }
+    if (rc == 0) {
+        if (p2cread != -1) {
+            rc = posix_spawn_file_actions_adddup2(&fa, p2cread, 0);
+        } else if (fcntl(0, F_GETFD, 0) != -1) {
+            rc = posix_spawn_file_actions_addinherit_np(&fa, 0);
+        }
+    }
+    if (rc == 0) {
+        if (c2pwrite != -1) {
+            rc = posix_spawn_file_actions_adddup2(&fa, c2pwrite, 1);
+        } else if (fcntl(1, F_GETFD, 0) != -1) {
+            rc = posix_spawn_file_actions_addinherit_np(&fa, 1);
+        }
+    }
+    if (rc == 0) {
+        if (errwrite != -1) {
+            rc = posix_spawn_file_actions_adddup2(&fa, errwrite, 2);
+        } else if (fcntl(2, F_GETFD, 0) != -1) {
+            rc = posix_spawn_file_actions_addinherit_np(&fa, 2);
+        }
+    }
+    for (size_t i = 0; rc == 0 && i < nkeep; i++) {
+        int kfd = (int)keep[i];
+        if (kfd >= 0 && kfd != errpipe_write && kfd > 2) {
+            rc = posix_spawn_file_actions_addinherit_np(&fa, kfd);
+        }
+    }
+
+    pid_t pid = -1;
+    if (rc == 0) {
+        if (envp == NULL) { bp_env_lock(); }
+        for (int32_t i = 0; i < nexec; i++) {
+            pid_t cand = 0;
+            int src = posix_spawn(&cand, execs[i], &fa, &attr, argv,
+                envp != NULL ? envp : environ);
+            if (src == 0) {
+                pid = cand;
+                break;
+            }
+            if (src != ENOENT && src != ENOTDIR) {
+                break;
+            }
+        }
+        if (envp == NULL) { bp_env_unlock(); }
+    }
+
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    return pid;
+}
+#endif
+
 int32_t bp_fork_exec(
     const uint8_t *exec_p, size_t xlen, int32_t nexec,
     const uint8_t *argv_p, size_t alen, int32_t argc,
@@ -3415,6 +3653,18 @@ int32_t bp_fork_exec(
             return -1;
         }
     }
+
+#ifdef __APPLE__
+    pid_t spid = bp_try_darwin_posix_spawn(execs, nexec, argv, envp, cwd,
+        fds10, opts8, keep, nkeep);
+    if (spid > 0) {
+        if (cwd != NULL && cwd != cwdb) { free(cwd); }
+        bp_free_strv(execs);
+        bp_free_strv(argv);
+        bp_free_strv(envp);
+        return (int32_t)spid;
+    }
+#endif
 
     bp_env_lock();
     pid_t pid = fork();
