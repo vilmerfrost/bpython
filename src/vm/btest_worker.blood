@@ -24,6 +24,10 @@ import warnings
 _proto_in = sys.stdin
 _proto_out = sys.stdout
 _proto_err = sys.stderr
+# Finalizers may print during module cleanup, periodic GC or shutdown.
+# Only the protocol writer may use stdout outside a request.
+_collect = gc.collect
+sys.stdout = _proto_err
 if os.environ.get("BTEST_WORKER_DEDICATED_FD") == "1":
     _pfd = os.dup(1)
     os.set_inheritable(_pfd, False)
@@ -368,8 +372,17 @@ def _handle_request(req, seq):
                     "traceback": traceback.format_exc(),
                 })
     finally:
-        sys.stdout = _proto_out
-        sys.stderr = _proto_err
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+        try:
+            _cleanup_modules(mod_name, pre_modules)
+            if filepath:
+                linecache.cache.pop(filepath, None)
+            if (seq & 7) == 0:
+                _collect()
+        finally:
+            sys.stdout = _proto_err
+            sys.stderr = _proto_err
         try:
             if os.getcwd() != orig_cwd:
                 os.chdir(orig_cwd)
@@ -379,11 +392,6 @@ def _handle_request(req, seq):
         sys.argv[:] = orig_argv
         warnings.filters[:] = orig_filters
         _restore_env(orig_env)
-        _cleanup_modules(mod_name, pre_modules)
-        if filepath:
-            linecache.cache.pop(filepath, None)
-        if (seq & 7) == 0:
-            gc.collect()
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     ok = (failed == 0 and errors == 0)
@@ -493,7 +501,7 @@ def _worker_main():
                     }],
                 }
             finally:
-                sys.stdout = _proto_out
+                sys.stdout = _proto_err
                 sys.stderr = _proto_err
             _proto_out.write(json.dumps(resp) + "\n")
             _proto_out.flush()

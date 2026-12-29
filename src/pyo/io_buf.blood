@@ -133,7 +133,7 @@ fn buf_raw_write_all(w: World, mut t: Thread, raw: Val, data: [u8])
         defer decref(w, mut t, slice)
         let r = call_method1(w, mut t, raw, S_WRITE, slice)?
         if r.bits == NONE.bits {
-            fail io_os_error_errno(w, mut t, ERRNO_EAGAIN,
+            fail io_os_error_errno(w, mut t, io_kind_errno(.WouldBlock),
                 "write could not complete without blocking", NULL)
         }
         defer decref(w, mut t, r)

@@ -1014,6 +1014,29 @@ fn json_encode_val(w: World, mut t: Thread, enc: u64, v: Val, level: u64,
     }
     if has_flag(w, v, TPF_LIST) || has_flag(w, v, TPF_TUPLE) {
         let is_lst = has_flag(w, v, TPF_LIST)
+        // Sequence subclasses can override __iter__, including on empty
+        // storage. Keep the original object marked while iterating it.
+        if !is_exact(w, v, T_LIST) && !is_exact(w, v, T_TUPLE) {
+            let mk_id = json_marker_enter(w, mut t, enc, v)?
+            defer json_marker_leave(w, mut t, enc, mk_id)
+            let it = obj_iter(w, mut t, v)?
+            defer decref(w, mut t, it)
+            let indent_v = ldv(w, enc + JE_INDENT)
+            json_emit_text(w, mut t, "[", out)
+            let first = true
+            loop {
+                let elem = iter_next(w, mut t, it)?
+                if elem.bits == 0 { break }
+                defer decref(w, mut t, elem)
+                if !first { list_append(w, mut t, out, ldv(w, enc + JE_ITEM_SEP)) }
+                json_emit_indent(w, mut t, indent_v, level + 1, out)?
+                json_encode_val(w, mut t, enc, elem, level + 1, depth + 1, out)?
+                first = false
+            }
+            if !first { json_emit_indent(w, mut t, indent_v, level, out)? }
+            json_emit_text(w, mut t, "]", out)
+            return
+        }
         let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
         if n == 0 { json_emit_text(w, mut t, "[]", out); return }
         let mk_id = json_marker_enter(w, mut t, enc, v)?
@@ -1314,8 +1337,8 @@ fn json_buf_encode_val(w: World, mut t: Thread, enc: u64, v: Val,
         wbytes_out(w, s.bits + STR_DATA, 0, str_len(w, s.bits), mut buf)
         return true
     }
-    if has_flag(w, v, TPF_LIST) || has_flag(w, v, TPF_TUPLE) {
-        let is_lst = has_flag(w, v, TPF_LIST)
+    if is_exact(w, v, T_LIST) || is_exact(w, v, T_TUPLE) {
+        let is_lst = is_exact(w, v, T_LIST)
         let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
         if n == 0 { buf.push_str("[]"); return true }
         let mk_id = json_marker_enter(w, mut t, enc, v)?
@@ -1405,15 +1428,9 @@ fn json_buf_encode_val(w: World, mut t: Thread, enc: u64, v: Val,
         buf.push_byte('}')
         return true
     }
-    if has_flag(w, v, TPF_DICT) {
-        return false
-    }
-    // Fallback to `default(v)`.
-    let mk_id = json_marker_enter(w, mut t, enc, v)?
-    defer json_marker_leave(w, mut t, enc, mk_id)
-    let nv = call1(w, mut t, ldv(w, enc + JE_DEFAULT), v)?
-    defer decref(w, mut t, nv)
-    json_buf_encode_val(w, mut t, enc, nv, ascii_only, depth + 1, mut buf)?
+    // A later value can force a restart. Leave all user callbacks to the
+    // general encoder so default(), items() and __iter__ run only once.
+    false
 }
 
 // @slot T_JSON_ENCODER.tp_call

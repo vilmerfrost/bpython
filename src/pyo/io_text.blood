@@ -311,53 +311,7 @@ pub fn nld_decode_impl(w: World, mut t: Thread, a: u64, input: Val,
             let (has_cr, has_lf) = nld_scan_u8(w, output.bits + STR_DATA, olen)
             if !has_cr {
                 if has_lf { seennl |= NLD_SEEN_LF }
-            } else if str_kind(w, output.bits) == 2 {
-            let (has_cr, has_lf) = nld_scan_u16(w, output.bits + STR_DATA, olen)
-            if !has_cr {
-                if has_lf { seennl |= NLD_SEEN_LF }
             } else if !translate {
-                let data = output.bits + STR_DATA
-                let i: u64 = 0
-                while i < olen {
-                    let c = ld16(w, data, i)
-                    i += 1
-                    if c == '\n' {
-                        seennl |= NLD_SEEN_LF
-                    } else if c == '\r' {
-                        if i < olen && ld16(w, data, i) == '\n' {
-                            seennl |= NLD_SEEN_CRLF
-                            i += 1
-                        } else {
-                            seennl |= NLD_SEEN_CR
-                        }
-                    }
-                }
-            } else {
-                let data = output.bits + STR_DATA
-                let out: Vec<u32> = Vec.with_capacity(olen)
-                let i: u64 = 0
-                while i < olen {
-                    let c = ld16(w, data, i)
-                    i += 1
-                    if c == '\n' {
-                        seennl |= NLD_SEEN_LF
-                        out.push('\n')
-                    } else if c == '\r' {
-                        if i < olen && ld16(w, data, i) == '\n' {
-                            seennl |= NLD_SEEN_CRLF
-                            i += 1
-                        } else {
-                            seennl |= NLD_SEEN_CR
-                        }
-                        out.push('\n')
-                    } else {
-                        out.push(c)
-                    }
-                }
-                decref(w, mut t, output)
-                output = str_from_chars(w, mut t, out)
-            }
-        } else if !translate {
                 let data = output.bits + STR_DATA
                 let i: u64 = 0
                 while i < olen {
@@ -1133,6 +1087,21 @@ fn tio_decode_chunk_val(w: World, mut t: Thread, a: u64, chunk: Val,
     tio_decode_bytes(w, mut t, a, raw_v, final_)?
 }
 
+/// A pending CR belongs to the next decoded chunk, before any partial
+/// character in the codec buffer. Count its original bytes in tell/seek.
+fn tio_pending_cr_width(w: World, a: u64) -> u64 {
+    let nld = ld(w, a + TIO_NLDEC)
+    if nld == 0 || (ld(w, nld + NLD_FLAGS) & NLD_F_PENDINGCR) == 0 { return 0 }
+    let cid = ld(w, a + TIO_CODEC_ID)
+    if cid == CODEC_UTF16 || cid == CODEC_UTF16_LE || cid == CODEC_UTF16_BE {
+        return 2
+    }
+    if cid == CODEC_UTF32 || cid == CODEC_UTF32_LE || cid == CODEC_UTF32_BE {
+        return 4
+    }
+    1
+}
+
 /// Reads and decodes one chunk from `buffer` into `TIO_DECODED`.
 /// Returns true if any characters were decoded, false on EOF.
 fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
@@ -1146,14 +1115,15 @@ fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
 
     loop {
         let snap_pos: u64 = 0
+        let cr_width = if seekable { tio_pending_cr_width(w, a) } else { 0 }
         if seekable {
             let p = call_method0(w, mut t, buf, S_TELL)?
             defer decref(w, mut t, p)
             let pi = as_ssize(w, mut t, p, T_OVERFLOW_ERROR)?
             let pin = ld(w, a + TIO_PENDING_IN)
             let plen = if pin != 0 { bytearray_len(w, pin) } else { 0 }
-            snap_pos = if pi >= 0 && pi.to_u64() >= plen {
-                pi.to_u64() - plen
+            snap_pos = if pi >= 0 && pi.to_u64() >= plen + cr_width {
+                pi.to_u64() - plen - cr_width
             } else {
                 0
             }
@@ -1174,8 +1144,17 @@ fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
         let pin = ld(w, a + TIO_PENDING_IN)
         let plen = if pin != 0 { bytearray_len(w, pin) } else { 0 }
         let raw_snap = std.bytes.Bytes.new()
-        if seekable && plen > 0 {
-            bv_out(w, bytearray_view(w, pin), mut raw_snap)
+        if seekable && plen + cr_width > 0 {
+            if cr_width > 0 {
+                let cid = ld(w, a + TIO_CODEC_ID)
+                let big = cid == CODEC_UTF16_BE || cid == CODEC_UTF32_BE
+                    || ld(w, a + TIO_DEC_ENDIAN) == 2
+                let at = if big { cr_width - 1 } else { 0 }
+                for i in 0..cr_width {
+                    raw_snap.push_byte(if i == at { '\r' } else { 0u8 })
+                }
+            }
+            if plen > 0 { bv_out(w, bytearray_view(w, pin), mut raw_snap) }
             bytes_out_all(w, chunk.bits, mut raw_snap)
         }
         let text = tio_decode_chunk_val(w, mut t, a, chunk, eof)?
@@ -1196,7 +1175,7 @@ fn tio_read_chunk(w: World, mut t: Thread, a: u64) -> bool
             st(w, a + TIO_DECODED_USED, 0)
             st(w, a + TIO_SNAP_POS, snap_pos)
             if seekable {
-                let sraw = if plen > 0 {
+                let sraw = if plen + cr_width > 0 {
                     bytes_new(w, mut t, raw_snap.view_of())
                 } else {
                     newref(w, t, chunk)
@@ -1942,7 +1921,14 @@ pub fn textio_tell(w: World, mut t: Thread, slf: Val) -> Val
             }
         }
     }
-    call_method0(w, mut t, ldv(w, a + TIO_BUF), S_TELL)?
+    let pos = call_method0(w, mut t, ldv(w, a + TIO_BUF), S_TELL)?
+    let pin = ld(w, a + TIO_PENDING_IN)
+    let held = tio_pending_cr_width(w, a)
+        + (if pin != 0 { bytearray_len(w, pin) } else { 0 })
+    if held == 0 { return pos }
+    defer decref(w, mut t, pos)
+    let offset = as_ssize(w, mut t, pos, T_OVERFLOW_ERROR)?
+    int_from_i64(w, mut t, offset - held.to_i64())
 }
 
 // @meth T_TEXT_IO_WRAPPER.seek

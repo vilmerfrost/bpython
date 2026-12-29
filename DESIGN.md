@@ -288,10 +288,22 @@ compilation, and runtime events. Both `.py` source files (compiled by
 `src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
 supported. In addition, `compile_bytes()` (`src/comp/driver.blood`)
 maintains a transparent, content-addressed native bytecode cache
-(`$XDG_CACHE_HOME/bpython/bpyc-v1`, opt-out via `BPYTHON_NO_BYTECODE_CACHE=1`)
+(`$XDG_CACHE_HOME/bpython/bpyc-v2`, opt-out via `BPYTHON_NO_BYTECODE_CACHE=1`)
 keyed by 128-bit WyHash of raw source bytes, filename, and optimization/debug
 flags (skipping sources that emit `SyntaxWarning`), avoiding repeated stdlib
 re-lexing/re-parsing even under `-B` without touching source directories.
+The 48-byte header includes a separate 128-bit checksum of the marshalled
+body seeded by the source key. Validate it before decoding. The checksum
+detects accidental corruption. Only use a trusted cache directory. If XDG
+does not supply an absolute path, use an absolute `HOME` plus `.cache`,
+or skip caching when neither is available. Exclusive creation protects
+concurrent writers from truncating another writer's temporary file.
+
+The JSON buffer encoder handles exact lists, tuples and unsorted dictionaries.
+It hands off before invoking user callbacks so a later fallback cannot repeat
+`default`, `items` or a sequence subclass's iterator. Text stream snapshots
+include a pending carriage return and any incomplete encoded character so
+`seek(tell())` resumes at the same logical character after a split read.
 
 Strings (`src/pyo/str*.blood`) use canonical 1-, 2-, or 4-byte code-point
 arrays so indexing is `O(1)` and lone surrogates require no special

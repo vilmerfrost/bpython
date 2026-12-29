@@ -3157,14 +3157,14 @@ struct bp_linux_dirent64 {
     int64_t d_off;
     unsigned short d_reclen;
     unsigned char d_type;
-    char d_name[1];
+    char d_name[];
 };
 
 static int bp_close_via_proc_fd(const int32_t *keep, size_t nkeep, int errfd) {
 #ifdef SYS_getdents64
     int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) { return 0; }
-    char buf[4096];
+    _Alignas(struct bp_linux_dirent64) char buf[4096];
     for (;;) {
         long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
         if (nread < 0) {
@@ -3212,7 +3212,7 @@ static void bp_close_all_except(const int32_t *keep, size_t nkeep, int errfd) {
      * direct Darwin syscall requiring zero heap allocation. */
     struct proc_fdinfo fds[512];
     int nb = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)sizeof(fds));
-    if (nb >= 0 && (size_t)nb < sizeof(fds)) {
+    if (nb > 0 && (size_t)nb < sizeof(fds)) {
         size_t count = (size_t)nb / sizeof(struct proc_fdinfo);
         for (size_t i = 0; i < count; i++) {
             int fd = (int)fds[i].proc_fd;
@@ -3555,25 +3555,20 @@ static pid_t bp_try_darwin_posix_spawn(
 #endif
 #endif
     }
-    if (rc == 0) {
-        if (p2cread != -1) {
-            rc = posix_spawn_file_actions_adddup2(&fa, p2cread, 0);
-        } else if (fcntl(0, F_GETFD, 0) != -1) {
-            rc = posix_spawn_file_actions_addinherit_np(&fa, 0);
-        }
-    }
-    if (rc == 0) {
-        if (c2pwrite != -1) {
-            rc = posix_spawn_file_actions_adddup2(&fa, c2pwrite, 1);
-        } else if (fcntl(1, F_GETFD, 0) != -1) {
-            rc = posix_spawn_file_actions_addinherit_np(&fa, 1);
-        }
-    }
-    if (rc == 0) {
-        if (errwrite != -1) {
-            rc = posix_spawn_file_actions_adddup2(&fa, errwrite, 2);
-        } else if (fcntl(2, F_GETFD, 0) != -1) {
-            rc = posix_spawn_file_actions_addinherit_np(&fa, 2);
+    /* addinherit_np overrides FD_CLOEXEC. Respect it on untouched stdio
+     * unless pass_fds explicitly requested inheritance, as fork/exec does. */
+    const int source[3] = {p2cread, c2pwrite, errwrite};
+    for (int fd = 0; rc == 0 && fd < 3; fd++) {
+        if (source[fd] != -1) {
+            rc = posix_spawn_file_actions_adddup2(&fa, source[fd], fd);
+        } else {
+            int current = fcntl(fd, F_GETFD);
+            if (current >= 0 && (!(current & FD_CLOEXEC)
+                    || bp_fd_in_keep(fd, keep, nkeep))) {
+                rc = posix_spawn_file_actions_addinherit_np(&fa, fd);
+            } else if (current < 0 && errno != EBADF) {
+                rc = errno;
+            }
         }
     }
     for (size_t i = 0; rc == 0 && i < nkeep; i++) {

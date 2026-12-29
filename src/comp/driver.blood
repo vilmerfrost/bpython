@@ -34,8 +34,8 @@ const BPYC_MAGIC_0: u8 = 'B'
 const BPYC_MAGIC_1: u8 = 'P'
 const BPYC_MAGIC_2: u8 = 'Y'
 const BPYC_MAGIC_3: u8 = 'C'
-const BPYC_VERSION: u32 = 1u32
-const BPYC_HEADER_LEN: u64 = 32
+const BPYC_VERSION: u32 = 2u32
+const BPYC_HEADER_LEN: u64 = 48
 const BPYC_MIN_BYTES: u64 = 1024
 
 @overflow(wrap)
@@ -88,17 +88,16 @@ pub fn bpyc_init_from_world(w: World, mut t: Thread) needs { Sys } {
         return
     }
     let xdg = world_env_get(w, "XDG_CACHE_HOME")
-    let dir = if xdg.len() > 0 {
-        "$xdg/bpython/bpyc-v1"
+    let dir = if xdg.starts_with("/") {
+        "$xdg/bpython/bpyc-v2"
     } else {
         let home = world_env_get(w, "HOME")
-        if home.len() > 0 {
-            "$home/.cache/bpython/bpyc-v1"
-        } else {
-            let tmp = world_env_get(w, "TMPDIR")
-            if tmp.len() > 0 { "$tmp/bpython-bpyc-v1" }
-            else { "/tmp/bpython-bpyc-v1" }
+        // Never load executable bytecode from a shared temporary directory.
+        if !home.starts_with("/") {
+            t.bpyc_state = 2u8
+            return
         }
+        "$home/.cache/bpython/bpyc-v2"
     }
     let ok = try {
         std.sys.Fs.make_dir_all(dir)?
@@ -154,6 +153,10 @@ fn bpyc_try_load(w: World, mut t: Thread, path: str, raw_len: u64,
     if std.bytes.load_u64_le(data, 8) != raw_len { return NULL }
     if std.bytes.load_u64_le(data, 16) != h1 { return NULL }
     if std.bytes.load_u64_le(data, 24) != h2 { return NULL }
+    // The source key alone cannot detect corruption of a valid marshal stream.
+    let (b1, b2) = bpyc_hash_bytes(data[BPYC_HEADER_LEN..], h1, h2)
+    if std.bytes.load_u64_le(data, 32) != b1
+        || std.bytes.load_u64_le(data, 40) != b2 { return NULL }
     let code = try { marshal_loads(w, mut t, data[BPYC_HEADER_LEN..])? } catch {
         PyErr { .. } => {
             err_clear(w, mut t)
@@ -172,7 +175,7 @@ fn bpyc_write_atomic_nofsync(path: str, data: [u8], tag: u64) -> bool
     let tmp = "$path.tmp.$tag"
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp),
-            std.sys.OpenHow.Truncate, 0o600u32)?
+            std.sys.OpenHow.CreateNew, 0o600u32)?
     } catch { std.sys.IoError { .. } => return false }
     let wrote = try {
         std.sys.Fs.write_all(fd, data)?
@@ -217,6 +220,9 @@ fn bpyc_try_store(w: World, mut t: Thread, path: str, raw_len: u64,
     out.push_u64_le(raw_len)
     out.push_u64_le(h1)
     out.push_u64_le(h2)
+    let (b1, b2) = bpyc_hash_bytes(body.view_of(), h1, h2)
+    out.push_u64_le(b1)
+    out.push_u64_le(b2)
     out.push_bytes(body.view_of())
     let pid = std.sys.Process.pid().to_u64()
     let tag = (pid << 16) ^ (t.tid & 0xFFFFu64)

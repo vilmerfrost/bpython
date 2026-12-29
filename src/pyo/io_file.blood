@@ -645,7 +645,7 @@ fn fio_read_into_scratch(w: World, mut t: Thread, fd: i32,
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                if code == 11 { return .None }
+                if code.to_i64() == io_kind_errno(.WouldBlock) { return .None }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
@@ -769,7 +769,7 @@ pub fn fileio_write(w: World, mut t: Thread, slf: Val, b: Val) -> Val
                     signal_deliver_pending(w, mut t)?
                     continue
                 }
-                if code == 11 { return NONE }
+                if code.to_i64() == io_kind_errno(.WouldBlock) { return NONE }
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
             }
         }
