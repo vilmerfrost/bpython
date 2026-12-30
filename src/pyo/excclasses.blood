@@ -40,6 +40,23 @@ pub fn import_error_init(w: World, mut t: Thread, slf: Val, args: Args)
     exc_field_set(w, mut t, slf, EXC_X2, got[1])
     exc_field_set(w, mut t, slf, EXC_X3, got[2])
     let msg = if args.n == 1 { arg(w, args, 0) } else { NULL }
+    // Both import statements and importlib.import_module reach this miss.
+    // Keep the original exception type and name for optional dependencies.
+    if t.frame != 0 && is_exact(w, slf, T_MODULE_NOT_FOUND_ERROR)
+        && got[0].bits != 0 && is_exact(w, got[0], T_STR) && msg.bits != 0 && is_exact(w, msg, T_STR) {
+        let code = ld(w, t.frame + F_CODE)
+        if code != 0 && str_is(w, ld(w, code + CODE_FILENAME), "<frozen importlib._bootstrap>")
+            && str_is(w, ld(w, code + CODE_NAME), "_find_and_load_unlocked") {
+            let name = str_text(w, got[0].bits)
+            if str_is(w, msg.bits, "No module named '$name'") && native_module_present(w, mut t, name) {
+                let detail = str_new(w, mut t, extension_text("'$name'"))
+                let updated = tuple1(w, mut t, detail)
+                set_slot(w, mut t, slf.bits + EXC_ARGS, updated)
+                set_slot(w, mut t, slf.bits + EXC_X0, detail)
+                return
+            }
+        }
+    }
     exc_field_set(w, mut t, slf, EXC_X0, msg)
 }
 

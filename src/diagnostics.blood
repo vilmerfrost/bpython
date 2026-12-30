@@ -1,0 +1,294 @@
+/// Static CLI reports use the compiler in a world without Python bootstrap.
+namespace bpython
+
+fn parse_report_args(mut opts: CliOpts, args: [str]) -> bool needs { std.sys.Stdio } {
+    let literal = false
+    for a in args[1..] {
+        if !literal && a == "--help" {
+            opts.mode = CLI_HELP
+            return true
+        }
+        if !literal && a == "--" { literal = true; continue }
+        if !literal && a == "--json" && !opts.json { opts.json = true; continue }
+        if !literal && a == "--strict" && !opts.strict && opts.mode == CLI_DIAGNOSE {
+            opts.strict = true
+            continue
+        }
+        if opts.mode == CLI_CAPABILITIES || (!literal && a.starts_with("-")) {
+            std.sys.Stdio.eprintln("Invalid or repeated argument for ${args[0]}: $a")
+            return false
+        }
+        opts.py_argv.push(a.clone())
+    }
+    if opts.mode == CLI_DIAGNOSE && opts.py_argv.is_empty() {
+        std.sys.Stdio.eprintln("${args[0]} requires a file. Try bpython --diagnose script.py --json")
+        return false
+    }
+    true
+}
+
+@derive(std.Json)
+struct Capabilities {
+    bpython_version: str
+    python_version: str
+    blood_build_stamp: str
+    stdlib_path: str
+    stdlib_ok: bool
+    supports_ctypes: bool
+    supports_c_extensions: bool
+    worker_protocol_version: u64
+    free_threaded: bool
+}
+
+fn capabilities(dir: str) -> Capabilities needs { Sys } {
+    Capabilities {
+        bpython_version: BPYTHON_VERSION, python_version: PYTHON_VERSION,
+        blood_build_stamp: SYS_VERSION, stdlib_path: dir.clone(),
+        stdlib_ok: !dir.is_empty() && project_is_dir(dir) && path_kind(path_join(dir, "os.py")) == PATH_FILE,
+        supports_ctypes: false, supports_c_extensions: false,
+        worker_protocol_version: 1, free_threaded: true,
+    }
+}
+
+@derive(std.Json)
+struct StaticImport { name: str, kind: str }
+
+@derive(std.Json)
+struct FileReport {
+    file: str
+    syntax_ok: bool
+    line: Option<i64> = .None
+    col: Option<i64> = .None
+    message: Option<str> = .None
+    imports: Vec<StaticImport> = []
+    extension_limits: Vec<str> = []
+}
+
+struct ImportPaths {
+    script: str
+    stdlib: str
+    dirs: Vec<str>
+}
+
+fn report_paths(w: World, mut t: Thread, opts: CliOpts, dir: str, file: str,
+    has_pth: bool, entries: [str]) -> ImportPaths needs { Sys } {
+    let script = path_dirname(path_abs(file))
+    let dirs: Vec<str> = []
+    if has_pth {
+        for entry in entries { dirs.push(path_abs(entry)) }
+    } else {
+        for var in ["PYTHONPATH", "BEXT_PATH"] {
+            if var == "BEXT_PATH" && !opts.safe_path { dirs.push(script.clone()) }
+            if opts.ignore_env { continue }
+            for part in world_env_get(w, var).split(":") {
+                if part.is_empty() { continue }
+                let path = path_abs(part)
+                if !opts.safe_path && var == "PYTHONPATH" && path == dir { continue }
+                dirs.push(path)
+            }
+        }
+        if !dir.is_empty() { dirs.push(dir.clone()) }
+        if !opts.no_site && !opts.ignore_env && world_env_get(w, "BPYTHON_NO_VENV") != "1" {
+            let paths = dirs_list(w, mut t, dirs)
+            defer decref(w, mut t, paths)
+            append_project_site(w, mut t, paths, opts.safe_path)
+            let start = dirs.len()
+            for i in start..list_len(w, paths.bits) {
+                dirs.push(str_text(w, list_get(w, paths.bits, i).bits))
+            }
+        }
+    }
+    ImportPaths { script, stdlib: dir.clone(), dirs }
+}
+
+const EXTENSION_KIND: str = "unsupported_c_extension"
+
+/// Resolve one component at a time. A regular package hides other roots.
+/// Preserve namespace portions until a concrete module wins.
+fn static_kind(paths: ImportPaths, name: str) -> str needs { Sys } {
+    let offset: u64 = 0
+    while offset < name.len() && name.byte(offset) == '.' { offset += 1 }
+    let dirs: Vec<str> = []
+    if offset > 0 {
+        let base = paths.script.clone()
+        for _ in 1..offset { base = path_dirname(base) }
+        if offset == name.len() { return "local" }
+        dirs.push(base)
+    } else {
+        let head = mod_head(name)
+        if head == "ctypes" || head == "_ctypes" { return EXTENSION_KIND }
+        if imp_is_builtin_code(head) != 0 {
+            return if head == name { "builtin" } else { "missing" }
+        }
+        for dir in paths.dirs { dirs.push(dir.clone()) }
+    }
+    let rest = "${name[offset..]}"
+    let parts = rest.split(".")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let hit = Found { kind: FOUND_NONE, source: "", pyc: "", dirs: [] }
+        let kind = "missing"
+        for root in dirs {
+            if find_in_dir(root, part, mut hit) {
+                kind = if !paths.stdlib.is_empty() && (root == paths.stdlib
+                    || root.starts_with("${paths.stdlib}/")) { "stdlib" } else { "local" }
+                break
+            }
+        }
+        if hit.kind == FOUND_NONE {
+            for root in dirs {
+                if native_extension_in(root, part) { return EXTENSION_KIND }
+            }
+            if hit.dirs.is_empty() {
+                if offset == 0 && i == 0 && known_native_package(part) { return EXTENSION_KIND }
+                return "missing"
+            }
+            kind = "local"
+        }
+        if offset == 0 && i == 0 && known_native_package(part) && hit.kind == FOUND_PACKAGE {
+            return EXTENSION_KIND
+        }
+        if i + 1 == parts.len() { return kind }
+        if hit.dirs.is_empty() { return "missing" }
+        dirs = move hit.dirs
+    }
+    "missing"
+}
+
+fn known_native_package(name: str) -> bool {
+    name == "cffi" || name == "_cffi_backend" || name == "numpy" || name == "psycopg2"
+}
+
+fn record_import(mut report: FileReport, name: str, kind: str) {
+    for existing in report.imports {
+        if existing.name == name { return }
+    }
+    if kind == EXTENSION_KIND {
+        let head = mod_head(name)
+        if head == "ctypes" || head == "_ctypes" {
+            report.extension_limits.push(ctypes_limit(name))
+        } else if known_native_package(head) {
+            report.extension_limits.push("'$name' normally requires a CPython C extension. Use CPython or btest --engine embed.")
+        } else {
+            report.extension_limits.push(extension_text("'$name'"))
+        }
+    }
+    report.imports.push(StaticImport { name: name.clone(), kind: kind.clone() })
+}
+
+fn collect_imports(mut report: FileReport, paths: ImportPaths, arena: AstArena) needs { Sys } {
+    for stmt in arena.stmts {
+        match stmt.kind {
+            StmtKind.Import { names } => {
+                for alias in names {
+                    record_import(mut report, alias.name, static_kind(paths, alias.name))
+                }
+            },
+            StmtKind.ImportFrom { has_module, module, names, level } => {
+                let base = ""
+                for _ in 0..level { base.push(".") }
+                if has_module {
+                    base.push(module)
+                    let parent_kind = static_kind(paths, base)
+                    record_import(mut report, base, parent_kind)
+                    if parent_kind == EXTENSION_KIND || parent_kind == "missing" { continue }
+                    base.push(".")
+                }
+                for alias in names {
+                    if alias.name == "*" {
+                        if !has_module { record_import(mut report, base, static_kind(paths, base)) }
+                        continue
+                    }
+                    let sub = "$base${alias.name}"
+                    let kind = static_kind(paths, sub)
+                    // A from-list item can be an attribute, not a module.
+                    if !has_module || kind == EXTENSION_KIND {
+                        record_import(mut report, sub, kind)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn diagnose_file(w: World, mut t: Thread, paths: ImportPaths, file: str)
+    -> FileReport needs { Sys } {
+    let report = FileReport { file: file.clone(), syntax_ok: false }
+    let raw = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { .. } => {
+            report.message = .Some("Cannot read source file")
+            return report
+        }
+    }
+    try {
+        let src = lex_decode_source(w, mut t, raw, file)?
+        let arena = parse_source(w, mut t, src, file, PARSE_EXEC)?
+        // The compiler also rejects context errors such as a top-level return.
+        let code = compile_ast(w, mut t, arena, 0, 0)?
+        decref(w, mut t, code)
+        report.syntax_ok = true
+        collect_imports(mut report, paths, arena)
+    } catch {
+        PyErr { .. } => {
+            if err_is(w, t, T_SYNTAX_ERROR) {
+                report.line = .Some(ldv(w, t.exc.bits + EXC_X2).int())
+                report.col = .Some(ldv(w, t.exc.bits + EXC_X3).int())
+                report.message = .Some(str_text(w, ld(w, t.exc.bits + EXC_X0)))
+            } else {
+                report.message = .Some("Unable to compile source")
+            }
+            err_clear(w, mut t)
+        }
+    }
+    report
+}
+
+fn report_failed(report: FileReport, strict: bool) -> bool {
+    if !report.syntax_ok { return true }
+    if strict {
+        for item in report.imports {
+            if item.kind == EXTENSION_KIND || item.kind == "missing" { return true }
+        }
+    }
+    false
+}
+
+fn report_text(report: FileReport) -> str {
+    let out = "${report.file}"
+    if report.line is .Some(line) { out.push(":$line") }
+    if report.col is .Some(col) { out.push(":$col") }
+    if report.message is .Some(msg) { out.push(": $msg\n") }
+    else { out.push(": syntax OK\n") }
+    for item in report.imports { out.push("  ${item.name}  ${item.kind}\n") }
+    for reason in report.extension_limits { out.push("  $reason\n") }
+    out
+}
+
+fn run_report(w: World, mut t: Thread, opts: CliOpts, invoked: str, has_pth: bool,
+    entries: [str]) -> u8 needs { Sys } {
+    let dir = locate_stdlib(w, invoked, opts.ignore_env)
+    if opts.mode == CLI_CAPABILITIES {
+        let caps = capabilities(dir)
+        let out = if opts.json { std.json.encode(caps) } else {
+            let s = "bpython $BPYTHON_VERSION (Python $PYTHON_VERSION)\n$SYS_VERSION\n"
+            s.push("stdlib: $dir (ok: ${caps.stdlib_ok})\n")
+            s.push("ctypes: false\nCPython C extensions: false\nfree-threaded: true\n")
+            s.push("worker protocol: ${caps.worker_protocol_version}")
+            s
+        }
+        std.sys.Stdio.write_out("$out\n") ?? ()
+        return 0
+    }
+    let reports: Vec<FileReport> = []
+    let status: u8 = 0
+    for file in opts.py_argv {
+        let paths = report_paths(w, mut t, opts, dir, file, has_pth, entries)
+        let report = diagnose_file(w, mut t, paths, file)
+        if report_failed(report, opts.strict) { status = 1 }
+        if opts.json { reports.push(move report) }
+        else { std.sys.Stdio.write_out(report_text(report)) ?? () }
+    }
+    if opts.json { std.sys.Stdio.write_out("${std.json.encode(reports)}\n") ?? () }
+    status
+}

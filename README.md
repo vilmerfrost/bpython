@@ -150,8 +150,46 @@ blood build --release -o bpython          # build ./bpython
 python3.12 tools/bench.py --rounds 5      # reproduce benchmark table
 ```
 
-Run `./bpython -h` for options and environment variables. Use `-VV` or
-`sys.version` for the source revision and pinned Blood version.
+Run `./bpython -h` for options and environment variables. Use `-VV` for
+the bpython version, source revision and pinned Blood version. `-V` and
+`--version` report the Python version.
+
+### Check source without running it
+
+```sh
+./bpython --diagnose app.py helpers.py --json
+./bpython --check-syntax app.py --strict
+./bpython --capabilities --json
+```
+
+In bpython 0.1.1, `--diagnose` and `--check-syntax` are aliases. They
+decode, parse and compile each file without running it, importing its
+dependencies, loading Python codecs or starting `site`. JSON output is an
+array in command-line order. Each entry has `file`, `syntax_ok`, `line`,
+`col`, `message`, `imports` and `extension_limits`. Syntax errors use the
+parser's line and character offset. Unavailable details are null.
+
+Each distinct import has a `name` and a `kind`. The checker reads import statements
+even inside functions and conditional branches. It checks the built-in
+table (`builtin`), library files (`stdlib`) and other search directories
+(`local`). It reports `missing` for unresolved names. It flags `ctypes`,
+native `.so` and `.pyd` modules and known native dependencies such as
+`numpy`, `cffi` and `psycopg2` as `unsupported_c_extension` and explains
+why. Use CPython or `btest --engine embed` for these. Blood `bext` modules
+use a separate ABI.
+
+These are static findings. Dynamic imports, code in dependencies, archive
+contents, optional system libraries and changes to paths at runtime can
+affect actual imports. The checker uses built-in source decoders only.
+Exit status is 0 for valid source, 1 for unreadable files or syntax errors,
+and 2 for invalid arguments. With `--strict`, missing and unsupported imports
+also cause exit 1. Use `--` before filenames that start with a dash.
+
+`--capabilities --json` returns one object with `bpython_version`,
+`python_version`, `blood_build_stamp`, `stdlib_path`, `stdlib_ok`,
+`supports_ctypes`, `supports_c_extensions`, `worker_protocol_version`
+and `free_threaded`. The library check looks for a directory with an
+`os.py` file. Protocol 1 is the existing JSONL worker format.
 
 ### Virtual environments
 

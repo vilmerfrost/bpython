@@ -608,42 +608,55 @@ fn module_file(w: World, mut t: Thread, m: Val) -> Val needs { Sys } {
 
 /// The message for an import that found only a CPython extension file.
 fn extension_text(shown: str) -> str {
-    "$shown is a CPython C extension, which bpython cannot load; use python3 or a pure-Python build"
+    "$shown is a CPython C extension. bpython is a pure-Blood Python 3.12 runtime without CPython C-extension ABI support. Use CPython (python3 or a pure-Python build) or btest --engine embed."
 }
 
-/// Rewrites the pending "No module named 'pkg.name'" when the package has
-/// a compiled `name` that only CPython can load. Keeps the exception type,
-/// so a package's own fallback for a missing accelerator still runs.
-pub fn import_explain_extension(w: World, mut t: Thread, key: Val)
-    needs { Sys } {
-    let full = str_text(w, key.bits)
+fn ctypes_limit(name: str) -> str {
+    "'$name' requires _ctypes. bpython is a pure-Blood Python 3.12 runtime without CPython C-extension ABI support. Use CPython or btest --engine embed."
+}
+
+/// Check only after a failed lookup, so a supported implementation takes priority.
+fn native_module_present(w: World, mut t: Thread, full: str) -> bool needs { Sys } {
     let dot = full.rfind(".") ?? full.len()
-    if dot == full.len() { return }
+    if dot == full.len() {
+        let sp = sys_get(w, mut t, S_PATH)
+        defer decref(w, mut t, sp)
+        if sp.bits == 0 || !is_exact(w, sp, T_LIST) { return false }
+        let paths = list_copy(w, mut t, sp)
+        defer decref(w, mut t, paths)
+        for i in 0..list_len(w, paths.bits) {
+            let item = list_get(w, paths.bits, i)
+            if has_flag(w, item, TPF_STR) && native_extension_in(path_abs(str_text(w, item.bits)), full) {
+                return true
+            }
+        }
+        return false
+    }
     let parent = str_new(w, mut t, full[0..dot])
     defer decref(w, mut t, parent)
     let pkg = dict_get_str(w, t, ld(w, G_SYS_MODULES), parent)
     defer decref(w, mut t, pkg)
-    if pkg.bits == 0 { return }
+    if pkg.bits == 0 { return false }
     let file = module_file(w, mut t, pkg)
     defer decref(w, mut t, file)
-    if file.bits == 0
-        || !sibling_extension(str_text(w, file.bits), full[dot + 1..]) {
-        return
-    }
-    let _ = import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
-        extension_text("'$full'"), key, NULL)
+    file.bits != 0 && sibling_extension(str_text(w, file.bits), full[dot + 1..])
 }
 
 fn sibling_extension(file: str, name: str) -> bool needs { Sys } {
-    let dir = path_dirname(file)
+    native_extension_in(path_dirname(file), name)
+}
+
+fn native_extension_in(dir: str, name: str) -> bool needs { Sys } {
     let entries = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => return false,
     }
-    let abi = "$name.abi3.so"
-    let prefix = "$name.cpython-"
+    let prefix = "$name."
     for entry in entries {
-        if entry.name != abi && !(entry.name.starts_with(prefix)
-            && entry.name.ends_with(".so")) { continue }
+        if !entry.name.starts_with(prefix) { continue }
+        let suffix = entry.name[prefix.len()..]
+        if suffix != "so" && suffix != "pyd" && suffix != "abi3.so"
+            && !((suffix.starts_with("cpython-") || suffix.starts_with("cp3"))
+                && (suffix.ends_with(".so") || suffix.ends_with(".pyd"))) { continue }
         let path = path_join(dir, entry.name)
         let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
             catch { std.sys.IoError { .. } => continue }

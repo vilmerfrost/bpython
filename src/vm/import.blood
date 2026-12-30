@@ -20,6 +20,9 @@ pub fn import_error(w: World, mut t: Thread, tp: u64, text: str, name: Val,
 
 fn no_module(w: World, mut t: Thread, name: Val) -> PyErr needs { Sys } {
     let r = repr_text(w, mut t, name) ?? "?"
+    if is_exact(w, name, T_STR) && native_module_present(w, mut t, str_text(w, name.bits)) {
+        return import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, extension_text(r), name, NULL)
+    }
     import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, "No module named $r",
         name, NULL)
 }
@@ -416,6 +419,9 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         }
         return m
     }
+    if name == "ctypes" || name.starts_with("ctypes.") || name == "_ctypes" {
+        fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, ctypes_limit(name), key, NULL)
+    }
     if audit_active(w) {
         let sp = sys_get(w, mut t, S_PATH)
         let mp = sys_get(w, mut t, S_META_PATH)
@@ -442,7 +448,6 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
                             return bext_load_for_import(w, mut t, bpath,
                                 name, true)?
                         }
-                        import_explain_extension(w, mut t, key)
                     }
                     fail PyErr {}
                 }

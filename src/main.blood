@@ -11,9 +11,15 @@ const CLI_MOD: u8 = 2
 const CLI_STDIN: u8 = 3
 const CLI_HELP: u8 = 4
 const CLI_BTEST_WORKER: u8 = 5
+const CLI_DIAGNOSE: u8 = 6
+const CLI_CAPABILITIES: u8 = 7
+const BPYTHON_VERSION: str = "0.1.1"
+const PYTHON_VERSION: str = "3.12.12"
 
 struct CliOpts {
     mode: u8
+    json: bool = false
+    strict: bool = false
     /// How many times -V or --version was given.
     version: u64
     target: str
@@ -64,6 +70,10 @@ fn usage() -> u8 needs { Sys } {
                  no_debug_ranges, faulthandler, warn_default_encoding).
 -B, -R           Accepted for compatibility.
 --check-hash-based-pycs default|always|never
+--diagnose file... [--strict] [--json]  Parse and inspect imports without execution.
+--check-syntax   Alias for --diagnose. Syntax errors exit 1. With --strict,
+                 missing modules and unsupported C extensions also exit 1.
+--capabilities [--json]  Show versions, stdlib location and runtime limits.
 --btest-worker   Read JSON lines with file and mode (unittest, pytest, exec).
                  For unittest, select names with "tests": ["T.test_a"].
 
@@ -194,6 +204,11 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
             || a == "--help-xoptions" || a == "--help-all" {
             opts.mode = CLI_HELP
             return (opts, true)
+        }
+        if a == "--diagnose" || a == "--check-syntax" || a == "--capabilities" {
+            opts.mode = if a == "--capabilities" { CLI_CAPABILITIES } else { CLI_DIAGNOSE }
+            let valid = parse_report_args(mut opts, args[i..])
+            return (opts, valid)
         }
         if a == "--btest-worker" {
             opts.mode = CLI_BTEST_WORKER
@@ -1269,7 +1284,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         return usage()
     }
     if opts.version > 0 {
-        let text = if opts.version > 1 { SYS_VERSION } else { "3.12.12" }
+        let text = if opts.version > 1 { "$SYS_VERSION bpython $BPYTHON_VERSION" } else { PYTHON_VERSION }
         std.sys.Stdio.write_out("Python $text\n") ?? ()
         return 0
     }
@@ -1410,6 +1425,10 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         let t = Thread.new_with_owner(1, WorldOwner.share(owner))
         defer Thread.release(move t)
         runtime_init(w, mut t, HEAP_WORDS, hash_seed)
+        // No sys dictionary, import hooks, codec registry, site or bytecode cache.
+        if opts.mode == CLI_DIAGNOSE || opts.mode == CLI_CAPABILITIES {
+            return run_report(w, mut t, opts, invoked, has_pth, pth_entries)
+        }
         bpyc_init_from_world(w, mut t)
     let cli_flags: u64 = 0
     if opts.no_site { cli_flags |= CLIF_NO_SITE }

@@ -391,7 +391,17 @@ for a live built-in reader. Split lines still use the full readline path.
 
 The generated build stamp records the latest source revision, excluding
 the stamp itself, and the Blood pin from `package.blood`. Archives retain
-the recorded revision. Both `-VV` and `sys.version` read the same value.
+the recorded revision. `sys.version` and the capability report share this
+stamp. `-VV` also prints the bpython package version.
+
+The diagnostic commands branch after runtime allocation and before the
+Python bootstrap. They decode source with built-in codecs, parse the AST
+and discard compiled code. Import checks inspect the statement arena and
+filesystem without running Python finders, package initializers or site hooks.
+
+On a module lookup failure, both the early loader and frozen importlib
+check for native extension files. Keep the exception type and module name
+so applications can still fall back when an optional accelerator is absent.
 
 The JSON buffer encoder handles exact lists, tuples and unsorted dictionaries.
 It hands off before invoking user callbacks so a later fallback cannot repeat

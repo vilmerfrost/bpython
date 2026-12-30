@@ -1,0 +1,122 @@
+namespace bpython
+
+test "reports parse both aliases, switches and file boundaries" {
+    provide { Sys } {
+        for flag in ["--diagnose", "--check-syntax"] {
+            let (opts, ok) = parse_cli(["-I", flag.clone(), "one.py", "--json", "--strict", "--", "-two.py"])
+            assert ok && opts.mode == CLI_DIAGNOSE && opts.json && opts.strict
+            assert opts.ignore_env && opts.safe_path
+            assert opts.py_argv.len() == 2 && opts.py_argv[1] == "-two.py"
+            let (_, empty) = parse_cli([flag.clone(), "--json"])
+            assert !empty
+            let (_, duplicate) = parse_cli([flag.clone(), "--strict", "a", "--strict"])
+            assert !duplicate
+            let (script, normal) = parse_cli(["script.py", flag.clone()])
+            assert normal && script.mode == CLI_FILE && script.py_argv[1] == flag
+        }
+        let (opts, ok) = parse_cli(["--capabilities", "--json"])
+        assert ok && opts.mode == CLI_CAPABILITIES && opts.json
+        let (_, bad) = parse_cli(["--capabilities", "script.py"])
+        assert !bad
+    }
+}
+
+test "reports capabilities JSON checks the actual library" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpycaps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert !capabilities("").stdlib_ok
+        assert !capabilities(temp.path()).stdlib_ok
+        std.sys.write_text(temp.join("os.py")?, "")?
+        let json = std.json.encode(capabilities(temp.path()))
+        let caps: Capabilities = std.json.decode(json)?
+        assert caps.stdlib_path == temp.path() && caps.stdlib_ok
+        assert caps.bpython_version == "0.1.1" && caps.python_version == "3.12.12"
+        assert caps.blood_build_stamp.contains(BUILD_COMMIT)
+        assert caps.free_threaded && caps.worker_protocol_version == 1
+        assert !caps.supports_c_extensions && !caps.supports_ctypes
+    }
+}
+
+test "reports preserve parser locations, compiler errors and subsequent files" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyerrors")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("bad.py")?
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let paths = ImportPaths { script: temp.path(), stdlib: "", dirs: [] }
+        assert report_failed(diagnose_file(w, mut t, paths, file), false)
+        std.sys.write_text(file, "x = 1\nif True print(42)\n")?
+        let result = diagnose_file(w, mut t, paths, file)
+        assert !result.syntax_ok && report_failed(result, false)
+        assert result.line == .Some(2) && result.col == .Some(9)
+        assert result.message == .Some("expected ':'")
+        assert report_text(result).contains(":2:9: expected ':'")
+        std.sys.write_text(file, "return 1\n")?
+        assert !diagnose_file(w, mut t, paths, file).syntax_ok
+        std.sys.write_text(file, "# coding: no_such_codec\npass\n")?
+        assert !diagnose_file(w, mut t, paths, file).syntax_ok
+        std.sys.write_text(file, "pass\n")?
+        assert !report_failed(diagnose_file(w, mut t, paths, file), true)
+        assert t.exc.bits == 0
+    }
+}
+
+test "reports inspect nested and relative imports without executing any module" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpycheck")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("sample.py")?
+        let marker = temp.join("side-effect")?
+        let effect = "open('$marker', 'w').write('ran')\nraise SystemExit(99)\n"
+        std.sys.write_text(temp.join("helper.py")?, effect)?
+        let lib = temp.join("lib")?
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.write_text(path_join(lib, "os.py"), effect)?
+        std.sys.write_text(file, "import sys as s, helper\nfrom os import (\n    getcwd as cwd,\n)\n# import ctypes\ntext = 'import numpy'\ndef f():\n    from . import helper\n$effect")?
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let paths = ImportPaths { script: temp.path(), stdlib: lib.clone(), dirs: [temp.path(), lib] }
+        let report = diagnose_file(w, mut t, paths, file)
+        assert !report_failed(report, true)
+        assert report.imports.len() == 4 && report.extension_limits.is_empty()
+        assert report.imports[0].name == "sys" && report.imports[0].kind == "builtin"
+        assert report.imports[1].kind == "local" && report.imports[2].kind == "stdlib"
+        assert report.imports[3].name == ".helper" && report.imports[3].kind == "local"
+        assert !path_exists(marker)
+        assert ld(w, G_SYS_DICT) == 0
+    }
+}
+
+test "reports distinguish missing modules and native files including from lists" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpynative")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("sample.py")?
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let paths = ImportPaths { script: temp.path(), stdlib: "", dirs: [temp.path()] }
+        std.sys.write_text(file, "import missing_xyz\n")?
+        let missing = diagnose_file(w, mut t, paths, file)
+        assert missing.imports[0].kind == "missing" && missing.extension_limits.is_empty()
+        assert report_failed(missing, true) && !report_failed(missing, false)
+        std.sys.Fs.make_dir_all(temp.join("pkg")?)?
+        for name in ["pkg/__init__.py", "pkg/core.abi3.so", "a.so", "b.pyd",
+            "c.cpython-312-test.so", "d.cp312-win_amd64.pyd", "e.so.bak"] {
+            std.sys.write_text(temp.join(name)?, "")?
+        }
+        assert static_kind(paths, "e") == "missing"
+        std.sys.write_text(file, "import ctypes, cffi, numpy, psycopg2, a, b, c, d\nfrom pkg import core\nfrom ctypes import CDLL\n")?
+        let result = diagnose_file(w, mut t, paths, file)
+        assert result.syntax_ok && !report_failed(result, false) && report_failed(result, true)
+        assert result.imports.len() == 10 && result.extension_limits.len() == 9
+        assert result.imports[8].kind == "local" && result.imports[9].name == "pkg.core"
+        assert result.extension_limits[0].contains("btest --engine embed")
+        let decoded: FileReport = std.json.decode(std.json.encode(result))?
+        assert decoded.imports[9].kind == EXTENSION_KIND
+    }
+}

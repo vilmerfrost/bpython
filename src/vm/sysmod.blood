@@ -125,12 +125,8 @@ fn stdlib_beside(exe_dir: str) -> str needs { Sys } {
 /// Looks beside each symlink from the invoked name to the real executable,
 /// nearest the executable first. This finds the library of a prefix whose
 /// `bin/bpython` links to a binary stored somewhere else.
-fn stdlib_along_links(w: World, mut t: Thread) -> str needs { Sys } {
-    let exe = sys_get(w, mut t, S_EXECUTABLE)
-    if exe.bits == 0 { return "" }
-    defer decref(w, mut t, exe)
-    if !has_flag(w, exe, TPF_STR) { return "" }
-    let at = str_text(w, exe.bits)
+fn stdlib_along_links(invoked: str) -> str needs { Sys } {
+    let at = invoked.clone()
     let dirs: Vec<str> = []
     // Linux and macOS stop at 40 and 32 links.
     for _ in 0..40 {
@@ -153,7 +149,14 @@ fn stdlib_along_links(w: World, mut t: Thread) -> str needs { Sys } {
 /// executable, the links that led to it, and the `home` in `pyvenv.cfg`.
 /// Never looks in the working directory, which may hold untrusted code.
 fn stdlib_dir(w: World, mut t: Thread) -> str needs { Sys } {
-    if (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) == 0 {
+    let exe = sys_get(w, mut t, S_EXECUTABLE)
+    defer decref(w, mut t, exe)
+    let invoked = if exe.bits != 0 && has_flag(w, exe, TPF_STR) { str_text(w, exe.bits) } else { "" }
+    locate_stdlib(w, invoked, (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) != 0)
+}
+
+fn locate_stdlib(w: World, invoked: str, ignore_env: bool) -> str needs { Sys } {
+    if !ignore_env {
         let forced = world_env_get(w, "BPYTHON_STDLIB")
         if forced.len() > 0 && stdlib_has_os_py(forced) {
             return path_abs(forced)
@@ -162,7 +165,7 @@ fn stdlib_dir(w: World, mut t: Thread) -> str needs { Sys } {
     let exe = std.sys.Process.self_path() ?? ""
     let exe_dir = path_dirname(exe)
     let dir = stdlib_beside(exe_dir)
-    if dir.len() == 0 { dir = stdlib_along_links(w, mut t) }
+    if dir.len() == 0 { dir = stdlib_along_links(invoked) }
     if dir.len() > 0 { return dir }
     if exe.len() == 0 { return "" }
     let py312 = path_join(path_dirname(exe_dir), "lib/python3.12")

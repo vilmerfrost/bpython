@@ -8,6 +8,15 @@ before loading the file. Preserve the invoked symlink when finding a venv.
 Refresh the generated build stamp after committing runtime changes.
 It identifies the last source commit and excludes the stamp itself.
 
+Keep `BPYTHON_VERSION` in sync with `package.blood` (0.1.1). Preserve
+Python 3.12.12 output for `-V` and `--version` and JSONL worker protocol 1.
+Run `blood test -k reports` after changing `--diagnose`, its alias
+`--check-syntax` or `--capabilities --json`. Keep reports before Python
+bootstrap, with no module execution, dynamic codec lookup or bytecode cache.
+Use parser locations and the runtime library search order. With `--strict`,
+missing modules and unsupported C extensions fail the check. Keep `ctypes`
+and CPython extension errors actionable and preserve Blood `bext` support.
+
 ## Rule #1 — ALWAYS Run `blood guide` First
 Before writing or editing Blood code, run:
 - `blood guide` (core syntax, 5 laws, workflow)
