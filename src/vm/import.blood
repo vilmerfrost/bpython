@@ -442,6 +442,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
                             return bext_load_for_import(w, mut t, bpath,
                                 name, true)?
                         }
+                        import_explain_extension(w, mut t, key)
                     }
                     fail PyErr {}
                 }
@@ -552,7 +553,7 @@ fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
 /// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
 /// while keeping native `bi_import` as `builtins.__import__`.
 pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
-    let stdlib = stdlib_dir()
+    let stdlib = stdlib_dir(w, mut t)
     if stdlib.len() == 0 { return }
     let _ = try {
         let boot_path = "$stdlib/importlib/_bootstrap.py"

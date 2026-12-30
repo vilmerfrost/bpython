@@ -6,8 +6,8 @@ and limits relevant to this code base.
 
 ## Prerequisites
 
-- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.25"`).
-  Install with `blood toolchain install 0.0.25` (or fetch the release
+- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.28"`).
+  Install with `blood toolchain install 0.0.28` (or fetch the release
   archive from `anomalyco/blood`).
 - **Python 3.12:** used by code generators and as the oracle for
   differential tests.
@@ -16,7 +16,7 @@ and limits relevant to this code base.
 ```sh
 sudo apt-get install -y \
   zlib1g-dev libssl-dev libsqlite3-dev libbz2-dev liblzma-dev \
-  libexpat1-dev libpython3.12-testsuite
+  libexpat1-dev libncurses-dev libpython3.12-testsuite
 ```
 
 ## Build and test
@@ -27,6 +27,7 @@ blood check                         # type-check everything
 blood lint                          # lint (0 warnings required; gated in CI)
 blood test                          # run the Blood unit tests
 blood build --release -o bpython    # build ./bpython
+python3.12 tools/check_portable.py  # link table, stdlib layouts, clean host
 ```
 
 Run long builds and test suites under `nice`. Verify all generated tables
@@ -38,6 +39,7 @@ python3.12 tools/gen_opcodes.py --check
 python3.12 tools/gen_unicode.py --check
 python3.12 tools/gen_unicodedata.py --check
 python3.12 tools/gen_float_cases.py --check
+python3.12 tools/gen_optlib.py --check
 python3.12 tools/gen_codec_vectors.py --check
 python3.12 tools/check_str_cases.py
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/ffi/*.c

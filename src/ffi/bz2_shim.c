@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BP_OPT_BZ2
+#include "optlib.h"
+
+int32_t bp_bz2_load(void) { return bp_opt_load(); }
+
 #define BP_BZ2_OK          0
 #define BP_BZ2_ERR_MEM     1
 #define BP_BZ2_ERR_DATA    2
@@ -116,6 +121,7 @@ static int bp_bz2_park_set(bp_bz2_ctx_t *ctx, const uint8_t *p1, size_t n1,
 }
 
 uint64_t bp_bz2_comp_new(int32_t level) {
+    if (!bp_opt_load()) return 0;
     if (level < 1 || level > 9) {
         return 0;
     }
@@ -134,6 +140,7 @@ uint64_t bp_bz2_comp_new(int32_t level) {
 }
 
 uint64_t bp_bz2_decomp_new(void) {
+    if (!bp_opt_load()) return 0;
     bp_bz2_ctx_t *ctx = (bp_bz2_ctx_t *)calloc(1, sizeof(bp_bz2_ctx_t));
     if (!ctx) {
         return 0;

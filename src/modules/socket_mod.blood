@@ -1133,7 +1133,7 @@ fn sock_wait_ready(w: World, mut t: Thread, fd: i32, want_write: bool,
 
 fn sock_set_nb_raw(raw: i32, on: bool) needs { Sys } {
     let fd = std.os.from_raw(raw)
-    let _ = try std.sys.Net.set_nonblocking(fd, on)
+    std.sys.Net.set_nonblocking(fd, on) ?? ()
     let _ = std.os.into_raw(move fd)
 }
 
@@ -1515,7 +1515,7 @@ pub fn sock_proto_g(w: World, mut t: Thread, slf: Val) -> Val
 
 // @getter T_SOCKET.timeout
 pub fn sock_timeout_g(w: World, mut t: Thread, slf: Val) -> Val
-    needs { Sys } fails { PyErr } {
+    needs { Sys } {
     let to = f64.from_bits(ld(w, slf.bits + SOCK_TIMEOUT))
     if to < 0.0 { return NONE }
     float_new(w, mut t, to)
@@ -1577,8 +1577,8 @@ pub fn sock_settimeout_m(w: World, mut t: Thread, slf: Val, v: Val) -> Val
 
 // @meth0 T_SOCKET.gettimeout
 pub fn sock_gettimeout_m(w: World, mut t: Thread, slf: Val) -> Val
-    needs { Sys } fails { PyErr } {
-    sock_timeout_g(w, mut t, slf)?
+    needs { Sys } {
+    sock_timeout_g(w, mut t, slf)
 }
 
 // @meth0 T_SOCKET.getinheritable

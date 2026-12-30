@@ -11,9 +11,9 @@
 
 A free-threaded Python 3.12 interpreter written in safe
 [Blood](https://blood-lang.org) (with isolated C11 FFI shims in `src/ffi/`
-for direct-linked permissive system libraries — OpenSSL, SQLite, Expat,
-libz, libbz2, liblzma, ncursesw/panelw — plus runtime `dlopen` shims for
-optional `libgdbm`, `libgdbm_compat`, and `libreadline`/`libedit`), ported
+for permissive system libraries — OpenSSL, SQLite, Expat, libz, libbz2,
+liblzma, ncursesw/panelw — and for optional `libgdbm`, `libgdbm_compat`, and
+`libreadline`/`libedit`; it [starts without any of them](#portable-binaries)), ported
 from [apython](https://github.com/jgarzik/apython).
 
 bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
@@ -88,7 +88,7 @@ and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
-| Blood unit tests (`blood test`) | **454 / 454** passed (macOS `arm64` & Linux `x86_64`) |
+| Blood unit tests (`blood test`) | **456 / 456** passed (macOS `arm64` & Linux `x86_64`) |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,320 / 1,408** passed (93.8%, 0 regressions) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
@@ -118,9 +118,10 @@ interpreters:
 - Conformance with CPython 3.12.x, judged by CPython's own test suite.
 - Core VM, compiler, allocator, and GC written in safe Blood with no
   `std.Unsafe`; thin isolated C11 FFI shims under `src/ffi/` split into
-  direct-linked permissive libraries (`libssl`/`libcrypto`, `libsqlite3`,
-  `libexpat`, `libz`, `libbz2`, `liblzma`, `libncursesw`/`libpanelw`,
-  `libm`, CJK codec tables), runtime-`dlopen` optional libraries
+  permissive libraries (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`,
+  `libz`, `libbz2`, `liblzma`, `libncursesw`/`libpanelw`, CJK codec
+  tables) that load on first use unless macOS guarantees them,
+  runtime-`dlopen` optional libraries
   (`libgdbm`, `libgdbm_compat`, `libreadline`/`libedit` with zero
   link-time GPL dependency), and OS syscalls (`fcntl`, `mmap`, `resource`,
   `posix`, `_posixsubprocess`, `pwd`/`grp`, `termios`, `syslog`, `locale`,
@@ -139,7 +140,7 @@ interpreters:
 ## Quick start
 
 Install the Blood toolchain pinned in `package.blood` (`blood toolchain
-install 0.0.26`), then:
+install 0.0.28`), then:
 
 ```sh
 blood build --release -o bpython          # build ./bpython
@@ -202,14 +203,46 @@ keeping Linux `x86_64` and `aarch64` builds intact (target-scoped
 `Ffi.linux` / `Ffi.macos` link blocks in `package.blood` and
 `#ifdef __APPLE__` guards in `src/ffi/*.c`).
 
-On macOS, install OpenSSL and `xz` via Homebrew (`brew install openssl xz`)
-— macOS SDK provides `libz`, `libbz2`, `libexpat`, `libsqlite3`, `libncurses`,
-and `libpanel` — then build and test with the same commands:
+To build on macOS, install the OpenSSL and liblzma headers with Homebrew
+(`brew install openssl xz`). The binary links only to libraries in
+`/usr/lib`. Then build and test with the same commands:
 
 ```sh
 blood check && blood lint && blood test
 blood build --release -o ./bpython
 ```
+
+### Portable binaries
+
+A release binary starts on a clean host. You do not need Homebrew on macOS
+or any extra package on Linux. It needs macOS 15 or later, or glibc 2.36 or
+later (Debian 12, Ubuntu 24.04).
+
+| Host | Linked at build time | Loaded on first use |
+|------|----------------------|---------------------|
+| macOS `arm64` | `/usr/lib` only: libz, libbz2, liblzma, libexpat, libsqlite3, ncurses, panel | OpenSSL 3 or 4 |
+| Linux (glibc) | `libc`, `libm` only | libz, libbz2, liblzma, libexpat, libsqlite3, ncursesw 6, OpenSSL 3 or 4 |
+
+If a library is missing, only its module is unavailable. The import raises
+`ModuleNotFoundError` and names the library. `hashlib`, `random`, `uuid` and
+`tempfile` always work, because MD5, SHA-1, SHA-2, SHA-3, SHAKE and BLAKE2
+are built in. `ssl`, `hashlib.scrypt` and `hashlib.pbkdf2_hmac` need OpenSSL.
+On macOS bpython looks for OpenSSL in the Homebrew and MacPorts directories.
+
+Ship the binary with the `stdlib/` directory. You can leave out
+`stdlib/test/`. bpython uses the first of these that contains `os.py`:
+
+1. `BPYTHON_STDLIB`, unless you pass `-E` or `-I`.
+2. `../share/bloodtools/bpython/stdlib`, relative to the executable's directory.
+3. `stdlib` beside the executable.
+4. `../stdlib`, relative to the executable's directory.
+
+It tries steps 2 to 4 for the real executable, then for each symlink that led
+to it, then for the `home` directory in `pyvenv.cfg`. It never uses a `stdlib`
+directory just because it is in the working directory.
+
+Run `python3.12 tools/check_portable.py -v` after a release build. It checks
+the link table, each layout, and a run with every optional library hidden.
 
 ### Persistent `--btest-worker` No-GIL worker mode
 

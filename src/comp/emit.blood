@@ -25,6 +25,7 @@ pub struct Ins {
     pub cold: bool
 }
 
+@derive(Copy)
 pub struct ExcRegion {
     pub target: u32
     pub start_ins: u64
@@ -836,10 +837,9 @@ fn optimize_cfg(mut em: Emitter) {
     if n == 0 { return }
 
     // 1. Move cold blocks after hot instructions.
-    let has_cold = false
-    for i in 0..n {
-        if em.insns[i].cold { has_cold = true; break }
-    }
+    let has_cold = for i in 0..n {
+        if em.insns[i].cold { break true }
+    } else { false }
     if has_cold {
         let new_idx: Vec<u64> = Vec.with_capacity(n)
         for _ in 0..n { new_idx.push(0) }

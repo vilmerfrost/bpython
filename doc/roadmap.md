@@ -69,6 +69,10 @@ Pinned at Blood `0.0.25` (`package.blood`) with `std.sys.Thread` replacing
   (`audioop`, `ossaudiodev`, `nis`, `spwd`, `_crypt`). Optional
   GPL-licensed libraries (`_gdbm`, `_dbm`, `readline`) are supported via
   runtime `dlopen` with zero link-time dependency.
+- **Optional system libraries:** `_ssl` and `_hashlib` need OpenSSL 3 or
+  later on the host. On Linux, `zlib`, `_bz2`, `_lzma`, `pyexpat`,
+  `_sqlite3` and `_curses` also need their system library. Linux binaries
+  need glibc 2.36 or later. musl is not supported.
 - **`_socket`:** omits `AF_ALG`, `AF_CAN`, and `SOCK_RAW`; `AF_INET`,
   `AF_INET6`, `AF_UNIX` (including Linux abstract names), `sendmsg`/
   `recvmsg`/`recvmsg_into` (`SCM_RIGHTS`), in-place `connect(2)`, and

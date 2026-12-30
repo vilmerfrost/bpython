@@ -254,6 +254,7 @@ fn expat_error_const_name(code: i32) -> str {
 // @modinit pyexpat
 pub fn pyexpat_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Expat, "pyexpat")?
     dict_put_text(w, mut t, d, "ExpatError", ptr(T_EXPAT_ERROR))
     dict_put_text(w, mut t, d, "error", ptr(T_EXPAT_ERROR))
     dict_put_text(w, mut t, d, "XMLParserType", ptr(T_XML_PARSER))
@@ -983,7 +984,7 @@ fn call_vec_vals(w: World, mut t: Thread, f: Val, vs: [Val]) -> Val
 
 // ---- Core parse driver -------------------------------------------------
 
-fn expat_parse_bytes(w: World, mut t: Thread, a: u64, data: [u8],
+priv fn expat_parse_bytes(w: World, mut t: Thread, a: u64, data: [u8],
     isfinal: bool, flush_after: bool, set_utf8: bool) -> Val
     needs { Sys } fails { PyErr } {
     let my_tag = t.tid + 1

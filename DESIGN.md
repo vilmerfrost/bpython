@@ -6,23 +6,26 @@ remaining work; this document describes what exists today.
 
 ## Constraints that shape everything
 
-- **Safe Blood core, isolated C11 FFI shims (direct-link vs `dlopen`).**
-  The VM, compiler, allocator, garbage collector, and pure-compute modules
-  use safe Blood with no `std.Unsafe`. Thin C11 shims in `src/ffi/` are
-  classified into two categories:
-  1. *Direct-linked permissive libraries* (`package.blood` `libs`):
-     `libssl`/`libcrypto`, `libsqlite3`, `libexpat`, `libz`, `libbz2`,
-     `liblzma`, `libncursesw`/`libpanelw`/`libtinfo`, `libm`, generated
-     CJK multibyte codec tables, and POSIX syscalls not yet exposed by
-     `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix` `*at`/fork/
-     `posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
+- **Safe Blood core, isolated C11 FFI shims.** The VM, compiler, allocator,
+  garbage collector, and pure-compute modules use safe Blood with no
+  `std.Unsafe`. Thin C11 shims in `src/ffi/` cover the rest:
+  1. *Compiled in:* generated CJK multibyte codec tables and POSIX syscalls
+     not yet exposed by `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix`
+     `*at`/fork/`posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
      ops, async-signal-safe `_posixsubprocess`, `pwd`/`grp`, `termios`,
      `syslog`, `locale`, `signal`, `time`, `_posixshmem`,
      `_multiprocessing` `SemLock`, and `AF_UNIX`/`SCM_RIGHTS` sockets).
-  2. *Runtime-`dlopen` optional libraries* (`RTLD_LAZY | RTLD_LOCAL`, zero
-     build-time header or link-time dependency): `libgdbm` (`_gdbm`),
-     `libgdbm_compat` (`_dbm`), and `libreadline`/`libedit` (`readline`).
-     If absent on a host, importing the module raises `ModuleNotFoundError`.
+  2. *Permissive libraries with build-time headers:* `libssl`/`libcrypto`,
+     `libsqlite3`, `libexpat`, `libz`, `libbz2`, `liblzma`, and
+     `libncursesw`/`libpanelw`. See
+     [Portable binaries](#portable-binaries).
+  3. *Optional libraries with no build-time dependency:* `libgdbm`
+     (`_gdbm`), `libgdbm_compat` (`_dbm`), and `libreadline`/`libedit`
+     (`readline`).
+- **A binary must start on a clean host.** It may link only to libraries
+  that the operating system guarantees. Any other library loads with
+  `dlopen(RTLD_LAZY | RTLD_LOCAL)` when its module is first imported. If it
+  is absent, that import raises `ModuleNotFoundError`.
 - **Free-threaded.** Several OS threads execute Python bytecode in parallel
   without a GIL. Shared heap storage lives in an atomic word array, and
   mutable objects synchronize with per-object locks.
@@ -198,19 +201,49 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
+| `optlib.h`, `optlib_syms.h` | `OptLibHost` | Loads group 2 libraries at run time; one `load` per library |
+| `glibc_compat.c` | none | Old `fmod`/`hypot` symbol versions on Linux |
 | `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `resource` (`prlimit`), POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
 | `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/fork/`posix_spawn*`/xattr/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, async-signal-safe `_posixsubprocess`, OS `mmap(2)`, `_posixshmem`, `_multiprocessing` POSIX semaphores, `time` POSIX clocks/`tzset`, `AF_UNIX`/`SCM_RIGHTS`/in-place `connect(2)`, and `libm` special functions |
 | `cjk_codecs_shim.c` | `CjkRaw` | `_multibytecodec` and `_codecs_{cn,hk,iso2022,jp,kr,tw}` state machines over generated `cjk_tables.h` |
 | `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
-| `hashlib_shim.c` | `HashlibHost` | OpenSSL 3 `libcrypto` digests, XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
+| `hashlib_shim.c` | `HashlibHost` | OpenSSL 3+ `libcrypto` digests (with built-in fallbacks), XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
 | `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
-| `ssl_shim.c` | `SslHost` | OpenSSL 3 `libssl`/`libcrypto` TLS sockets and certs |
+| `ssl_shim.c` | `SslHost` | OpenSSL 3+ `libssl`/`libcrypto` TLS sockets and certs |
 | `curses_shim.c` | `CursesHost` | `libncursesw`/`libpanelw` terminal and panel UI (`_curses`, `_curses_panel`) |
 | `dlopen_dbm_shim.c` | `DbmHost` | Runtime `dlopen` bridge to `libgdbm` (`_gdbm`) and `libgdbm_compat` (`_dbm`) |
 | `dlopen_readline_shim.c` | `ReadlineHost` | Runtime `dlopen` bridge to `libreadline`/`libedit` (`readline` + `input()` PTY hook) |
+
+### Portable binaries
+
+`src/ffi/optlib.h` loads the libraries in group 2. A shim keeps the
+library's real headers and normal call syntax. The generated
+`optlib_syms.h` declares one pointer per function with `__typeof__`, so the
+compiler still checks every call, and a macro sends the call through that
+pointer. `tools/gen_optlib.py` holds the symbol lists. A missing name fails
+the Linux build with an undefined symbol. The library binds once: all
+required symbols resolve, or the module stays unavailable.
+
+macOS ships every library in group 2 except OpenSSL in `/usr/lib`, so those
+shims link directly there. OpenSSL paths are absolute on macOS, because a
+bare name could load from the working directory. The unversioned system
+`libssl.dylib` and `libcrypto.dylib` are never tried, because macOS aborts a
+process that loads them. Linux uses bare SONAMEs and the loader's own search.
+
+Types such as `_ssl.MemoryBIO` exist even when their module cannot load.
+Every constructor in a shim therefore checks `bp_opt_load()` itself.
+
+`src/ffi/hash_builtin.h` implements MD5, SHA-1, SHA-2, SHA-3 and SHAKE for
+hosts without libcrypto. `_md5`, `_sha1`, `_sha2` and `_sha3` use libcrypto
+when it is present, because it is faster. `_hashlib` always needs libcrypto.
+
+`src/ffi/glibc_compat.c` binds `fmod` and `hypot` to their original glibc
+versions. Otherwise a build on glibc 2.38 would refuse to start on an older
+one. The oldest supported glibc is 2.36, because the Blood `0.0.28` linker
+packs relative relocations (`DT_RELR`) in every Linux binary.
 
 Every C11 shim compiles cleanly under `-std=c11 -Wall -Wextra -Wpedantic
 -Werror` (with and without `-funsigned-char`).
@@ -333,10 +366,22 @@ copies rebuild it. The compiler replaces a two- or three-item tuple build
 and unpack with a stack swap only inside one control-flow path.
 
 The CLI resolves the invoked name on `PATH` without resolving symlinks.
-It uses that name for `._pth`, `sys.executable` and `pyvenv.cfg`, and the
-real executable for stdlib discovery. The bundled `site` sets the environment
+It uses that name for `._pth`, `sys.executable` and `pyvenv.cfg`.
+
+`stdlib_dir()` (`src/vm/sysmod.blood`) accepts a directory only if it holds
+`os.py`. `BPYTHON_STDLIB` comes first, but `-E` and `-I` ignore it, as they
+ignore `PYTHONHOME` in CPython. Next come three layouts beside the real
+executable: `../share/bloodtools/bpython/stdlib`, `stdlib` and `../stdlib`.
+The same three are then tried beside each symlink on the way to it, which
+covers a prefix whose `bin/bpython` links into a separate store. After that
+come `../lib/python3.12` and the `pyvenv.cfg` `home`. The working directory
+is never searched, because it can hold untrusted code. The bundled `site` sets the environment
 prefix. Compatible module subclasses can replace a module's class, as
 required by bundled pip. The same layout checks apply to both classes.
+When a package has only a compiled CPython file for a missing submodule,
+both `from pkg import _core` and `import pkg._core` say that bpython cannot
+load C extensions. The second keeps `ModuleNotFoundError`, so a package's
+own fallback still runs.
 Import failures hide frozen loader frames for ImportError and runs ending
 in `_call_with_frames_removed` for other exceptions. Verbose mode keeps them.
 

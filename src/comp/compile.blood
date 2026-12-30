@@ -2250,17 +2250,15 @@ fn compile_funcdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         }, sp)?
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
-    let ok = true
-    for i in start_i..body.len() {
+    let ok = for i in start_i..body.len() {
         let step = try {
             compile_stmt(w, mut t, arena, mut c, body[i])?
             true
         } catch { PyErr { .. } => false }
         if !step {
-            ok = false
-            break
+            break false
         }
-    }
+    } else { true }
     if !ok {
         abort_unit(w, mut t, mut c)
         if is_gen { abort_unit(w, mut t, mut c) }
@@ -2407,17 +2405,15 @@ fn compile_classdef(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         decref(w, mut t, doc_v)
     }
     let start_i: u64 = if has_doc { 1 } else { 0 }
-    let ok = true
-    for i in start_i..body.len() {
+    let ok = for i in start_i..body.len() {
         let step = try {
             compile_stmt(w, mut t, arena, mut c, body[i])?
             true
         } catch { PyErr { .. } => false }
         if !step {
-            ok = false
-            break
+            break false
         }
-    }
+    } else { true }
     if !ok {
         abort_unit(w, mut t, mut c)
         if is_gen { abort_unit(w, mut t, mut c) }
@@ -2498,8 +2494,9 @@ fn pat_is_star_wildcard(arena: AstArena, pid: u32) -> bool {
 
 fn pat_ensure_fail(mut c: CompCtx, mut pc: PatCtx, n: u64) -> u32 {
     let ui = cur_unit_idx(c)
-    while pc.fail_pop.len() <= n {
-        pc.fail_pop.push(NO_LABEL)
+    if pc.fail_pop.len() <= n {
+        pc.fail_pop.reserve(n + 1 - pc.fail_pop.len())
+        while pc.fail_pop.len() <= n { pc.fail_pop.push(NO_LABEL) }
     }
     if pc.fail_pop[n] == NO_LABEL {
         pc.fail_pop[n] = emit_new_label(mut c.units[ui].em)
@@ -2825,13 +2822,12 @@ fn compile_pat_map(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
         let ke = arena.exprs[(keys[ki] - 1).to_u64()]
         let kv = eval_pat_const(w, mut t, arena, keys[ki])
         if kv.bits != 0 {
-            let dup = false
-            for prev in const_keys {
+            let dup = for prev in const_keys {
                 let eq = try { obj_eq(w, mut t, prev, kv)? } catch {
                     PyErr { .. } => { err_clear(w, mut t); false }
                 }
-                if eq { dup = true; break }
-            }
+                if eq { break true }
+            } else { false }
             if dup {
                 let kr = repr_text(w, mut t, kv) ?? "?"
                 decref(w, mut t, kv)
@@ -3747,6 +3743,160 @@ fn compile_comp_inlined(w: World, mut t: Thread, arena: AstArena,
 
 // ---- main expression compiler ------------------------------------------
 
+// Compile `value[slice]` in load context. `eid` is the whole expression.
+fn compile_subscript(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
+    eid: u32, value: u32, slice: u32, sp: Span) needs { Sys } fails { PyErr } {
+    let ui = cur_unit_idx(c)
+    let vkind = arena.exprs[(value - 1).to_u64()].kind
+    let bad_sub = match vkind {
+        ExprKind.Set { .. } => "set",
+        ExprKind.Lambda { .. } => "function",
+        ExprKind.Constant { val, .. } => match val {
+            AstConst.NoneVal => "NoneType",
+            AstConst.EllipsisVal => "ellipsis",
+            AstConst.BoolVal { .. } => "bool",
+            AstConst.IntVal { .. } => "int",
+            AstConst.FloatVal { .. } => "float",
+            AstConst.ImagVal { .. } | AstConst.ComplexVal { .. } =>
+                "complex",
+            _ => "",
+        },
+        _ => "",
+    }
+    if bad_sub.len() > 0 {
+        comp_syntax_warning(w, mut t, arena,
+            "'$bad_sub' object is not subscriptable; perhaps you missed a comma?",
+            sp)?
+    } else {
+        let se_chk = arena.exprs[(slice - 1).to_u64()]
+        let idx_kind = match se_chk.kind {
+            ExprKind.Tuple { .. } => "tuple",
+            ExprKind.List { .. } => "list",
+            ExprKind.Set { .. } => "set",
+            ExprKind.Dict { .. } => "dict",
+            ExprKind.JoinedStr { .. } => "str",
+            ExprKind.Constant { val, .. } => match val {
+                AstConst.StrVal { .. } => "str",
+                AstConst.BytesVal { .. } => "bytes",
+                AstConst.FloatVal { .. } => "float",
+                AstConst.ImagVal { .. } => "complex",
+                AstConst.ComplexVal { .. } => "complex",
+                AstConst.NoneVal => "NoneType",
+                AstConst.EllipsisVal => "ellipsis",
+                _ => "",
+            },
+            _ => "",
+        }
+        if idx_kind.len() > 0 {
+            let seq_kind = match vkind {
+                ExprKind.Tuple { .. } => "tuple",
+                ExprKind.List { .. } => "list",
+                ExprKind.JoinedStr { .. } => "string",
+                ExprKind.Constant { val, .. } => match val {
+                    AstConst.StrVal { .. } => "string",
+                    AstConst.BytesVal { .. } => "byte",
+                    _ => "",
+                },
+                _ => "",
+            }
+            if seq_kind.len() > 0 {
+                let what = if seq_kind == "string" {
+                    "str indices must be integers or slices, not $idx_kind"
+                } else if seq_kind == "byte" {
+                    "bytes indices must be integers or slices, not $idx_kind"
+                } else {
+                    "$seq_kind indices must be integers or slices, not $idx_kind"
+                }
+                comp_syntax_warning(w, mut t, arena,
+                    "$what; perhaps you missed a comma?", sp)?
+            }
+        }
+    }
+    let folded = try_fold_const(w, mut t, arena, eid, 0)
+    if folded.bits != 0 {
+        emit_load_const_val(w, mut t, mut c, folded, sp)
+        return
+    }
+    let se = arena.exprs[(slice - 1).to_u64()]
+    match se.kind {
+        ExprKind.Slice { lower, upper, step } => {
+            if step == AST_NONE {
+                compile_expr(w, mut t, arena, mut c, value)?
+                compile_opt_none(w, mut t, arena, mut c, lower, sp)?
+                compile_opt_none(w, mut t, arena, mut c, upper, sp)?
+                emit_op(mut c.units[ui].em, OP_BINARY_SLICE, 0, sp)
+                return
+            }
+        },
+        _ => {},
+    }
+    compile_expr(w, mut t, arena, mut c, value)?
+    compile_expr(w, mut t, arena, mut c, slice)?
+    emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0, sp)
+}
+
+// Compile a list display. An all-constant list extends from one tuple.
+fn compile_list_display(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
+    elts: Vec<u32>, sp: Span) needs { Sys } fails { PyErr } {
+    let ui = cur_unit_idx(c)
+    if has_starred(arena, elts) {
+        emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
+        for elt in elts {
+            let ee = arena.exprs[(elt - 1).to_u64()]
+            match ee.kind {
+                ExprKind.Starred { value: inner, .. } => {
+                    compile_expr(w, mut t, arena, mut c, inner)?
+                    emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1,
+                        ee.span)
+                },
+                _ => {
+                    compile_expr(w, mut t, arena, mut c, elt)?
+                    emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1,
+                        ee.span)
+                },
+            }
+        }
+    } else if elts.len() >= 3 {
+        let folded_vals: Vec<Val> = Vec.with_capacity(elts.len())
+        let all_const = for elt in elts {
+            let cv = try_fold_const(w, mut t, arena, elt, 0)
+            if cv.bits == 0 {
+                break false
+            }
+            folded_vals.push(cv)
+        } else { true }
+        if all_const {
+            let tup = tuple_alloc(w, mut t, elts.len())
+            for i in 0..elts.len() {
+                tuple_put(w, tup, i, folded_vals[i])
+            }
+            emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
+            emit_load_const_val(w, mut t, mut c, ptr(tup), sp)
+            emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1, sp)
+        } else {
+            for x in folded_vals { decref(w, mut t, x) }
+            if elts.len() > 30 {
+                emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
+                for elt in elts {
+                    compile_expr(w, mut t, arena, mut c, elt)?
+                    emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, sp)
+                }
+            } else {
+                for elt in elts {
+                    compile_expr(w, mut t, arena, mut c, elt)?
+                }
+                emit_op(mut c.units[ui].em, OP_BUILD_LIST,
+                    elts.len(), sp)
+            }
+        }
+    } else {
+        for elt in elts {
+            compile_expr(w, mut t, arena, mut c, elt)?
+        }
+        emit_op(mut c.units[ui].em, OP_BUILD_LIST, elts.len(), sp)
+    }
+}
+
 fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
     eid: u32) needs { Sys } fails { PyErr } {
     let ui = cur_unit_idx(c)
@@ -4103,92 +4253,7 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             emit_op(mut c.units[ui].em, OP_LOAD_ATTR, nidx << 1, sp)
         },
         ExprKind.Subscript { value, slice, .. } => {
-            let vkind = arena.exprs[(value - 1).to_u64()].kind
-            let bad_sub = match vkind {
-                ExprKind.Set { .. } => "set",
-                ExprKind.Lambda { .. } => "function",
-                ExprKind.Constant { val, .. } => match val {
-                    AstConst.NoneVal => "NoneType",
-                    AstConst.EllipsisVal => "ellipsis",
-                    AstConst.BoolVal { .. } => "bool",
-                    AstConst.IntVal { .. } => "int",
-                    AstConst.FloatVal { .. } => "float",
-                    AstConst.ImagVal { .. } | AstConst.ComplexVal { .. } =>
-                        "complex",
-                    _ => "",
-                },
-                _ => "",
-            }
-            if bad_sub.len() > 0 {
-                comp_syntax_warning(w, mut t, arena,
-                    "'$bad_sub' object is not subscriptable; perhaps you missed a comma?",
-                    sp)?
-            } else {
-                let se_chk = arena.exprs[(slice - 1).to_u64()]
-                let idx_kind = match se_chk.kind {
-                    ExprKind.Tuple { .. } => "tuple",
-                    ExprKind.List { .. } => "list",
-                    ExprKind.Set { .. } => "set",
-                    ExprKind.Dict { .. } => "dict",
-                    ExprKind.JoinedStr { .. } => "str",
-                    ExprKind.Constant { val, .. } => match val {
-                        AstConst.StrVal { .. } => "str",
-                        AstConst.BytesVal { .. } => "bytes",
-                        AstConst.FloatVal { .. } => "float",
-                        AstConst.ImagVal { .. } => "complex",
-                        AstConst.ComplexVal { .. } => "complex",
-                        AstConst.NoneVal => "NoneType",
-                        AstConst.EllipsisVal => "ellipsis",
-                        _ => "",
-                    },
-                    _ => "",
-                }
-                if idx_kind.len() > 0 {
-                    let seq_kind = match vkind {
-                        ExprKind.Tuple { .. } => "tuple",
-                        ExprKind.List { .. } => "list",
-                        ExprKind.JoinedStr { .. } => "string",
-                        ExprKind.Constant { val, .. } => match val {
-                            AstConst.StrVal { .. } => "string",
-                            AstConst.BytesVal { .. } => "byte",
-                            _ => "",
-                        },
-                        _ => "",
-                    }
-                    if seq_kind.len() > 0 {
-                        let what = if seq_kind == "string" {
-                            "str indices must be integers or slices, not $idx_kind"
-                        } else if seq_kind == "byte" {
-                            "bytes indices must be integers or slices, not $idx_kind"
-                        } else {
-                            "$seq_kind indices must be integers or slices, not $idx_kind"
-                        }
-                        comp_syntax_warning(w, mut t, arena,
-                            "$what; perhaps you missed a comma?", sp)?
-                    }
-                }
-            }
-            let folded = try_fold_const(w, mut t, arena, eid, 0)
-            if folded.bits != 0 {
-                emit_load_const_val(w, mut t, mut c, folded, sp)
-                return
-            }
-            let se = arena.exprs[(slice - 1).to_u64()]
-            match se.kind {
-                ExprKind.Slice { lower, upper, step } => {
-                    if step == AST_NONE {
-                        compile_expr(w, mut t, arena, mut c, value)?
-                        compile_opt_none(w, mut t, arena, mut c, lower, sp)?
-                        compile_opt_none(w, mut t, arena, mut c, upper, sp)?
-                        emit_op(mut c.units[ui].em, OP_BINARY_SLICE, 0, sp)
-                        return
-                    }
-                },
-                _ => {},
-            }
-            compile_expr(w, mut t, arena, mut c, value)?
-            compile_expr(w, mut t, arena, mut c, slice)?
-            emit_op(mut c.units[ui].em, OP_BINARY_SUBSCR, 0, sp)
+            compile_subscript(w, mut t, arena, mut c, eid, value, slice, sp)?
         },
         ExprKind.Starred { .. } => {
             fail c_err(w, mut t, arena, "can't use starred expression here",
@@ -4203,64 +4268,7 @@ fn compile_expr(w: World, mut t: Thread, arena: AstArena, mut c: CompCtx,
             }
         },
         ExprKind.List { elts, .. } => {
-            if has_starred(arena, elts) {
-                emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
-                for elt in elts {
-                    let ee = arena.exprs[(elt - 1).to_u64()]
-                    match ee.kind {
-                        ExprKind.Starred { value: inner, .. } => {
-                            compile_expr(w, mut t, arena, mut c, inner)?
-                            emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1,
-                                ee.span)
-                        },
-                        _ => {
-                            compile_expr(w, mut t, arena, mut c, elt)?
-                            emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1,
-                                ee.span)
-                        },
-                    }
-                }
-            } else if elts.len() >= 3 {
-                let folded_vals: Vec<Val> = Vec.with_capacity(elts.len())
-                let all_const = true
-                for elt in elts {
-                    let cv = try_fold_const(w, mut t, arena, elt, 0)
-                    if cv.bits == 0 {
-                        all_const = false
-                        break
-                    }
-                    folded_vals.push(cv)
-                }
-                if all_const {
-                    let tup = tuple_alloc(w, mut t, elts.len())
-                    for i in 0..elts.len() {
-                        tuple_put(w, tup, i, folded_vals[i])
-                    }
-                    emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
-                    emit_load_const_val(w, mut t, mut c, ptr(tup), sp)
-                    emit_op(mut c.units[ui].em, OP_LIST_EXTEND, 1, sp)
-                } else {
-                    for x in folded_vals { decref(w, mut t, x) }
-                    if elts.len() > 30 {
-                        emit_op(mut c.units[ui].em, OP_BUILD_LIST, 0, sp)
-                        for elt in elts {
-                            compile_expr(w, mut t, arena, mut c, elt)?
-                            emit_op(mut c.units[ui].em, OP_LIST_APPEND, 1, sp)
-                        }
-                    } else {
-                        for elt in elts {
-                            compile_expr(w, mut t, arena, mut c, elt)?
-                        }
-                        emit_op(mut c.units[ui].em, OP_BUILD_LIST,
-                            elts.len(), sp)
-                    }
-                }
-            } else {
-                for elt in elts {
-                    compile_expr(w, mut t, arena, mut c, elt)?
-                }
-                emit_op(mut c.units[ui].em, OP_BUILD_LIST, elts.len(), sp)
-            }
+            compile_list_display(w, mut t, arena, mut c, elts, sp)?
         },
         ExprKind.Tuple { elts, .. } => {
             if !has_starred(arena, elts) {
@@ -4421,17 +4429,15 @@ pub fn compile_ast(w: World, mut t: Thread, arena: AstArena, optimize: i64,
                 decref(w, mut t, doc_v)
             }
             let start_i: u64 = if has_doc { 1 } else { 0 }
-            let ok = true
-            for i in start_i..body.len() {
+            let ok = for i in start_i..body.len() {
                 let step = try {
                     compile_stmt(w, mut t, arena, mut c, body[i])?
                     true
                 } catch { PyErr { .. } => false }
                 if !step {
-                    ok = false
-                    break
+                    break false
                 }
-            }
+            } else { true }
             if !ok {
                 while c.units.len() > 0 { abort_unit(w, mut t, mut c) }
                 free_const_pool(w, mut t, mut c)

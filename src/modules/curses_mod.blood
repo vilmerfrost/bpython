@@ -2295,7 +2295,9 @@ pub fn cur_newpad(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 }
 
 // @modinit _curses
-pub fn curses_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+pub fn curses_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Curses, "_curses")?
     st(w, G_CURSES_DICT, d)
     dict_put_text(w, mut t, d, "error", newref(w, t, ptr(T_CURSES_ERROR)))
     dict_put_text(w, mut t, d, "window", newref(w, t, ptr(T_CURSES_WINDOW)))
@@ -2546,7 +2548,9 @@ pub fn cp_window(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
 }
 
 // @modinit _curses_panel
-pub fn curses_panel_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+pub fn curses_panel_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Curses, "_curses_panel")?
     dict_put_text(w, mut t, d, "error",
         newref(w, t, ptr(T_CURSES_PANEL_ERROR)))
     dict_put_text(w, mut t, d, "panel", newref(w, t, ptr(T_CURSES_PANEL)))

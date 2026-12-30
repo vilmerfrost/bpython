@@ -16,6 +16,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BP_OPT_SSL
+#include "optlib.h"
+
+int32_t bp_ssl_load(void) { return bp_opt_load(); }
+
 /* Return status codes for SSL operations */
 #define BP_SSL_OK          0
 #define BP_SSL_WANT_READ   2
@@ -688,6 +693,7 @@ static void bp_ssl_ignore_sigpipe(void) {
 }
 
 uint64_t bp_ssl_ctx_new(int32_t protocol) {
+    if (!bp_opt_load()) return 0;
     pthread_once(&g_ssl_sigpipe_once, bp_ssl_ignore_sigpipe);
     const SSL_METHOD *meth = NULL;
     switch (protocol) {
@@ -941,7 +947,6 @@ int32_t bp_ssl_ctx_load_dh_params(uint64_t ch, const uint8_t *path,
     }
     free(z);
     ERR_clear_error();
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
     BIO *bio = BIO_new_fp(fp, BIO_CLOSE);
     if (!bio) {
         fclose(fp);
@@ -965,24 +970,6 @@ int32_t bp_ssl_ctx_load_dh_params(uint64_t ch, const uint8_t *path,
             g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
         return -2;
     }
-#else
-    DH *dh = PEM_read_DHparams(fp, NULL, NULL, NULL);
-    fclose(fp);
-    if (!dh) {
-        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
-            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
-        return -2;
-    }
-    pthread_mutex_lock(&c->mu);
-    int ok = (int)SSL_CTX_set_tmp_dh(c->ctx, dh);
-    pthread_mutex_unlock(&c->mu);
-    DH_free(dh);
-    if (ok != 1) {
-        bp_ssl_capture_err(g_tls_lib, sizeof(g_tls_lib),
-            g_tls_reason, sizeof(g_tls_reason), g_tls_msg, sizeof(g_tls_msg));
-        return -2;
-    }
-#endif
     return 0;
 }
 
@@ -1306,6 +1293,7 @@ done:;
 /* ---- MemoryBIO --------------------------------------------------------- */
 
 uint64_t bp_ssl_mbio_new(void) {
+    if (!bp_opt_load()) return 0;
     BIO *bio = BIO_new(BIO_s_mem());
     if (!bio) return 0;
     BIO_set_mem_eof_return(bio, -1);

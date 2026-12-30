@@ -224,6 +224,7 @@ fn sre_ch(w: World, inp: SreInput, pos: u64) -> u32 needs { PosixExtHost } {
     if inp.kind == 2u8 { ld16(w, inp.data, pos) } else { ld32(w, inp.data, pos) }
 }
 
+@derive(Copy)
 pub struct SreRepeat {
     pub count: i64
     pub pat: u64

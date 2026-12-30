@@ -1,0 +1,62 @@
+/// Libraries a clean host may not have. The C shims load them with
+/// `dlopen` on first use (`src/ffi/optlib.h`), so a missing one makes its
+/// module raise ModuleNotFoundError instead of stopping the interpreter.
+namespace bpython
+
+shareable extern service OptLibRaw {
+    fn zlib() -> i32 = "bp_zlib_load"
+    fn bz2() -> i32 = "bp_bz2_load"
+    fn lzma() -> i32 = "bp_lzma_load"
+    fn expat() -> i32 = "bp_expat_load"
+    fn sqlite3() -> i32 = "bp_sql_load"
+    fn curses() -> i32 = "bp_curses_load"
+    fn ssl() -> i32 = "bp_ssl_load"
+    fn crypto() -> i32 = "bp_hl_load"
+}
+
+@derive(Copy)
+pub enum OptLib { Zlib, Bz2, Lzma, Expat, Sqlite3, Curses, Ssl, Crypto }
+
+pub shareable service OptLibHost default OptLibHost.Live {
+    /// Loads a library once. False when it is not on this system.
+    fn load(lib: OptLib) -> bool
+}
+
+pub layer OptLibHost.Live: OptLibHost needs { OptLibRaw } {
+    fn load(lib: OptLib) -> bool {
+        let ok = match lib {
+            .Zlib => OptLibRaw.zlib(),
+            .Bz2 => OptLibRaw.bz2(),
+            .Lzma => OptLibRaw.lzma(),
+            .Expat => OptLibRaw.expat(),
+            .Sqlite3 => OptLibRaw.sqlite3(),
+            .Curses => OptLibRaw.curses(),
+            .Ssl => OptLibRaw.ssl(),
+            .Crypto => OptLibRaw.crypto(),
+        }
+        ok != 0
+    }
+}
+
+fn optlib_name(lib: OptLib) -> str {
+    match lib {
+        .Zlib => "libz",
+        .Bz2 => "libbz2",
+        .Lzma => "liblzma",
+        .Expat => "libexpat",
+        .Sqlite3 => "libsqlite3",
+        .Curses => "ncursesw 6",
+        .Ssl | .Crypto => "OpenSSL 3 or later",
+    }
+}
+
+/// Called first by the initializer of a module that wraps `lib`.
+pub fn optlib_require(w: World, mut t: Thread, lib: OptLib, module: str)
+    needs { Sys } fails { PyErr } {
+    if OptLibHost.load(lib) { return }
+    let name = str_new(w, mut t, module)
+    defer decref(w, mut t, name)
+    fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+        "No module named '$module' (${optlib_name(lib)} was not found on this system)",
+        name, NULL)
+}

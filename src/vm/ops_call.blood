@@ -606,6 +606,34 @@ fn module_file(w: World, mut t: Thread, m: Val) -> Val needs { Sys } {
     file
 }
 
+/// The message for an import that found only a CPython extension file.
+fn extension_text(shown: str) -> str {
+    "$shown is a CPython C extension, which bpython cannot load; use python3 or a pure-Python build"
+}
+
+/// Rewrites the pending "No module named 'pkg.name'" when the package has
+/// a compiled `name` that only CPython can load. Keeps the exception type,
+/// so a package's own fallback for a missing accelerator still runs.
+pub fn import_explain_extension(w: World, mut t: Thread, key: Val)
+    needs { Sys } {
+    let full = str_text(w, key.bits)
+    let dot = full.rfind(".") ?? full.len()
+    if dot == full.len() { return }
+    let parent = str_new(w, mut t, full[0..dot])
+    defer decref(w, mut t, parent)
+    let pkg = dict_get_str(w, t, ld(w, G_SYS_MODULES), parent)
+    defer decref(w, mut t, pkg)
+    if pkg.bits == 0 { return }
+    let file = module_file(w, mut t, pkg)
+    defer decref(w, mut t, file)
+    if file.bits == 0
+        || !sibling_extension(str_text(w, file.bits), full[dot + 1..]) {
+        return
+    }
+    let _ = import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+        extension_text("'$full'"), key, NULL)
+}
+
 fn sibling_extension(file: str, name: str) -> bool needs { Sys } {
     let dir = path_dirname(file)
     let entries = try { std.sys.Fs.list(dir)? } catch {
@@ -645,7 +673,7 @@ fn import_from_error(w: World, mut t: Thread, from: Val, name: Val) -> PyErr
     if t.exc.bits != 0 { err_clear(w, mut t) }
     let text = "cannot import name $n from $shown (unknown location)"
     if file.bits != 0 && sibling_extension(str_text(w, file.bits), str_text(w, name.bits)) {
-        text = "$n is a CPython C extension, which bpython cannot load; use python3 or a pure-Python build"
+        text = extension_text(n)
     } else if file.bits != 0 && spec_is_initializing(w, mut t, spec) {
         text = "cannot import name $n from partially initialized module "
         text = "$text$shown (most likely due to a circular import) "

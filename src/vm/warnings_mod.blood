@@ -82,13 +82,11 @@ fn str_contains(hay: str, needle: str) -> bool {
     if nn > hn { return false }
     let i: u64 = 0
     while i + nn <= hn {
-        let ok = true
-        for j in 0..nn {
+        let ok = for j in 0..nn {
             if hay.byte(i + j) != needle.byte(j) {
-                ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if ok { return true }
         i += 1
     }
@@ -394,14 +392,12 @@ fn warn_do_explicit(w: World, mut t: Thread, message_in: Val, cat_in: Val,
             type_is_subtype(w, cat.bits, fcat.bits)
         } else if is_exact(w, fcat, T_TUPLE) {
             let tn = tuple_len(w, fcat.bits)
-            let matched = false
-            for ti in 0..tn {
+            let matched = for ti in 0..tn {
                 let elem = tuple_get(w, fcat.bits, ti)
                 if is_type(w, elem) && type_is_subtype(w, cat.bits, elem.bits) {
-                    matched = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             matched
         } else {
             false

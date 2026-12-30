@@ -72,7 +72,8 @@ pub fn bz2_mod_setup(w: World) {
 
 // @modinit _bz2
 pub fn bz2_mod_init(w: World, mut t: Thread, d: u64)
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Bz2, "_bz2")?
     dict_put_text(w, mut t, d, "BZ2Compressor", ptr(T_BZ2_COMP))
     dict_put_text(w, mut t, d, "BZ2Decompressor", ptr(T_BZ2_DECOMP))
 }

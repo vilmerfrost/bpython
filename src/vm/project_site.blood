@@ -9,7 +9,7 @@ fn script_path_index(w: World, mut t: Thread, sp: Val, ignore_env: bool) -> u64 
     if extra.len() == 0 { return 0 }
     let paths = Set.new<str>()
     // Explicitly listing the bundled stdlib must not move it before a script.
-    let stdlib = stdlib_dir()
+    let stdlib = stdlib_dir(w, mut t)
     for part in extra.split(":") {
         if part.len() == 0 { continue }
         let path = path_abs(part)

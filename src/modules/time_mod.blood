@@ -579,7 +579,7 @@ pub fn time_thread_time_ns(w: World, mut t: Thread, slf: Val) -> Val
     int_from_u64(w, mut t, std.sys.Clock.now())
 }
 
-fn time_clock_ns_obj(w: World, mut t: Thread, impl_name: str, mono: bool,
+priv fn time_clock_ns_obj(w: World, mut t: Thread, impl_name: str, mono: bool,
     adj: bool, res: f64) -> Val needs { Sys } {
     let ns = namespace_new(w, mut t)
     let d = namespace_dict(w, ns.bits)

@@ -8,6 +8,13 @@
 #include <openssl/evp.h>
 #include <openssl/params.h>
 
+#define BP_OPT_CRYPTO
+#include "optlib.h"
+
+int32_t bp_hl_load(void) { return bp_opt_load(); }
+
+#include "hash_builtin.h"
+
 /* Algorithm IDs matching HALGO_* in src/modules/hashlib_core.blood. */
 #define BP_HL_MD5       0
 #define BP_HL_SHA1      1
@@ -79,9 +86,30 @@ static const EVP_MD *bp_hl_evp_md(int32_t algo) {
     }
 }
 
-/* ---- Streaming EVP_MD_CTX ---------------------------------------------- */
+/* ---- Streaming digests ------------------------------------------------- */
+
+/*
+ * A handle is an EVP_MD_CTX when libcrypto is loaded and a bp_hb_ctx when it
+ * is not. bp_opt_load() never changes its answer, so the two cannot mix.
+ */
+static uint64_t bp_hl_builtin_new(const bp_hb_ctx *src, int32_t algo) {
+    bp_hb_ctx *hb = (bp_hb_ctx *)malloc(sizeof(bp_hb_ctx));
+    if (!hb) {
+        return 0;
+    }
+    if (src) {
+        *hb = *src;
+    } else if (!bp_hb_init(hb, algo)) {
+        free(hb);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)hb;
+}
 
 uint64_t bp_hl_new(int32_t algo) {
+    if (!bp_opt_load()) {
+        return bp_hl_builtin_new(NULL, algo);
+    }
     const EVP_MD *md = bp_hl_evp_md(algo);
     if (!md) {
         return 0;
@@ -103,6 +131,10 @@ void bp_hl_free(uint64_t handle) {
     if (!handle) {
         return;
     }
+    if (!bp_opt_load()) {
+        free((bp_hb_ctx *)(uintptr_t)handle);
+        return;
+    }
     EVP_MD_CTX_free((EVP_MD_CTX *)(uintptr_t)handle);
 }
 
@@ -111,6 +143,10 @@ int32_t bp_hl_update(uint64_t handle, const uint8_t *data, size_t len) {
         return -1;
     }
     if (len == 0) {
+        return 0;
+    }
+    if (!bp_opt_load()) {
+        bp_hb_update((bp_hb_ctx *)(uintptr_t)handle, data, len);
         return 0;
     }
     EVP_MD_CTX *ctx = (EVP_MD_CTX *)(uintptr_t)handle;
@@ -124,6 +160,9 @@ int32_t bp_hl_update(uint64_t handle, const uint8_t *data, size_t len) {
 uint64_t bp_hl_copy(uint64_t handle) {
     if (!handle) {
         return 0;
+    }
+    if (!bp_opt_load()) {
+        return bp_hl_builtin_new((bp_hb_ctx *)(uintptr_t)handle, 0);
     }
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *dst = EVP_MD_CTX_new();
@@ -142,6 +181,11 @@ uint64_t bp_hl_copy(uint64_t handle) {
 int32_t bp_hl_digest(uint64_t handle, uint8_t *dst, size_t len) {
     if (!handle) {
         return -1;
+    }
+    if (!bp_opt_load()) {
+        const bp_hb_ctx *hb = (const bp_hb_ctx *)(uintptr_t)handle;
+        bp_hb_final(*hb, dst, hb->digest < len ? hb->digest : len);
+        return (int32_t)hb->digest;
     }
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *tmp = EVP_MD_CTX_new();
@@ -172,6 +216,10 @@ int32_t bp_hl_digest(uint64_t handle, uint8_t *dst, size_t len) {
 int32_t bp_hl_digest_xof(uint64_t handle, uint8_t *dst, size_t len) {
     if (!handle) {
         return -1;
+    }
+    if (!bp_opt_load()) {
+        bp_hb_final(*(const bp_hb_ctx *)(uintptr_t)handle, dst, len);
+        return 0;
     }
     EVP_MD_CTX *src = (EVP_MD_CTX *)(uintptr_t)handle;
     EVP_MD_CTX *tmp = EVP_MD_CTX_new();

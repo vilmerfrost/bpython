@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BP_OPT_LZMA
+#include "optlib.h"
+
+int32_t bp_lzma_load(void) { return bp_opt_load(); }
+
 #define BP_LZMA_OK          0
 #define BP_LZMA_ERR_FLUSHED 100
 #define BP_LZMA_ERR_EOF     101
@@ -189,6 +194,10 @@ int32_t bp_lzma_is_check_supported(int32_t check_id) {
 uint64_t bp_lzma_comp_new(int32_t format, int32_t check, uint32_t preset,
                           int32_t has_filters, const uint64_t *fwords,
                           size_t fnwords, int32_t *out_rc, size_t out_rc_n) {
+    if (!bp_opt_load()) {
+        if (out_rc) *out_rc = (int32_t)LZMA_PROG_ERROR;
+        return 0;
+    }
     (void)out_rc_n;
     bp_lzma_ctx_t *ctx = (bp_lzma_ctx_t *)calloc(1, sizeof(bp_lzma_ctx_t));
     if (!ctx) {
@@ -249,6 +258,10 @@ uint64_t bp_lzma_comp_new(int32_t format, int32_t check, uint32_t preset,
 uint64_t bp_lzma_decomp_new(int32_t format, uint64_t memlimit,
                             int32_t has_filters, const uint64_t *fwords,
                             size_t fnwords, int32_t *out_rc, size_t out_rc_n) {
+    if (!bp_opt_load()) {
+        if (out_rc) *out_rc = (int32_t)LZMA_PROG_ERROR;
+        return 0;
+    }
     (void)has_filters;
     (void)out_rc_n;
     bp_lzma_ctx_t *ctx = (bp_lzma_ctx_t *)calloc(1, sizeof(bp_lzma_ctx_t));

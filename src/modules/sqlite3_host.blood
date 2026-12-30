@@ -393,7 +393,8 @@ pub fn sqlite3_mod_setup(w: World) {
 
 // @modinit _sqlite3
 pub fn sqlite3_mod_init(w: World, mut t: Thread, d: u64)
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Sqlite3, "_sqlite3")?
     dict_put_text(w, mut t, d, "Error", ptr(T_SQLITE_ERROR))
     dict_put_text(w, mut t, d, "Warning", ptr(T_SQLITE_WARNING))
     dict_put_text(w, mut t, d, "InterfaceError", ptr(T_SQLITE_INTERFACE_ERROR))
@@ -922,7 +923,7 @@ pub fn sql_blob_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
 
 // @meth0 T_SQLITE_BLOB.close
 pub fn sql_blob_close_m(w: World, mut t: Thread, slf: Val) -> Val
-    needs { Sys } fails { PyErr } {
+    needs { Sys } {
     let bh = ld(w, slf.bits + SQLBLOB_HANDLE)
     if bh != 0 {
         st(w, slf.bits + SQLBLOB_HANDLE, 0)
@@ -941,8 +942,8 @@ pub fn sql_blob_enter(w: World, mut t: Thread, slf: Val) -> Val
 
 // @meth T_SQLITE_BLOB.__exit__
 pub fn sql_blob_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
-    needs { Sys } fails { PyErr } {
-    let _ = sql_blob_close_m(w, mut t, slf)?
+    needs { Sys } {
+    let _ = sql_blob_close_m(w, mut t, slf)
     FALSE
 }
 

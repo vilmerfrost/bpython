@@ -176,7 +176,8 @@ fn lzma_put_u64(w: World, mut t: Thread, d: u64, name: str, v: u64)
 
 // @modinit _lzma
 pub fn lzma_mod_init(w: World, mut t: Thread, d: u64)
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Lzma, "_lzma")?
     dict_put_text(w, mut t, d, "LZMAError", ptr(T_LZMA_ERROR))
     dict_put_text(w, mut t, d, "LZMACompressor", ptr(T_LZMA_COMP))
     dict_put_text(w, mut t, d, "LZMADecompressor", ptr(T_LZMA_DECOMP))

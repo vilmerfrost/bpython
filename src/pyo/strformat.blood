@@ -27,6 +27,7 @@ const SF_NUMBERING_MANUAL: u64 = 2
 
 /// Whether fields are numbered automatically (`{}`) or by hand (`{0}`),
 /// and the next automatic number.
+@derive(Copy)
 struct SfNumbering {
     state: u64
     next: i64

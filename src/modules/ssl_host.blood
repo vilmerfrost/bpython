@@ -517,6 +517,7 @@ fn ssl_create_cert_verif_error(w: World, mut t: Thread) -> Val
 // @modinit _ssl
 pub fn ssl_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Ssl, "_ssl")?
     // Exception types
     dict_put_text(w, mut t, d, "SSLError", ptr(T_SSL_ERROR))
     dict_put_text(w, mut t, d, "SSLZeroReturnError",
@@ -1066,10 +1067,9 @@ pub fn ssl_sess_richcmp(w: World, mut t: Thread, a: Val, b: Val,
     } else {
         let va: [u8] = ba.view_of()
         let vb: [u8] = bb.view_of()
-        let same = true
-        for i in 0u64..na.to_u64() {
-            if va[i] != vb[i] { same = false; break }
-        }
+        let same = for i in 0u64..na.to_u64() {
+            if va[i] != vb[i] { break false }
+        } else { true }
         same
     }
     let res = if op == CMP_EQ { eq } else { !eq }

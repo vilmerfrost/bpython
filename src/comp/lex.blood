@@ -342,6 +342,7 @@ pub fn lex_decode_source(w: World, mut t: Thread, raw: [u8], filename: str)
 
 // ---- internal lexer state ----------------------------------------------
 
+@derive(Copy)
 struct LexParen {
     pub ch: u8
     pub lineno: u32
@@ -1522,7 +1523,7 @@ fn lex_decode_bytes_body(w: World, mut t: Thread, lx: Lexer, body: [u8],
 
 // ---- string, bytes, and f-string start scanning ------------------------
 
-fn lex_scan_string(w: World, mut t: Thread, mut lx: Lexer, start: u64,
+priv fn lex_scan_string(w: World, mut t: Thread, mut lx: Lexer, start: u64,
     start_line: u32, start_col: u32, is_bytes: bool, is_raw: bool,
     is_u: bool) needs { Sys } fails { PyErr } {
     let quote = lex_advance(mut lx)
@@ -2413,13 +2414,11 @@ fn lex_check_future_stmt(mut lx: Lexer) {
     if s >= e { return }
     // Allow an optional leading module docstring before future imports.
     if !lx.seen_docstring && !lx.seen_future {
-        let all_str = true
-        for i in s..e {
+        let all_str = for i in s..e {
             if lx.tokens[i].kind != TokKind.Str {
-                all_str = false
-                break
+                break false
             }
-        }
+        } else { true }
         if all_str {
             lx.seen_docstring = true
             return

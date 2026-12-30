@@ -68,6 +68,7 @@ fn sum_start_ok(w: World, mut t: Thread, start: Val)
 
 /// A running float total with Neumaier's compensation term, which is how
 /// CPython 3.12 adds floats in `sum`.
+@derive(Copy)
 struct FloatSum {
     total: f64
     comp: f64

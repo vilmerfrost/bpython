@@ -93,8 +93,6 @@ fn sys_pyvenv_home(exe: str) -> str needs { Sys } {
     ""
 }
 
-/// The directory of the standard library: `stdlib` beside the
-/// executable (or its `pyvenv.cfg` `home`), or "" when there is none.
 fn stdlib_has_os_py(dir: str) -> bool needs { Sys } {
     let p = path_join(dir, "os.py")
     let st13: [i64; 13] = [0i64; 13]
@@ -106,25 +104,75 @@ fn stdlib_has_os_py(dir: str) -> bool needs { Sys } {
     ok
 }
 
-fn stdlib_dir() -> str needs { Sys } {
-    let exe = try { std.sys.Process.self_path()? } catch {
-        std.sys.IoError { .. } => { return "" }
-    }
-    let exe_dir = path_dirname(exe)
-    let dir = path_join(exe_dir, "stdlib")
-    if path_exists(dir) { return dir }
-    let parent = path_dirname(exe_dir)
-    let py312 = path_join(path_join(parent, "lib"), "python3.12")
-    if stdlib_has_os_py(py312) { return py312 }
-    let home = sys_pyvenv_home(exe)
-    if home.len() > 0 {
-        let hdir = path_join(home, "stdlib")
-        if path_exists(hdir) { return hdir }
-        let hpar = path_dirname(home)
-        let hpy312 = path_join(path_join(hpar, "lib"), "python3.12")
-        if stdlib_has_os_py(hpy312) { return hpy312 }
+/// The standard library that belongs to an executable in `exe_dir`, or "".
+/// The layouts are an installed prefix, a cache or unpacked archive, and a
+/// directory of links below the directory that holds `stdlib`.
+fn stdlib_beside(exe_dir: str) -> str needs { Sys } {
+    if exe_dir.len() == 0 { return "" }
+    let bin = std.sys.Fs.resolve(exe_dir) ?? "$exe_dir"
+    let parent = path_dirname(bin)
+    let cands: Vec<str> = [
+        path_join(parent, "share/bloodtools/bpython/stdlib"),
+        path_join(bin, "stdlib"),
+        path_join(parent, "stdlib"),
+    ]
+    for dir in cands {
+        if stdlib_has_os_py(dir) { return dir.clone() }
     }
     ""
+}
+
+/// Looks beside each symlink from the invoked name to the real executable,
+/// nearest the executable first. This finds the library of a prefix whose
+/// `bin/bpython` links to a binary stored somewhere else.
+fn stdlib_along_links(w: World, mut t: Thread) -> str needs { Sys } {
+    let exe = sys_get(w, mut t, S_EXECUTABLE)
+    if exe.bits == 0 { return "" }
+    defer decref(w, mut t, exe)
+    if !has_flag(w, exe, TPF_STR) { return "" }
+    let at = str_text(w, exe.bits)
+    let dirs: Vec<str> = []
+    // Linux and macOS stop at 40 and 32 links.
+    for _ in 0..40 {
+        if at.len() == 0 { break }
+        let dir = path_dirname(at)
+        dirs.push(dir.clone())
+        let next = std.sys.Fs.read_link(at) ?? ""
+        if next.len() == 0 { break }
+        at = if next.starts_with("/") { next } else { path_join(dir, next) }
+    }
+    for i in 0..dirs.len() {
+        let found = stdlib_beside(dirs[dirs.len() - 1 - i])
+        if found.len() > 0 { return found }
+    }
+    ""
+}
+
+/// The directory of the standard library, or "" when there is none.
+/// `BPYTHON_STDLIB` wins unless `-E` or `-I` is given. Then comes the real
+/// executable, the links that led to it, and the `home` in `pyvenv.cfg`.
+/// Never looks in the working directory, which may hold untrusted code.
+fn stdlib_dir(w: World, mut t: Thread) -> str needs { Sys } {
+    if (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) == 0 {
+        let forced = world_env_get(w, "BPYTHON_STDLIB")
+        if forced.len() > 0 && stdlib_has_os_py(forced) {
+            return path_abs(forced)
+        }
+    }
+    let exe = std.sys.Process.self_path() ?? ""
+    let exe_dir = path_dirname(exe)
+    let dir = stdlib_beside(exe_dir)
+    if dir.len() == 0 { dir = stdlib_along_links(w, mut t) }
+    if dir.len() > 0 { return dir }
+    if exe.len() == 0 { return "" }
+    let py312 = path_join(path_dirname(exe_dir), "lib/python3.12")
+    if stdlib_has_os_py(py312) { return py312 }
+    let home = sys_pyvenv_home(exe)
+    if home.len() == 0 { return "" }
+    dir = stdlib_beside(home)
+    if dir.len() > 0 { return dir }
+    let hpy312 = path_join(path_dirname(home), "lib/python3.12")
+    if stdlib_has_os_py(hpy312) { hpy312 } else { "" }
 }
 
 fn stdlib_zip_path(stdlib: str) -> str needs { Sys } {
@@ -164,7 +212,7 @@ fn sys_path(w: World, mut t: Thread, argv: [str]) -> Val needs { Sys } {
             list_push(w, mut t, l.bits, entry)
         }
     }
-    let stdlib = stdlib_dir()
+    let stdlib = stdlib_dir(w, mut t)
     if stdlib.len() > 0 {
         let zip_entry = str_new(w, mut t, stdlib_zip_path(stdlib))
         list_push(w, mut t, l.bits, zip_entry)
@@ -229,8 +277,10 @@ fn sys_parse_ioencoding(raw: str, default_errs: str) -> (str, str) {
     (enc, err)
 }
 
-fn sys_make_stdio_stream(w: World, mut t: Thread, fd: i64, mode: str,
-    disp_name: str, enc: str, errs: str, force_line_buf: bool,
+struct StdioCodec { encoding: str, errors: str }
+
+priv fn sys_make_stdio_stream(w: World, mut t: Thread, fd: i64, mode: str,
+    disp_name: str, codec: StdioCodec, force_line_buf: bool,
     unbuffered: bool) -> Val needs { Sys } {
     let raw = try {
         fileio_construct(w, mut t, imm(fd), mode, false, NONE)?
@@ -262,8 +312,8 @@ fn sys_make_stdio_stream(w: World, mut t: Thread, fd: i64, mode: str,
     }
     decref(w, mut t, raw)
 
-    let enc_v = str_new(w, mut t, enc)
-    let err_v = str_new(w, mut t, errs)
+    let enc_v = str_new(w, mut t, codec.encoding)
+    let err_v = str_new(w, mut t, codec.errors)
     let line_buf = force_line_buf || is_tty
     let tw = try {
         textio_construct(w, mut t, buf, enc_v, err_v, NONE, line_buf,
@@ -317,20 +367,23 @@ pub fn sys_init_stdio(w: World, mut t: Thread, unbuffered: bool)
     if d == 0 { return }
     let ignore_env = (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) != 0
     let ioenc = if ignore_env { "" } else { world_env_get(w, "PYTHONIOENCODING") }
-    let (enc, errs) = sys_parse_ioencoding(ioenc, sys_default_stdio_errors(w))
+    let (encoding, errors) = sys_parse_ioencoding(ioenc,
+        sys_default_stdio_errors(w))
+    // stderr ignores the configured error handler, as CPython does.
+    let err_codec = StdioCodec {
+        encoding: encoding.clone(), errors: "backslashreplace"
+    }
+    let codec = StdioCodec { encoding, errors }
 
-    let sin = sys_make_stdio_stream(w, mut t, 0, "r", "<stdin>", enc, errs,
-        false, unbuffered)
+    let sin = sys_make_stdio_stream(w, mut t, 0, "r", "<stdin>", codec, false, unbuffered)
     dict_put_text(w, mut t, d, "stdin", newref(w, t, sin))
     dict_put_text(w, mut t, d, "__stdin__", sin)
 
-    let sout = sys_make_stdio_stream(w, mut t, 1, "w", "<stdout>", enc, errs,
-        false, unbuffered)
+    let sout = sys_make_stdio_stream(w, mut t, 1, "w", "<stdout>", codec, false, unbuffered)
     dict_put_text(w, mut t, d, "stdout", newref(w, t, sout))
     dict_put_text(w, mut t, d, "__stdout__", sout)
 
-    let serr = sys_make_stdio_stream(w, mut t, 2, "w", "<stderr>", enc,
-        "backslashreplace", true, unbuffered)
+    let serr = sys_make_stdio_stream(w, mut t, 2, "w", "<stderr>", err_codec, true, unbuffered)
     dict_put_text(w, mut t, d, "stderr", newref(w, t, serr))
     dict_put_text(w, mut t, d, "__stderr__", serr)
 }
@@ -652,7 +705,7 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
         decref(w, mut t, fp)
     }
     dict_put_text(w, mut t, d, "path", path)
-    let sdir = stdlib_dir()
+    let sdir = stdlib_dir(w, mut t)
     if sdir.len() > 0 {
         let sd = str_new(w, mut t, path_abs(sdir))
         dict_put_text(w, mut t, d, "_stdlib_dir", sd)

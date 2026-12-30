@@ -31,6 +31,11 @@
 #undef columns
 #endif
 
+#define BP_OPT_CURSES
+#include "optlib.h"
+
+int32_t bp_curses_load(void) { return bp_opt_load(); }
+
 static pthread_mutex_t g_curses_mu = PTHREAD_MUTEX_INITIALIZER;
 static int bp_curses_started = 0;
 static int bp_curses_setupterm_done = 0;

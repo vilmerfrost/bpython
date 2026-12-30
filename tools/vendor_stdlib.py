@@ -35,8 +35,10 @@ def vendor(checkout):
     data = subprocess.run(
         ["git", "-C", str(checkout), "archive", "--format=tar", TAG, "Lib"],
         check=True, capture_output=True).stdout
-    if STDLIB.exists():
+    try:
         shutil.rmtree(STDLIB)
+    except FileNotFoundError:
+        pass
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         members = [m for m in tar.getmembers() if m.name.startswith("Lib/")]
         for m in members:

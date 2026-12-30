@@ -235,13 +235,44 @@ class Runtime(unittest.TestCase):
             file.unlink()
         self.assertIn("circular import", self.code("import pkg", status=1))
 
+    def test_extension_direct_import(self):
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        self.assertIn("No module named 'pkg._core'", self.code("import pkg._core", status=1))
+        (pkg / "_core.cpython-312-test.so").touch()
+        for source in ("import pkg._core", "import pkg._core as c", "from pkg._core import x",
+                       "import importlib; importlib.import_module('pkg')\nimport pkg._core"):
+            err = self.code(source, status=1)
+            self.assertIn("ModuleNotFoundError: 'pkg._core' is a CPython C extension", err)
+            self.assertIn("python3 or a pure-Python build", err)
+        # A package's own fallback must still see the exception it expects.
+        self.assertEqual(self.code("""
+            try:
+                import pkg._core
+            except ModuleNotFoundError as e:
+                print(e.name)
+            try:
+                import pkg._other
+            except ModuleNotFoundError as e:
+                print(e)
+        """), "pkg._core\nNo module named 'pkg._other'\n")
+
     def test_help_version(self):
         help_text = self.cli("-h")
         for opt in ("-c", "-m", "--btest-worker", "BPYTHON_NO_VENV",
-                    "BPYTHON_NO_BYTECODE_CACHE", "BEXT_PATH"):
+                    "BPYTHON_NO_BYTECODE_CACHE", "BEXT_PATH", "BPYTHON_STDLIB"):
             self.assertIn(opt, help_text)
         version = self.cli("-VV")
-        self.assertRegex(version, r"bpython [0-9a-f]{12}\) \[Blood 0\.0\.26\]")
+        self.assertRegex(version, r"bpython [0-9a-f]{12}\) \[Blood 0\.0\.28\]")
+        for args in ("-V -V", "-E -VV", "--version --version", "-V --version", "-VEV", "-VVV",
+                     "-VV missing.py"):
+            self.assertEqual(self.cli(*args.split()), version, args)
+        for args in ("-V", "--version", "-EV", "-E -V", "-Vc pass", "-V missing.py -V"):
+            self.assertEqual(self.cli(*args.split()), "Python 3.12.12\n", args)
+        for args in ("-V -h", "-h -V"):
+            self.assertEqual(self.cli(*args.split()), help_text, args)
+        self.assertIn("Unknown option", self.cli("-V", "-Q", status=2))
         self.assertIn(self.code("import sys; print(sys.version)").strip(), version)
 
     def test_worker(self):

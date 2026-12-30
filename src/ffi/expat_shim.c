@@ -5,6 +5,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Expat 2.6 added this. Test for it at run time, not in the build headers. */
+#if !defined(__APPLE__) && (XML_MAJOR_VERSION < 2 || \
+    (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION < 6))
+XML_Bool XML_SetReparseDeferralEnabled(XML_Parser parser, XML_Bool enabled);
+#endif
+
+#define BP_OPT_EXPAT
+#include "optlib.h"
+
+int32_t bp_expat_load(void) { return bp_opt_load(); }
+
+#ifdef __APPLE__
+#define BP_EXPAT_HAS_REPARSE 1 /* the SDK ships Expat 2.6 or later */
+#else
+#define BP_EXPAT_HAS_REPARSE (bp_opt_p_XML_SetReparseDeferralEnabled != NULL)
+#endif
+
 /* Event kinds returned by bp_expat_parse_start / bp_expat_parse_continue */
 #define EV_DONE                   0
 #define EV_START_ELEMENT          1
@@ -610,11 +627,7 @@ static bp_expat_ctx_t *bp_expat_wrap(XML_Parser p) {
         return NULL;
     }
     ctx->parser = p;
-#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 6)
-    ctx->reparse_deferral = 1;
-#else
-    ctx->reparse_deferral = 0;
-#endif
+    ctx->reparse_deferral = BP_EXPAT_HAS_REPARSE ? 1 : 0;
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_cond_init(&ctx->cv_to_blood, NULL);
     pthread_cond_init(&ctx->cv_to_c, NULL);
@@ -625,6 +638,7 @@ static bp_expat_ctx_t *bp_expat_wrap(XML_Parser p) {
 
 uint64_t bp_expat_new(int32_t has_enc, const uint8_t *enc, size_t enc_len,
                       int32_t has_sep, uint8_t sep) {
+    if (!bp_opt_load()) return 0;
     char *enc_s = NULL;
     if (has_enc) {
         enc_s = (char *)malloc(enc_len + 1);
@@ -736,17 +750,13 @@ void bp_expat_set_return_ns_triplet(uint64_t handle, int32_t flag) {
 int32_t bp_expat_set_reparse_deferral(uint64_t handle, int32_t flag) {
     if (!handle) return 0;
     bp_expat_ctx_t *ctx = (bp_expat_ctx_t *)(uintptr_t)handle;
-#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 6)
+    if (!BP_EXPAT_HAS_REPARSE) return 0;
     XML_Bool ok = XML_SetReparseDeferralEnabled(ctx->parser,
         flag ? XML_TRUE : XML_FALSE);
     if (ok) {
         ctx->reparse_deferral = flag ? 1 : 0;
     }
     return ok ? 1 : 0;
-#else
-    (void)ctx; (void)flag;
-    return 0;
-#endif
 }
 
 int32_t bp_expat_get_reparse_deferral(uint64_t handle) {

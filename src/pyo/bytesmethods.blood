@@ -331,7 +331,7 @@ fn bytes_strip_set(w: World, mut t: Thread, slf: Val, args: Args, name: str)
     table
 }
 
-fn bytes_strip(w: World, mut t: Thread, slf: Val, table: [bool], left: bool,
+priv fn bytes_strip(w: World, mut t: Thread, slf: Val, table: [bool], left: bool,
     right: bool) -> Val needs { Sys } {
     let view = bytes_like_view(w, slf)
     let i: u64 = 0

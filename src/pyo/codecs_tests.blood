@@ -53,6 +53,7 @@ struct TcodecCase {
     pub reason: Vec<u8>
 }
 
+@derive(Copy)
 struct TcodecReader {
     pub pos: u64
 }

@@ -1271,10 +1271,9 @@ pub fn type_set_bases(w: World, mut t: Thread, tv: Val, v: Val)
     while qi < queue.len() {
         let sub = queue[qi]
         qi += 1
-        let seen = false
-        for di in 0..raw_desc.len() {
-            if raw_desc[di] == sub { seen = true; break }
-        }
+        let seen = for di in 0..raw_desc.len() {
+            if raw_desc[di] == sub { break true }
+        } else { false }
         if seen {
             decref(w, mut t, ptr(sub))
             continue

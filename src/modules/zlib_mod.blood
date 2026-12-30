@@ -149,7 +149,9 @@ fn zlib_version_str(w: World, mut t: Thread) -> Val needs { Sys } {
 }
 
 // @modinit zlib
-pub fn zlib_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
+pub fn zlib_mod_init(w: World, mut t: Thread, d: u64)
+    needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Zlib, "zlib")?
     dict_put_text(w, mut t, d, "error", ptr(T_ZLIB_ERROR))
     dict_put_text(w, mut t, d, "_ZlibDecompressor", ptr(T_ZLIB_DECOMPRESSOR))
     dict_put_text(w, mut t, d, "MAX_WBITS", imm(Z_MAX_WBITS))

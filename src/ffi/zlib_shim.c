@@ -5,6 +5,11 @@
 #include <string.h>
 #include <zlib.h>
 
+#define BP_OPT_ZLIB
+#include "optlib.h"
+
+int32_t bp_zlib_load(void) { return bp_opt_load(); }
+
 #define BP_ZLIB_OK        0
 #define BP_ZLIB_ERR_ZLIB  1
 #define BP_ZLIB_ERR_MEM   2
@@ -206,6 +211,7 @@ uint32_t bp_zlib_adler32(uint32_t seed, const uint8_t *data, size_t len) {
 uint64_t bp_zlib_comp_new(int32_t level, int32_t method, int32_t wbits,
                           int32_t memlevel, int32_t strategy,
                           const uint8_t *zdict, size_t zdict_len) {
+    if (!bp_opt_load()) return 0;
     bp_zlib_ctx_t *ctx = (bp_zlib_ctx_t *)calloc(1, sizeof(bp_zlib_ctx_t));
     if (!ctx) {
         return 0;
@@ -232,6 +238,7 @@ uint64_t bp_zlib_comp_new(int32_t level, int32_t method, int32_t wbits,
 
 uint64_t bp_zlib_decomp_new(int32_t wbits, const uint8_t *zdict,
                             size_t zdict_len, int32_t is_zdecomp) {
+    if (!bp_opt_load()) return 0;
     bp_zlib_ctx_t *ctx = (bp_zlib_ctx_t *)calloc(1, sizeof(bp_zlib_ctx_t));
     if (!ctx) {
         return 0;

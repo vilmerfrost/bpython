@@ -216,6 +216,7 @@ pub bundle Sys = {
     std.sys.Dns.Live,
     FcntlHost.Live,
     PosixExtHost.Live,
+    OptLibHost.Live,
     ZlibHost.Live,
     Bz2Host.Live,
     LzmaHost.Live,

@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BP_OPT_SQLITE3
+#include "optlib.h"
+
+int32_t bp_sql_load(void) { return bp_opt_load(); }
+
 /* Event kinds yielded from C worker pthread to Blood */
 #define SEV_DONE       0
 #define SEV_FUNC       1
@@ -680,6 +685,10 @@ int32_t bp_sql_errname(int32_t code, uint8_t *buf, size_t cap) {
 uint64_t bp_sql_open(const uint8_t *path, size_t path_len, int32_t uri,
                      int32_t timeout_ms, int32_t *out_rc, size_t out_rc_n) {
     (void)out_rc_n;
+    if (!bp_opt_load()) {
+        if (out_rc) *out_rc = SQLITE_ERROR;
+        return 0;
+    }
     bp_sql_conn_t *c = (bp_sql_conn_t *)calloc(1, sizeof(bp_sql_conn_t));
     if (!c) {
         if (out_rc) *out_rc = SQLITE_NOMEM;

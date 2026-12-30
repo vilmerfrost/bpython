@@ -513,8 +513,8 @@ pub fn classmethod_descr_get(w: World, mut t: Thread, d: Val, obj: Val,
     let a = d.bits
     let cls = if tp.bits != 0 { tp } else { ptr(type_of(w, obj)) }
     if !type_is_subtype(w, cls.bits, ld(w, a + MD_TYPE)) {
-        fail type_error4(w, mut t, "descriptor ",
-            "'${str_text(w, ld(w, a + MD_NAME))}' requires a subtype of ",
+        fail type_error3(w, mut t,
+            "descriptor '${str_text(w, ld(w, a + MD_NAME))}' requires a subtype of ",
             "'${type_name(w, ld(w, a + MD_TYPE))}' but received ",
             "'${type_name(w, cls.bits)}'")
     }

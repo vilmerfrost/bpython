@@ -17,10 +17,10 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
-- Pinned toolchain: Blood `0.0.26` (declared in `package.blood`).
+## Blood `0.0.28` Hard Laws
+- Pinned toolchain: Blood `0.0.28` (declared in `package.blood`).
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly at the binary entrypoint and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
@@ -36,6 +36,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - **Project imports:** Run `python3.12 tools/check_project_site.py -v` after a release build. Preserve `PYTHONPATH` before the script, the bundled stdlib before project packages, and `VIRTUAL_ENV` before local discovery. Skip discovery for `-S`, `-E`, `-I`, executable `._pth` and `BPYTHON_NO_VENV=1`. Never execute project `.pth` lines. Direct runs emit no `btelemetry` events.
 - **Upstream attribution:** Fork of Jeff Garzik's [`jgarzik/bpython`](https://github.com/jgarzik/bpython) (MIT License) — always preserve MIT attribution and never touch `LICENSE` or `logo/`.
 - **Generated tables (`src/gen/`):** After changing compiler sources, native functions, static types, static names or the toolchain pin, run `python3.12 tools/gen.py` and verify with `python3.12 tools/gen.py --check`.
-- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (note: on macOS, `bpython` links Homebrew `openssl` and `xz`; no kill switch), `#ifdef __APPLE__` guards in `src/ffi/*.c` (including `proc_pidinfo`/`posix_spawn` subprocess fast paths on Darwin and `close_range`/`/proc/self/fd` on Linux), and the persistent JSONL `--btest-worker` contract (with periodic `gc.collect()` RSS hygiene).
+- **Cross-OS FFI & `--btest-worker`:** Preserve both `linux: Link` and `macos: Link` blocks in `package.blood` (no kill switch). Link only to libraries the OS guarantees: `/usr/lib` on macOS, `libc`/`libm` on Linux. Load anything else through `src/ffi/optlib.h`, and never add `-L`, `-rpath` or a Homebrew library to `package.blood`, `#ifdef __APPLE__` guards in `src/ffi/*.c` (including `proc_pidinfo`/`posix_spawn` subprocess fast paths on Darwin and `close_range`/`/proc/self/fd` on Linux), and the persistent JSONL `--btest-worker` contract (with periodic `gc.collect()` RSS hygiene).
+- **Portability:** Run `python3.12 tools/check_portable.py -v` after a release build. When a shim calls a new library function, add it to `tools/gen_optlib.py` and regenerate. Preserve the search order in `stdlib_dir()` and never search the working directory. Keep `hash_builtin.h` working without libcrypto: `random` and `tempfile` depend on it.
 - **Performance hot paths:** Preserve the content-addressed bytecode cache (`src/comp/driver.blood`, `BPYTHON_NO_BYTECODE_CACHE=1` opt-out, warning-safe, payload checksum, non-fsync atomic rename), `str_alloc_raw`/`bytes_alloc_raw` uninitialized-body allocators, zero-copy `TextIOWrapper`/`World.mem` ASCII decoding, single-buffer `_json` encoder + direct int/float scanner, SWAR `str`/`sre` fast paths, and the O(1) lock-free early return in `heap_room()`. Run `./bpython tools/check_perf_paths.py -v` for focused regressions.
 - Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

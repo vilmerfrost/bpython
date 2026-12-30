@@ -1,7 +1,7 @@
 Package {
     name: "bpython"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
     src: "src"
@@ -27,32 +27,26 @@ Package {
                 "src/ffi/dlopen_readline_shim.c",
                 "src/ffi/bext_shim.c",
             ]
+        }
+        // Links nothing but libc and libm. The shims load every other library
+        // at run time (src/ffi/optlib.h), so a missing one disables its module.
+        linux: Link {
+            c_sources: [
+                "src/ffi/glibc_compat.c",
+            ]
+        }
+        macos: Link {
+            // Headers for OpenSSL and liblzma. Nothing links from here.
+            c_flags: [
+                "-I/opt/homebrew/include",
+            ]
+            // Always present in /usr/lib. OpenSSL is not, so it loads at run time.
             libs: [
                 "z",
                 "bz2",
                 "lzma",
                 "expat",
                 "sqlite3",
-                "ssl",
-                "crypto",
-            ]
-        }
-        linux: Link {
-            libs: [
-                "panelw",
-                "ncursesw",
-                "tinfo",
-            ]
-        }
-        macos: Link {
-            c_flags: [
-                "-I/opt/homebrew/include",
-            ]
-            ld_flags: [
-                "-L/opt/homebrew/lib",
-                "-Wl,-rpath,/opt/homebrew/lib",
-            ]
-            libs: [
                 "panel",
                 "ncurses",
             ]

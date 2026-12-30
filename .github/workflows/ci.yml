@@ -41,6 +41,7 @@ jobs:
           python3.12 tools/gen_float_cases.py --check
           python3.12 tools/gen_codec_vectors.py --check
           python3.12 tools/gen_cjk.py --check
+          python3.12 tools/gen_optlib.py --check
 
       - name: Verify test expectations against CPython 3.12
         run: python3.12 tools/check_str_cases.py
@@ -72,7 +73,7 @@ jobs:
 
       - name: Install Blood toolchain (x86_64 via setup-blood)
         if: matrix.arch == 'linux-x86_64'
-        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
 
       - name: Install Blood toolchain (arm64 from package.blood pin)
         if: matrix.arch == 'linux-arm64'
@@ -114,6 +115,9 @@ jobs:
 
       - name: Build release binary
         run: blood build --release -o bpython
+
+      - name: Check portability on a clean host
+        run: python3.12 tools/check_portable.py -v
 
       - name: Smoke-test source compiler and CLI
         run: |

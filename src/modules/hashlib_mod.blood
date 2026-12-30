@@ -1,7 +1,8 @@
 /// Native `_hashlib`, `_md5`, `_sha1`, `_sha2`, `_sha3`, and `_blake2`
 /// modules matching CPython 3.12. Standard digests, HMAC, PBKDF2-HMAC, and
-/// scrypt run over OpenSSL 3 `libcrypto` via `src/ffi/hashlib_shim.c`
-/// (`HashlibHost`); full-parameter BLAKE2b/s remains in `hashlib_core.blood`.
+/// scrypt run over OpenSSL 3+ `libcrypto` via `src/ffi/hashlib_shim.c`
+/// (`HashlibHost`), which has its own digests for `_md5`, `_sha1`, `_sha2`
+/// and `_sha3` on hosts without it; full-parameter BLAKE2b/s remains in `hashlib_core.blood`.
 namespace bpython
 
 shareable extern service HashlibRaw {
@@ -86,7 +87,7 @@ pub layer HashlibHost.Live: HashlibHost needs { HashlibRaw } {
 // ---- HASH / HASHXOF layout ---------------------------------------------
 
 const H_ALGO: u64 = 3
-const H_HANDLE: u64 = 4      // OpenSSL EVP_MD_CTX* handle
+const H_HANDLE: u64 = 4      // digest handle of hashlib_shim.c
 const H_OPENSSL: u64 = 5     // 1 when created via _hashlib.new()
 const H_WORDS: u64 = 6
 
@@ -1227,6 +1228,7 @@ pub fn hashlib_get_fips_mode_f(w: World, mut t: Thread, slf: Val) -> Val
 // @modinit _hashlib
 pub fn hashlib_mod_init(w: World, mut t: Thread, d: u64)
     needs { Sys } fails { PyErr } {
+    optlib_require(w, mut t, .Crypto, "_hashlib")?
     dict_put_text(w, mut t, d, "HASH", ptr(T_HASH))
     dict_put_text(w, mut t, d, "HASHXOF", ptr(T_HASHXOF))
     dict_put_text(w, mut t, d, "HMAC", ptr(T_HMAC))
