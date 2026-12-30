@@ -48,8 +48,11 @@ pub fn import_error_init(w: World, mut t: Thread, slf: Val, args: Args)
         if code != 0 && str_is(w, ld(w, code + CODE_FILENAME), "<frozen importlib._bootstrap>")
             && str_is(w, ld(w, code + CODE_NAME), "_find_and_load_unlocked") {
             let name = str_text(w, got[0].bits)
-            if str_is(w, msg.bits, "No module named '$name'") && native_module_present(w, mut t, name) {
-                let detail = str_new(w, mut t, extension_text("'$name'"))
+            // importlib can bypass the direct import guard even without a native file.
+            if str_is(w, msg.bits, "No module named '$name'")
+                && (name == "_ctypes" || native_module_present(w, mut t, name)) {
+                let text = if name == "_ctypes" { ctypes_limit(name) } else { extension_text("'$name'") }
+                let detail = str_new(w, mut t, text)
                 let updated = tuple1(w, mut t, detail)
                 set_slot(w, mut t, slf.bits + EXC_ARGS, updated)
                 set_slot(w, mut t, slf.bits + EXC_X0, detail)

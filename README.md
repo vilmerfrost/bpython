@@ -134,7 +134,8 @@ interpreters:
 ## Non-goals
 
 - The CPython C API and arbitrary third-party CPython C extension modules.
-- `ctypes`.
+- `ctypes`. Both `import _ctypes` and `importlib.import_module('_ctypes')`
+  raise `ModuleNotFoundError` with guidance to use CPython or `btest --engine embed`.
 - Matching CPython's object layout or internal bytecode offsets.
 
 ## Quick start

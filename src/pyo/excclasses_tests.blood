@@ -304,6 +304,28 @@ test "ImportError takes name, path and name_from by keyword" {
     }
 }
 
+test "importlib reports the ctypes limit for a missing _ctypes" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        sys_init_opts(w, mut t, [], [], "\x01", path_abs("bpython"))
+        importlib_bootstrap_init(w, mut t)
+        let lib = import_module(w, mut t, "importlib")?
+        let key = str_new(w, mut t, "import_module")
+        let load = obj_getattr(w, mut t, lib, key)?
+        let name = str_new(w, mut t, "_ctypes")
+        let result = call1(w, mut t, load, name) ?? NULL
+        assert result.bits == 0
+        let e = err_take(mut t)
+        assert e.bits != 0 && is_exact(w, e, T_MODULE_NOT_FOUND_ERROR)
+        assert texc_attr(w, mut t, e, "name")? == "'_ctypes'"
+        assert texc_str(w, mut t, e)? == ctypes_limit("_ctypes")
+        assert str_is(w, tuple_get(w, ld(w, e.bits + EXC_ARGS), 0).bits, ctypes_limit("_ctypes"))
+    }
+}
+
 test "ImportError pickles the keyword attributes that are set" {
     provide { Sys } {
         let w = test_world()
