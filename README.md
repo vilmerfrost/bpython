@@ -189,7 +189,7 @@ both timings and hashes, and `speedup` (CPython time divided by bpython time).
 Matching exceptions can pass parity. A probe requires its expected exit.
 Success exits 0, failed probes or differences exit 1, and invalid flags exit 2.
 
-Run `blood run tools/check_probe.blood -- ./bpython` to test the release binary.
+Run `blood run tools/check_probe/main.blood -- ./bpython` to test the release binary.
 
 ### Check source without running it
 

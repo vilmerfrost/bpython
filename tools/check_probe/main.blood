@@ -1,4 +1,4 @@
-/// Run from the checkout with blood run tools/check_probe.blood -- ./bpython
+/// Run from the checkout with blood run tools/check_probe/main.blood -- ./bpython
 namespace check_probe
 
 @derive(std.Json)

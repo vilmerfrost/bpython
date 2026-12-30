@@ -1,6 +1,6 @@
 # AGENTS.md — `bpython`
 
-Run `blood run tools/check_probe.blood -- ./bpython` against a release build.
+Run `blood run tools/check_probe/main.blood -- ./bpython` against a release build.
 Keep `probe`, `parity` and `worker` in Blood. Fork warm children before the
 signal pump and site initialization. Reap every child and compare raw bytes
 before decoding output. Keep the existing `--btest-worker` protocol separate.
