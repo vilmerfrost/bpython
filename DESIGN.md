@@ -392,7 +392,8 @@ for a live built-in reader. Split lines still use the full readline path.
 The generated build stamp records the latest source revision, excluding
 the stamp itself, and the Blood pin from `package.blood`. Archives retain
 the recorded revision. `sys.version` and the capability report share this
-stamp. `-VV` also prints the bpython package version.
+stamp. `-VV` also prints the bpython package version. The 0.1.1 stamp
+identifies source revision `af0ac9e7d5b8`.
 
 The diagnostic commands branch after runtime allocation and before the
 Python bootstrap. They decode source with built-in codecs, parse the AST
