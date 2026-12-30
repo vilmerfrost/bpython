@@ -395,8 +395,8 @@ for a live built-in reader. Split lines still use the full readline path.
 The generated build stamp records the latest source revision, excluding
 the stamp itself, and the Blood pin from `package.blood`. Archives retain
 the recorded revision. `sys.version` and the capability report share this
-stamp. `-VV` also prints the bpython package version. Use `-VV` to identify the source
-revision of an installed build.
+stamp. `-VV` also prints the bpython package version. The 0.2.0 stamp identifies source
+revision `327ce4878b05`.
 
 The 0.2.0 probe supervisor sets the hash seed before initializing a VM.
 Cold runs start the executable again. Warm runs fork after importlib bootstrap
