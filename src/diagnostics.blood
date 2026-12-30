@@ -36,6 +36,9 @@ struct Capabilities {
     stdlib_ok: bool
     supports_ctypes: bool
     supports_c_extensions: bool
+    supports_probe: bool
+    supports_parity: bool
+    supports_warm_workers: bool
     worker_protocol_version: u64
     free_threaded: bool
 }
@@ -46,6 +49,7 @@ fn capabilities(dir: str) -> Capabilities needs { Sys } {
         blood_build_stamp: SYS_VERSION, stdlib_path: dir.clone(),
         stdlib_ok: !dir.is_empty() && project_is_dir(dir) && path_kind(path_join(dir, "os.py")) == PATH_FILE,
         supports_ctypes: false, supports_c_extensions: false,
+        supports_probe: true, supports_parity: true, supports_warm_workers: true,
         worker_protocol_version: 1, free_threaded: true,
     }
 }
@@ -274,6 +278,7 @@ fn run_report(w: World, mut t: Thread, opts: CliOpts, invoked: str, has_pth: boo
             let s = "bpython $BPYTHON_VERSION (Python $PYTHON_VERSION)\n$SYS_VERSION\n"
             s.push("stdlib: $dir (ok: ${caps.stdlib_ok})\n")
             s.push("ctypes: false\nCPython C extensions: false\nfree-threaded: true\n")
+            s.push("probe: true\nparity: true\nwarm workers: true\n")
             s.push("worker protocol: ${caps.worker_protocol_version}")
             s
         }

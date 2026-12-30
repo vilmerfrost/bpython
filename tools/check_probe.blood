@@ -1,0 +1,87 @@
+/// Run from the checkout with blood run tools/check_probe.blood -- ./bpython
+namespace check_probe
+
+@derive(std.Json)
+struct Receipt {
+    ok: bool, backend: str, version: str, seed: u64, iterations: u64,
+    exit_code: i64, elapsed_ms: f64, peak_rss_kb: u64, assertions_passed: bool,
+    stdout_bytes: u64, stderr_bytes: u64, stdout_sha256: str,
+    mean_iteration_ms: f64,
+}
+
+fn invoke(exe: str, cwd: str, args: [str], input: str, expected: u8) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.cwd = cwd.clone()
+    cmd.args = ["-u", "BPYTHON_STDLIB", "-u", "PYTHONPATH", "HOME=$cwd"]
+    if args[0] == "broken" { cmd.args.push("BPYTHON_STDLIB=$cwd/missing") }
+    cmd.args.push(exe.clone())
+    for arg in args { if arg != "broken" { cmd.args.push(arg.clone()) } }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    if !input.is_empty() {
+        try { child.write_all(input)? } catch {
+            e => { child.abort(); fail e }
+        }
+    }
+    let out = child.close()?
+    if out.status != (std.sys.Exit.Code { code: expected }) {
+        std.sys.Stdio.eprintln("unexpected exit from ${args[0]}: ${out.stderr} ${out.stdout}")
+        fail std.sys.io(.Invalid, "exit status")
+    }
+    if args[0] == "broken" { return out.stderr }
+    out.stdout
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let binary = std.sys.Fs.resolve(if args.is_empty() { "./bpython" } else { args[0] })?
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bpython-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = tmp.join("elsewhere")?
+        std.sys.Fs.make_dir_all(cwd)?
+        let exe = tmp.join("bpython")?
+        let copy = std.sys.command("cp")
+        copy.args = [binary.clone(), exe.clone()]
+        let _ = try { std.sys.Process.run(copy)? } catch {
+            std.sys.Nonzero { .. } => fail std.sys.io(.Invalid, "copy executable"),
+            _ => ?
+        }
+        let lib = tmp.join("stdlib")?
+        std.sys.Fs.symlink(std.sys.Fs.resolve("stdlib")?, lib)?
+        let path = invoke(exe, cwd, ["-c", "import json, pathlib, sys; print(sys._stdlib_dir)"], "", 0)?
+        assert path.trim() == std.path.join(std.sys.Fs.resolve(tmp.path())?, "stdlib")
+        assert invoke(exe, cwd, ["broken", "-c", "pass"], "", 1)?.contains("BPYTHON_STDLIB")
+        let code = "import os, sys\nassert 'marker' not in globals() and not hasattr(sys, 'marker')\nmarker = sys.marker = 1\nprint(os.environ['PYTHONHASHSEED'])\n"
+        let cold: Receipt = std.json.decode(invoke(exe, cwd,
+            ["probe", "--seed", "42", "--json", "--assert-stdout", "42", "-c", code.clone()], "", 0)?)?
+        assert cold.ok && cold.backend == "bpython" && cold.version == "0.2.0"
+        assert cold.elapsed_ms > 0.0 && cold.elapsed_ms < 1000.0 && cold.peak_rss_kb > 0
+        assert cold.stdout_bytes == 3 && cold.stderr_bytes == 0 && cold.assertions_passed
+        assert cold.stdout_sha256 == "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0"
+        let warm: Receipt = std.json.decode(invoke(exe, cwd,
+            ["probe", "--seed", "42", "--repeat", "6", "--warm-workers", "2",
+             "--assert-stdout", "42", "--json", "-"], code, 0)?)?
+        assert warm.iterations == 6 && warm.seed == 42 && warm.stdout_sha256 == cold.stdout_sha256
+        let file = tmp.join("sample.py")?
+        std.sys.write_text(file, "print(42)\n")?
+        let file_result: Receipt = std.json.decode(invoke(exe, cwd, ["probe", "--json", file.clone()], "", 0)?)?
+        assert file_result.stdout_sha256 == cold.stdout_sha256
+        let failed: Receipt = std.json.decode(invoke(exe, cwd,
+            ["probe", "--json", "--assert-stdout", "missing", "-c", "print(42)"], "", 1)?)?
+        assert !failed.ok && !failed.assertions_passed
+        let _ = invoke(exe, cwd, ["probe", "--assert-exit", "7", "-c", "raise SystemExit(7)"], "", 0)?
+        let _ = invoke(exe, cwd, ["probe", "--repeat", "0"], "", 2)?
+        let same = invoke(exe, cwd, ["parity", "--json", "--seed", "42", "-"], "print(42)\n", 0)?
+        assert same.contains("\"match\":true") && same.contains(cold.stdout_sha256)
+        let diff = invoke(exe, cwd, ["parity", "--json", "-c", "import sys; print(sys.version)"], "", 1)?
+        assert diff.contains("\"diff_reason\":\"stdout\"")
+        let native = invoke(exe, cwd, ["parity", "--json", "-c", "import _ctypes"], "", 1)?
+        assert native.contains("\"match\":false") && native.contains("ModuleNotFoundError")
+        let requests = "{\"code\":\"import sys; sys.mark=1\"}\n{\"code\":\"import sys; assert not hasattr(sys, 'mark'); print(42)\"}\n"
+        let rows = invoke(exe, cwd, ["worker"], requests, 0)?.trim().lines()
+        assert rows.len() == 2 && rows[1].contains(cold.stdout_sha256)
+        std.sys.Stdio.write_out("CLI checks passed. Cold ${cold.elapsed_ms} ms, warm mean ${warm.mean_iteration_ms} ms\n")?
+    }
+}

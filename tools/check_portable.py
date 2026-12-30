@@ -151,7 +151,7 @@ class Layouts(unittest.TestCase):
         lib = self.stdlib("cache/stdlib")
         forced = self.stdlib("forced")
         self.assertEqual(self.found(exe, BPYTHON_STDLIB=forced), forced)
-        self.assertEqual(self.found(exe, BPYTHON_STDLIB=self.root / "absent"), lib)
+        self.assertEqual(self.found(exe, "-I", BPYTHON_STDLIB=self.root / "absent"), lib)
         for flag in ("-E", "-I"):
             self.assertEqual(self.found(exe, flag, BPYTHON_STDLIB=forced), lib)
 

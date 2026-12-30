@@ -1,5 +1,14 @@
 # AGENTS.md — `bpython`
 
+Run `blood run tools/check_probe.blood -- ./bpython` against a release build.
+Keep `probe`, `parity` and `worker` in Blood. Fork warm children before the
+signal pump and site initialization. Reap every child and compare raw bytes
+before decoding output. Keep the existing `--btest-worker` protocol separate.
+Look for `stdlib/os.py` beside the binary and one level up before the installed
+prefix. Reject broken `BPYTHON_STDLIB` values except under `-E` or `-I`.
+Use `bsynth scan --repo src --subdir-only --json` inside a Git checkout.
+Without `--subdir-only`, bsynth also scans the vendored library.
+
 Run `python3.12 tools/check_runtime.py -v` against the release binary for
 string and dict ownership, text iteration, codecs, cache pruning, swaps,
 venvs, import errors, help, build identity and worker test selection.
@@ -8,7 +17,7 @@ before loading the file. Preserve the invoked symlink when finding a venv.
 Refresh the generated build stamp after committing runtime changes.
 It identifies the last source commit and excludes the stamp itself.
 
-Keep `BPYTHON_VERSION` in sync with `package.blood` (0.1.1). Preserve
+Keep `BPYTHON_VERSION` in sync with `package.blood` (0.2.0). Preserve
 Python 3.12.12 output for `-V` and `--version` and JSONL worker protocol 1.
 Run `blood test -k reports` after changing `--diagnose`, its alias
 `--check-syntax` or `--capabilities --json`. Keep reports before Python
@@ -37,7 +46,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 ## Dogfood Local `bloodtools` (Already on `PATH`)
 - `bbrain index --db /tmp/bpython.bbrain.db --repo . --json` then `bbrain query --db /tmp/bpython.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation (`bbrain` expands `~/` via `$HOME` and auto-creates parent dirs)
 - `bcomp run -- blood test` to compress verbose test/build output before reading it (compresses by default even in non-TTY agent shells; `--raw`/`--verbatim` for raw; `--boundary tool-result` still supported)
-- `bsynth scan --repo . --json` for `~200 ms` (`197 ms` measured on `bpython`) race/lock/crash hazard checks before commit
+- `bsynth scan --repo src --subdir-only --json` for runtime hazards and `bsynth pr-check --base HEAD~1 --changed-lines-only` for changes
 - `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
 - `bloodtools doctor` to verify toolchain and installed suite health
 

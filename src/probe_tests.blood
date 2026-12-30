@@ -1,0 +1,76 @@
+namespace bpython
+
+test "probe flags distinguish stdin, file and code with bounds" {
+    let p = ProbePlan { command: "probe" }
+    assert probe_parse(["probe", "--seed", "4294967295", "--assert-exit", "255",
+        "--repeat", "7", "--warm-workers", "2", "--json", "-c", "-x"], mut p) == ""
+    assert p.seed == 4294967295 && p.expected == 255 && p.repeat == 7 && p.warm == 2 && p.json
+    assert p.args.len() == 2 && p.args[1] == "-x"
+    let stdin = ProbePlan { command: "probe" }
+    assert probe_parse(["probe"], mut stdin) == "" && stdin.args[0] == "-"
+    let file = ProbePlan { command: "parity" }
+    assert probe_parse(["parity", "--python", "/bin/python3", "sample.py"], mut file) == ""
+    assert file.python == "/bin/python3" && file.args[0] == "sample.py"
+}
+
+test "probe rejects missing, repeated, out of range and unrelated options" {
+    let invalid: Vec<Vec<str>> = [["probe", "--seed", "4294967296"], ["probe", "--repeat", "0"],
+        ["probe", "--warm-workers", "0"], ["probe", "--assert-exit", "256"],
+        ["probe", "-c"], ["probe", "--json", "--json"], ["probe", "a", "b"],
+        ["probe", "--seed", "3", "--seed", "4"], ["probe", "--unknown"],
+        ["parity", "--repeat", "2"], ["probe", "--python", "other"]]
+    for argv in invalid {
+        let p = ProbePlan { command: argv[0].clone() }
+        assert !probe_parse(argv, mut p).is_empty()
+    }
+}
+
+test "probe SHA256 covers binary and empty stdout" {
+    provide { Sys } {
+        assert probe_digest([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert probe_digest(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert probe_digest([255]) != probe_digest([254])
+    }
+}
+
+test "probe parity compares bytes, exit and exception class" {
+    let a = ProbeResult { exit_code: 1, stdout: [255], stdout_sha256: "same",
+        stderr: std.bytes.of_str("Traceback:\nValueError: one\n") }
+    let b = ProbeResult { exit_code: 1, stdout: [255], stdout_sha256: "same",
+        stderr: std.bytes.of_str("ValueError: two\n") }
+    assert probe_difference(a, b) == ""
+    b.stderr = std.bytes.of_str("TypeError: one\n")
+    assert probe_difference(a, b) == "stderr"
+    b.stderr = []
+    assert probe_difference(a, b) == "stderr"
+    b.stdout = [254]
+    assert probe_difference(a, b) == "stdout"
+    b.exit_code = 0
+    assert probe_difference(a, b) == "exit_code"
+    assert probe_difference(ProbeResult {}, ProbeResult {}) == "execution failed"
+}
+
+test "probe assertions preserve the first failure and maximum RSS" {
+    let p = ProbePlan { command: "probe", expected: 3, contains: "yes" }
+    let r = ProbeReceipt { seed: 0, warm_workers: 0, startup_ms: 0.0 }
+    probe_record(p, mut r, ProbeResult { exit_code: 3, stdout_sha256: "a", peak_rss_kb: 10 })
+    probe_record(p, mut r, ProbeResult { exit_code: 3, stdout_sha256: "b", peak_rss_kb: 20,
+        stdout: std.bytes.of_str("yes") })
+    assert !r.ok && !r.assertions_passed && r.iterations == 2
+    assert r.stdout_sha256 == "a" && r.peak_rss_kb == 20
+}
+
+test "probe sibling stdlib precedes parent and install prefix" {
+    provide { Sys } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bpython-path")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("bin")?
+        std.sys.Fs.make_dir_all(bin)?
+        for path in ["share/bloodtools/bpython/stdlib", "stdlib", "bin/stdlib"] {
+            let lib = dir.join(path)?
+            std.sys.Fs.make_dir_all(lib)?
+            std.sys.write_text(path_join(lib, "os.py"), "")?
+            assert stdlib_beside(bin) == std.sys.Fs.resolve(lib)?
+        }
+    }
+}

@@ -99,22 +99,21 @@ fn stdlib_has_os_py(dir: str) -> bool needs { Sys } {
     let ok = try {
         let _ = PosixExtHost.stat_at(-100i32, std.bytes.of_str(p).view_of(),
             1i32, mut st13)?
-        true
+        (st13[0] & 0o170000) == 0o100000
     } catch { std.os.Errno { .. } => false }
     ok
 }
 
 /// The standard library that belongs to an executable in `exe_dir`, or "".
-/// The layouts are an installed prefix, a cache or unpacked archive, and a
-/// directory of links below the directory that holds `stdlib`.
+/// A checkout or unpacked archive takes precedence over an installed prefix.
 fn stdlib_beside(exe_dir: str) -> str needs { Sys } {
     if exe_dir.len() == 0 { return "" }
     let bin = std.sys.Fs.resolve(exe_dir) ?? "$exe_dir"
     let parent = path_dirname(bin)
     let cands: Vec<str> = [
-        path_join(parent, "share/bloodtools/bpython/stdlib"),
         path_join(bin, "stdlib"),
         path_join(parent, "stdlib"),
+        path_join(parent, "share/bloodtools/bpython/stdlib"),
     ]
     for dir in cands {
         if stdlib_has_os_py(dir) { return dir.clone() }
@@ -155,11 +154,20 @@ fn stdlib_dir(w: World, mut t: Thread) -> str needs { Sys } {
     locate_stdlib(w, invoked, (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) != 0)
 }
 
+fn stdlib_override_valid(env: std.sys.EnvMap) -> bool needs { Sys } {
+    if env.get("BPYTHON_STDLIB") is .Some(dir) {
+        if dir.is_empty() || !stdlib_has_os_py(dir) {
+            std.sys.Stdio.eprintln("bpython: BPYTHON_STDLIB must name a directory containing os.py")
+            return false
+        }
+    }
+    true
+}
+
 fn locate_stdlib(w: World, invoked: str, ignore_env: bool) -> str needs { Sys } {
     if !ignore_env {
-        let forced = world_env_get(w, "BPYTHON_STDLIB")
-        if forced.len() > 0 && stdlib_has_os_py(forced) {
-            return path_abs(forced)
+        if w.env.get("BPYTHON_STDLIB") is .Some(forced) {
+            return if forced.len() > 0 && stdlib_has_os_py(forced) { path_abs(forced) } else { "" }
         }
     }
     let exe = std.sys.Process.self_path() ?? ""
@@ -167,15 +175,25 @@ fn locate_stdlib(w: World, invoked: str, ignore_env: bool) -> str needs { Sys } 
     let dir = stdlib_beside(exe_dir)
     if dir.len() == 0 { dir = stdlib_along_links(invoked) }
     if dir.len() > 0 { return dir }
-    if exe.len() == 0 { return "" }
-    let py312 = path_join(path_dirname(exe_dir), "lib/python3.12")
-    if stdlib_has_os_py(py312) { return py312 }
-    let home = sys_pyvenv_home(exe)
-    if home.len() == 0 { return "" }
-    dir = stdlib_beside(home)
-    if dir.len() > 0 { return dir }
-    let hpy312 = path_join(path_dirname(home), "lib/python3.12")
-    if stdlib_has_os_py(hpy312) { hpy312 } else { "" }
+    if exe.len() > 0 {
+        let py312 = path_join(path_dirname(exe_dir), "lib/python3.12")
+        if stdlib_has_os_py(py312) { return py312 }
+        let home = sys_pyvenv_home(exe)
+        if home.len() > 0 {
+            dir = stdlib_beside(home)
+            if dir.len() > 0 { return dir }
+            let hpy312 = path_join(path_dirname(home), "lib/python3.12")
+            if stdlib_has_os_py(hpy312) { return hpy312 }
+        }
+    }
+    if !ignore_env {
+        let user_home = world_env_get(w, "HOME")
+        if user_home.starts_with("/") {
+            let installed = path_join(user_home, ".local/share/bloodtools/bpython/stdlib")
+            if stdlib_has_os_py(installed) { return installed }
+        }
+    }
+    ""
 }
 
 fn stdlib_zip_path(stdlib: str) -> str needs { Sys } {

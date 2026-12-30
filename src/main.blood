@@ -13,7 +13,7 @@ const CLI_HELP: u8 = 4
 const CLI_BTEST_WORKER: u8 = 5
 const CLI_DIAGNOSE: u8 = 6
 const CLI_CAPABILITIES: u8 = 7
-const BPYTHON_VERSION: str = "0.1.1"
+const BPYTHON_VERSION: str = "0.2.0"
 const PYTHON_VERSION: str = "3.12.12"
 
 struct CliOpts {
@@ -74,6 +74,10 @@ fn usage() -> u8 needs { Sys } {
 --check-syntax   Alias for --diagnose. Syntax errors exit 1. With --strict,
                  missing modules and unsupported C extensions also exit 1.
 --capabilities [--json]  Show versions, stdlib location and runtime limits.
+probe [--seed N] [--repeat K] [--warm-workers N] [--assert-exit N]
+      [--assert-stdout TEXT] [--json] [-c CODE | - | FILE]
+parity [--python PATH] [--seed N] [--json] [-c CODE | - | FILE]
+worker [--seed N]  Run isolated JSONL requests, e.g. {"code":"print(42)"}.
 --btest-worker   Read JSON lines with file and mode (unittest, pytest, exec).
                  For unittest, select names with "tests": ["T.test_a"].
 
@@ -1274,6 +1278,13 @@ pub fn main() -> u8 needs { std.sys.Env } {
 
 fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     let args = std.os.args()
+    if args.len() > 0 && (args[0] == "probe" || args[0] == "parity" || args[0] == "worker") {
+        return probe_main(args)
+    }
+    interpreter(args, read_raw_cmdline(), ProbePlan {})
+}
+
+fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs { Sys, std.sys.Env } {
     let (opts, ok) = parse_cli(args)
     if !ok {
         std.sys.Stdio.eprintln(
@@ -1289,6 +1300,7 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
         return 0
     }
     let pre_env = std.sys.Env.snapshot()
+    if !opts.ignore_env && !stdlib_override_valid(pre_env) { return 1 }
     let eff_utf8 = opts.utf8_mode
     if eff_utf8 < 0 && !opts.ignore_env {
         let eu8 = pre_env.get("PYTHONUTF8") ?? ""
@@ -1316,7 +1328,6 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     let lc_empty: [u8; 0] = []
     let lc_out: [u8; 128] = [0u8; 128]
     let _ = PosixExtHost.setlocale(lc_vals[0], 1, lc_empty, mut lc_out)
-    let raw_argv = read_raw_cmdline()
     if opts.mode == CLI_CMD {
         let raw_c = find_raw_c_arg(raw_argv)
         if fs_ascii {
@@ -1529,6 +1540,12 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     sys_set_xoptions(w, mut t, opts.xoptions)
     sys_init_stdio(w, mut t, eff_unbuf)
     importlib_bootstrap_init(w, mut t)
+    // Fork before the signal pump starts or site can execute project code.
+    if probe.warm > 0 {
+        let request = ""
+        if probe_supervise(probe, invoked, mut request) is .Some(status) { return status }
+        if probe.command == "worker" { opts.target = move request }
+    }
     FcntlHost.signal_init_main()
     if !signal_ensure_pump(w, t) {
         t.child_sig_polls = 16

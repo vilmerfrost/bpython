@@ -1,0 +1,229 @@
+/// A probe uses the normal CLI for execution. The supervisor never evaluates
+/// source. Warm children inherit a bootstrapped VM before site or threads run.
+namespace bpython
+
+struct ProbePlan {
+    command: str = "",
+    args: Vec<str> = [],
+    seed: u64 = 0,
+    repeat: u64 = 1,
+    warm: u64 = 0,
+    expected: u64 = 0,
+    contains: str = "",
+    python: str = "python3",
+    json: bool = false,
+    start: u64 = 0,
+}
+
+fn probe_help() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(r#"Use this instead of a shell loop to check isolated Python runs.
+  bpython probe [--seed N] [--repeat K] [--warm-workers N] [--assert-exit N]
+                [--assert-stdout SUBSTR] [--json] [-c CODE | - | FILE]
+  bpython parity [--python PATH] [--seed N] [--json] [-c CODE | - | FILE]
+  bpython worker [--seed N] [--json]
+  bpython probe --repeat 3 --warm-workers 2 --json -c 'print(42)'
+  bpython parity --json -c 'print(sum(range(100)))'
+Default input is stdin. Seed 0 sets PYTHONHASHSEED=0. Expect exit 0 by default.
+Worker reads one JSON object with a "code" string per line and emits JSONL.
+"#) ?? ()
+    0
+}
+
+fn probe_parse(args: [str], mut plan: ProbePlan) -> str {
+    let seen = Set.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if plan.command != "worker" && (a == "-c" || a == "-" || !a.starts_with("-")) {
+            if a.is_empty() { return "FILE" }
+            if a == "probe" || a == "parity" || a == "worker" { plan.args.push("--") }
+            plan.args.push(a.clone())
+            if a == "-c" {
+                if i == args.len() { return "-c" }
+                plan.args.push(args[i].clone())
+                i += 1
+            }
+            if i != args.len() { return args[i].clone() }
+            return ""
+        }
+        if !seen.insert(a.clone()) { return a.clone() }
+        if a == "--json" { plan.json = true; continue }
+        if i == args.len() { return a.clone() }
+        let value = args[i]
+        i += 1
+        if a == "--python" && plan.command == "parity" {
+            if value.is_empty() || value.starts_with("-") { return a.clone() }
+            plan.python = value.clone()
+            continue
+        }
+        if plan.command == "probe" && a == "--assert-stdout" {
+            if value.starts_with("--") { return a.clone() }
+            plan.contains = value.clone()
+            continue
+        }
+        let n = std.num.parse_u64(value) ?? std.u64.MAX
+        if a == "--seed" && n <= 4294967295 { plan.seed = n; continue }
+        if plan.command != "probe" { return a.clone() }
+        if a == "--assert-exit" && n <= 255 { plan.expected = n }
+        else if a == "--repeat" && n > 0 && n < std.u64.MAX { plan.repeat = n }
+        else if a == "--warm-workers" && n > 0 && n <= 256 { plan.warm = n }
+        else { return a.clone() }
+    }
+    if plan.command == "worker" {
+        plan.warm = 1
+        plan.json = true
+        plan.args = ["-c", ""]
+    } else { plan.args = ["-"] }
+    ""
+}
+
+fn probe_main(args: [str]) -> u8 needs { Sys, std.sys.Env } {
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") { return probe_help() }
+    let p = ProbePlan { command: args[0].clone(), start: std.perf.now_ns() }
+    let bad = probe_parse(args, mut p)
+    if bad.len() > 0 {
+        std.sys.Stdio.eprintln("bpython: invalid, missing or repeated argument $bad. Try bpython ${p.command} --help")
+        return 2
+    }
+    if p.warm == 0 && !stdlib_override_valid(std.sys.Env.snapshot()) { return 1 }
+    let key = std.bytes.of_str("PYTHONHASHSEED")
+    let value = std.bytes.of_str("${p.seed}")
+    if (FcntlHost.setenv(key, value) ?? -1) != 0 {
+        std.sys.Stdio.eprintln("bpython: could not set PYTHONHASHSEED")
+        return 1
+    }
+    let exe = invoked_executable(read_raw_cmdline())
+    if p.warm > 0 {
+        let raw: Vec<Vec<u8>> = [std.bytes.of_str(exe)]
+        for a in p.args { raw.push(std.bytes.of_str(a)) }
+        return interpreter(p.args, raw, p)
+    }
+    let code = ""
+    probe_supervise(p, exe, mut code) ?? 1
+}
+
+struct ProbeResult {
+    exit_code: i64 = -1,
+    elapsed_ms: f64 = 0.0,
+    peak_rss_kb: u64 = 0,
+    stdout: Vec<u8> = [],
+    stderr: Vec<u8> = [],
+    stdout_sha256: str = "",
+}
+
+fn probe_digest(data: [u8]) -> str needs { HashlibHost } {
+    let h = HashlibHost.hash_new(HALGO_SHA256.to_i32())
+    if h == 0 { return "" }
+    defer HashlibHost.hash_free(h)
+    let digest: [u8; 32] = [0u8; 32]
+    if data.len() > 0 && HashlibHost.hash_update(h, data) != 0 { return "" }
+    if HashlibHost.hash_digest(h, mut digest) != 32 { return "" }
+    std.enc.hex_str(digest)
+}
+
+fn probe_ms(start: u64) -> f64 {
+    (std.perf.now_ns() - start).to_f64() / 1000000.0
+}
+
+/// A traceback's final exception name is comparable across interpreters.
+/// Free-form stderr is compared by presence only.
+fn probe_class(data: [u8]) -> str {
+    if data.len() == 0 { return "" }
+    let name = "stderr"
+    let traceback = false
+    for line in std.text.from_utf8_lossy(data).lines() {
+        if line.starts_with("Traceback (") { traceback = true; continue }
+        if line.is_empty() || line.starts_with(" ") { continue }
+        let head = line.split(":")[0]
+        if traceback || head.ends_with("Error") || head.ends_with("Exception") || head.ends_with("Warning")
+            || head == "KeyboardInterrupt" || head == "SystemExit" || head == "StopIteration" {
+            name = head.clone()
+            traceback = false
+        }
+    }
+    name
+}
+
+fn probe_difference(a: ProbeResult, b: ProbeResult) -> str {
+    if a.exit_code < 0 || b.exit_code < 0 { return "execution failed" }
+    if a.exit_code != b.exit_code { return "exit_code" }
+    if a.stdout_sha256.is_empty() || b.stdout_sha256.is_empty() { return "digest failed" }
+    if a.stdout != b.stdout || a.stdout_sha256 != b.stdout_sha256 { return "stdout" }
+    if probe_class(a.stderr) != probe_class(b.stderr) { return "stderr" }
+    ""
+}
+
+@derive(std.Json)
+struct ProbeSide {
+    exit_code: i64,
+    elapsed_ms: f64,
+    stdout_sha256: str,
+    stderr_class: str,
+}
+
+fn probe_side(r: ProbeResult) -> ProbeSide {
+    ProbeSide { exit_code: r.exit_code, elapsed_ms: r.elapsed_ms,
+        stdout_sha256: r.stdout_sha256.clone(), stderr_class: probe_class(r.stderr) }
+}
+
+fn probe_parity(p: ProbePlan, a: ProbeResult, b: ProbeResult, reason: str) -> u8 needs { std.sys.Stdio } {
+    let same = reason.is_empty()
+    let ratio = if a.elapsed_ms > 0.0 { b.elapsed_ms / a.elapsed_ms } else { 0.0 }
+    let left = std.json.encode(probe_side(a))
+    let right = std.json.encode(probe_side(b))
+    let why = std.json.encode(reason)
+    let text = if p.json {
+        "{\"match\":$same,\"seed\":${p.seed},\"bpython\":$left,\"cpython\":$right,\"speedup\":$ratio,\"diff_reason\":$why}\n"
+    } else {
+        "match=$same  bpython=${a.elapsed_ms}ms  cpython=${b.elapsed_ms}ms  speedup=$ratio  diff_reason=$why\n"
+    }
+    std.sys.Stdio.write_out(text) ?? ()
+    if same { 0 } else { 1 }
+}
+
+@derive(std.Json)
+struct ProbeReceipt {
+    ok: bool = true,
+    backend: str = "bpython",
+    version: str = BPYTHON_VERSION,
+    seed: u64,
+    iterations: u64 = 0,
+    exit_code: i64 = -1,
+    elapsed_ms: f64 = 0.0,
+    peak_rss_kb: u64 = 0,
+    assertions_passed: bool = true,
+    stdout_bytes: u64 = 0,
+    stderr_bytes: u64 = 0,
+    stdout_sha256: str = "",
+    warm_workers: u64,
+    startup_ms: f64,
+    mean_iteration_ms: f64 = 0.0,
+}
+
+fn probe_record(p: ProbePlan, mut receipt: ProbeReceipt, r: ProbeResult) {
+    let passed = r.exit_code == p.expected.to_i64() &&
+        (p.contains.is_empty() || std.bytes.rfind(r.stdout, std.bytes.of_str(p.contains)).is_some())
+    receipt.iterations += 1
+    receipt.mean_iteration_ms += r.elapsed_ms
+    receipt.peak_rss_kb = std.num.max(receipt.peak_rss_kb, r.peak_rss_kb)
+    // Keep the first failure visible even if a later iteration succeeds.
+    if receipt.ok {
+        receipt.exit_code = r.exit_code
+        receipt.stdout_bytes = r.stdout.len()
+        receipt.stderr_bytes = r.stderr.len()
+        receipt.stdout_sha256 = r.stdout_sha256.clone()
+    }
+    receipt.assertions_passed = receipt.assertions_passed && passed
+    receipt.ok = receipt.ok && passed && !r.stdout_sha256.is_empty()
+}
+
+fn probe_emit(p: ProbePlan, move receipt: ProbeReceipt, start: u64) -> u8 needs { std.sys.Stdio } {
+    receipt.elapsed_ms = probe_ms(start)
+    if receipt.iterations > 0 { receipt.mean_iteration_ms /= receipt.iterations.to_f64() }
+    let text = if p.json { std.json.encode(receipt) } else {
+        "bpython $BPYTHON_VERSION  ok=${receipt.ok}  iterations=${receipt.iterations}  exit=${receipt.exit_code}  elapsed_ms=${receipt.elapsed_ms}  peak_rss_kb=${receipt.peak_rss_kb}  stdout_sha256=${receipt.stdout_sha256}"
+    }
+    std.sys.Stdio.write_out("$text\n") ?? ()
+    if receipt.ok { 0 } else { 1 }
+}

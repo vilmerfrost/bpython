@@ -88,7 +88,7 @@ and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
-| Blood unit tests (`blood test`) | **456 / 456** passed (macOS `arm64` & Linux `x86_64`) |
+| Blood unit tests (`blood test`) | 468 tests, including six probe and discovery checks |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,320 / 1,408** passed (93.8%, 0 regressions) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
@@ -155,6 +155,42 @@ Run `./bpython -h` for options and environment variables. Use `-VV` for
 the bpython version, source revision and pinned Blood version. `-V` and
 `--version` report the Python version.
 
+### Run a repeatable probe
+
+```sh
+./bpython probe --seed 42 --repeat 3 --assert-stdout 4950 --json -c 'print(sum(range(100)))'
+printf 'print(42)\n' | ./bpython probe --warm-workers 2 --repeat 6 --json -
+./bpython parity --python python3 --seed 42 --json app.py
+printf '%s\n' '{"code":"print(42)"}' '{"code":"print(43)"}' | ./bpython worker
+```
+
+Put flags before `-c CODE`, a filename or `-`. Omit the target to read stdin.
+The runner reads stdin source once and replays its bytes. Each run gets a
+fresh process and the same `PYTHONHASHSEED` (0 by default, up to 4294967295).
+The seed controls hashing. Time, randomness and filesystem effects can still
+vary. Run trusted code only. Children share the caller's filesystem and network.
+
+`probe` expects exit 0. Use `--assert-exit N` (0–255) to change it and
+`--assert-stdout TEXT` to require a substring on every run. `--repeat K`
+defaults to one. `--warm-workers N` runs up to N children at once (1–256)
+from one initialized interpreter. `worker` accepts a stream of JSON objects
+with a `code` string and writes a JSON receipt per line until EOF.
+
+With `--json`, the receipt includes `ok`, `backend`, `version`, `seed`,
+`iterations`, `assertions_passed`, total `elapsed_ms`, `startup_ms`,
+`mean_iteration_ms`, `warm_workers` and the largest child `peak_rss_kb`.
+The first failed run, or the last successful run if all pass, supplies
+`exit_code`, `stdout_bytes`, `stderr_bytes` and `stdout_sha256`.
+
+`parity` runs bpython and CPython (default `python3`) with the same input
+and seed. It compares exit status, exact stdout bytes and SHA-256, and
+stderr presence or exception class. Its JSON includes `match`, `diff_reason`,
+both timings and hashes, and `speedup` (CPython time divided by bpython time).
+Matching exceptions can pass parity. A probe requires its expected exit.
+Success exits 0, failed probes or differences exit 1, and invalid flags exit 2.
+
+Run `blood run tools/check_probe.blood -- ./bpython` to test the release binary.
+
 ### Check source without running it
 
 ```sh
@@ -163,7 +199,7 @@ the bpython version, source revision and pinned Blood version. `-V` and
 ./bpython --capabilities --json
 ```
 
-In bpython 0.1.1, `--diagnose` and `--check-syntax` are aliases. They
+In bpython 0.2.0, `--diagnose` and `--check-syntax` are aliases. They
 decode, parse and compile each file without running it, importing its
 dependencies, loading Python codecs or starting `site`. JSON output is an
 array in command-line order. Each entry has `file`, `syntax_ok`, `line`,
@@ -188,7 +224,8 @@ also cause exit 1. Use `--` before filenames that start with a dash.
 
 `--capabilities --json` returns one object with `bpython_version`,
 `python_version`, `blood_build_stamp`, `stdlib_path`, `stdlib_ok`,
-`supports_ctypes`, `supports_c_extensions`, `worker_protocol_version`
+`supports_ctypes`, `supports_c_extensions`, `supports_probe`, `supports_parity`,
+`supports_warm_workers`, `worker_protocol_version`
 and `free_threaded`. The library check looks for a directory with an
 `os.py` file. Protocol 1 is the existing JSONL worker format.
 
@@ -271,14 +308,16 @@ On macOS bpython looks for OpenSSL in the Homebrew and MacPorts directories.
 Ship the binary with the `stdlib/` directory. You can leave out
 `stdlib/test/`. bpython uses the first of these that contains `os.py`:
 
-1. `BPYTHON_STDLIB`, unless you pass `-E` or `-I`.
-2. `../share/bloodtools/bpython/stdlib`, relative to the executable's directory.
-3. `stdlib` beside the executable.
-4. `../stdlib`, relative to the executable's directory.
+1. `BPYTHON_STDLIB`. An empty or invalid override stops startup with an error.
+2. `stdlib` beside the executable.
+3. `../stdlib`, relative to the executable's directory.
+4. `../share/bloodtools/bpython/stdlib`, relative to the executable's directory.
 
 It tries steps 2 to 4 for the real executable, then for each symlink that led
-to it, then for the `home` directory in `pyvenv.cfg`. It never uses a `stdlib`
-directory just because it is in the working directory.
+to it. It also checks `../lib/python3.12` and the `home` in `pyvenv.cfg`.
+The last fallback is `$HOME/.local/share/bloodtools/bpython/stdlib`.
+Both `-E` and `-I` skip the override and the home directory fallback.
+The working directory alone never qualifies as a library location.
 
 Run `python3.12 tools/check_portable.py -v` after a release build. It checks
 the link table, each layout, and a run with every optional library hidden.

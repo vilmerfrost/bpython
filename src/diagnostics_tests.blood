@@ -31,8 +31,9 @@ test "reports capabilities JSON checks the actual library" {
         let json = std.json.encode(capabilities(temp.path()))
         let caps: Capabilities = std.json.decode(json)?
         assert caps.stdlib_path == temp.path() && caps.stdlib_ok
-        assert caps.bpython_version == "0.1.1" && caps.python_version == "3.12.12"
+        assert caps.bpython_version == "0.2.0" && caps.python_version == "3.12.12"
         assert caps.blood_build_stamp.contains(BUILD_COMMIT)
+        assert caps.supports_probe && caps.supports_parity && caps.supports_warm_workers
         assert caps.free_threaded && caps.worker_protocol_version == 1
         assert !caps.supports_c_extensions && !caps.supports_ctypes
     }

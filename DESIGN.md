@@ -370,11 +370,14 @@ It uses that name for `._pth`, `sys.executable` and `pyvenv.cfg`.
 
 `stdlib_dir()` (`src/vm/sysmod.blood`) accepts a directory only if it holds
 `os.py`. `BPYTHON_STDLIB` comes first, but `-E` and `-I` ignore it, as they
-ignore `PYTHONHOME` in CPython. Next come three layouts beside the real
-executable: `../share/bloodtools/bpython/stdlib`, `stdlib` and `../stdlib`.
+ignore `PYTHONHOME` in CPython. An invalid override stops startup. The real
+executable selects `stdlib`, `../stdlib` and `../share/bloodtools/bpython/stdlib`
+in that order.
 The same three are then tried beside each symlink on the way to it, which
 covers a prefix whose `bin/bpython` links into a separate store. After that
-come `../lib/python3.12` and the `pyvenv.cfg` `home`. The working directory
+come `../lib/python3.12` and the `pyvenv.cfg` `home`. If environment lookup
+is enabled, try `$HOME/.local/share/bloodtools/bpython/stdlib` last.
+The working directory
 is never searched, because it can hold untrusted code. The bundled `site` sets the environment
 prefix. Compatible module subclasses can replace a module's class, as
 required by bundled pip. The same layout checks apply to both classes.
@@ -392,8 +395,22 @@ for a live built-in reader. Split lines still use the full readline path.
 The generated build stamp records the latest source revision, excluding
 the stamp itself, and the Blood pin from `package.blood`. Archives retain
 the recorded revision. `sys.version` and the capability report share this
-stamp. `-VV` also prints the bpython package version. The current 0.1.1 build
-identifies source revision `93c9609be7af`.
+stamp. `-VV` also prints the bpython package version. Use `-VV` to identify the source
+revision of an installed build.
+
+The 0.2.0 probe supervisor sets the hash seed before initializing a VM.
+Cold runs start the executable again. Warm runs fork after importlib bootstrap
+and before the signal pump, site hooks or user code run. The parent stays
+single-threaded. Only the child runs site, executes code and shuts down Python.
+The JSONL worker takes a fresh fork for every code request. This isolates module
+state and globals while retaining the existing test worker protocol separately.
+
+Each child uses unlinked files for stdin, stdout and stderr. This lets a child
+write both streams without waiting for a pipe reader. The supervisor uses
+`wait4` for exit status and peak RSS and converts Darwin bytes to KiB.
+Parity checks the reference interpreter's version, passes the same arguments
+and stdin to each process, and compares raw stdout and its SHA-256 digest.
+It classifies stderr separately so traceback paths can differ.
 
 The diagnostic commands branch after runtime allocation and before the
 Python bootstrap. They decode source with built-in codecs, parse the AST
