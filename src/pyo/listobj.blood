@@ -28,6 +28,11 @@ fn list_grow_to(w: World, mut t: Thread, l: u64, n: u64) needs { Sys } {
     let lk = obj_lock(w, mut t, l)
     defer obj_unlock(w, mut t, l, lk)
     if n != 0 && ld(w, l + LIST_BUF) == 0 {
+        if n <= LIST_INLINE_CAP && obj_type(w, l) == T_LIST {
+            st(w, l + LIST_BUF, l + LIST_INLINE)
+            st(w, l + LIST_CAP, LIST_INLINE_CAP)
+            return
+        }
         st(w, l + LIST_BUF, alloc_words(w, mut t, PRE_PLAIN, n))
         st(w, l + LIST_CAP, n)
         return
@@ -43,6 +48,13 @@ fn list_shrink(w: World, mut t: Thread, l: u64) needs { Sys } {
     let cap = ld(w, l + LIST_CAP)
     if cap == 0 || n >= cap >> 1 { return }
     let old = ld(w, l + LIST_BUF)
+    if old == l + LIST_INLINE {
+        if n == 0 {
+            st(w, l + LIST_BUF, 0)
+            st(w, l + LIST_CAP, 0)
+        }
+        return
+    }
     let want = if n == 0 { 0 } else { (n + (n >> 3) + 6) & ~3u64 }
     if want >= cap { return }
     let buf: u64 = 0
@@ -846,7 +858,12 @@ pub fn list_reversed(w: World, mut t: Thread, slf: Val) -> Val
 // @meth0 T_LIST.__sizeof__
 pub fn list_sizeof(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } {
-    let words = block_capacity(w, slf.bits) + ld(w, slf.bits + LIST_CAP)
+    let extra = if ld(w, slf.bits + LIST_BUF) == slf.bits + LIST_INLINE {
+        0u64
+    } else {
+        ld(w, slf.bits + LIST_CAP)
+    }
+    let words = block_capacity(w, slf.bits) + extra
     int_from_u64(w, mut t, words * 8)
 }
 

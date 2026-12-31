@@ -1,6 +1,5 @@
 """JSON token scanner
 """
-import re
 try:
     from _json import make_scanner as c_make_scanner
 except ImportError:
@@ -8,11 +7,23 @@ except ImportError:
 
 __all__ = ['make_scanner']
 
-NUMBER_RE = re.compile(
-    r'(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][-+]?[0-9]+)?',
-    (re.VERBOSE | re.MULTILINE | re.DOTALL))
+def _load_re_helpers():
+    global re, NUMBER_RE
+    if 'NUMBER_RE' not in globals():
+        import re as _re
+        re = _re
+        NUMBER_RE = _re.compile(
+            r'(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][-+]?[0-9]+)?',
+            (_re.VERBOSE | _re.MULTILINE | _re.DOTALL))
+
+def __getattr__(name):
+    if name in ('re', 'NUMBER_RE'):
+        _load_re_helpers()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def py_make_scanner(context):
+    _load_re_helpers()
     parse_object = context.parse_object
     parse_array = context.parse_array
     parse_string = context.parse_string

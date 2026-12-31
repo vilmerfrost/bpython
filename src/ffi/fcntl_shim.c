@@ -39,10 +39,20 @@ static _Atomic int g_sig_wakeup_fd = -1;
 static _Atomic int g_sig_wakeup_warn = 1;
 static _Atomic int g_sig_wakeup_err = 0;
 static pthread_mutex_t g_env_mu = PTHREAD_MUTEX_INITIALIZER;
+#if !(defined(__linux__) && defined(SYS_futex))
+static pthread_mutex_t g_sig_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sig_wait_cv = PTHREAD_COND_INITIALIZER;
+#endif
 
 void bp_env_lock(void) { pthread_mutex_lock(&g_env_mu); }
 void bp_env_unlock(void) { pthread_mutex_unlock(&g_env_mu); }
-void bp_env_reinit_child(void) { pthread_mutex_init(&g_env_mu, NULL); }
+void bp_env_reinit_child(void) {
+    pthread_mutex_init(&g_env_mu, NULL);
+#if !(defined(__linux__) && defined(SYS_futex))
+    pthread_mutex_init(&g_sig_wait_mu, NULL);
+    pthread_cond_init(&g_sig_wait_cv, NULL);
+#endif
+}
 
 static int bp_wake_sig(void) {
 #ifdef SIGRTMIN
@@ -204,6 +214,10 @@ void bp_signal_poke_event(void) {
 #if defined(__linux__) && defined(SYS_futex)
     (void)syscall(SYS_futex, (uint32_t *)&g_sig_futex, FUTEX_WAKE_PRIVATE,
         1, NULL, NULL, 0);
+#else
+    pthread_mutex_lock(&g_sig_wait_mu);
+    pthread_cond_signal(&g_sig_wait_cv);
+    pthread_mutex_unlock(&g_sig_wait_mu);
 #endif
 }
 
@@ -223,11 +237,17 @@ void bp_signal_wait_event(int32_t timeout_ms) {
             0u, &ts, NULL, 0);
     }
 #else
-    struct timespec ts;
     int32_t ms = (timeout_ms < 0 || timeout_ms > 5) ? 5 : timeout_ms;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    struct timespec now, abs_ts;
+    clock_gettime(CLOCK_REALTIME, &now);
+    long add_ns = (long)(ms % 1000) * 1000000L;
+    abs_ts.tv_sec = now.tv_sec + (ms / 1000) + ((now.tv_nsec + add_ns) / 1000000000L);
+    abs_ts.tv_nsec = (now.tv_nsec + add_ns) % 1000000000L;
+    pthread_mutex_lock(&g_sig_wait_mu);
+    if (atomic_exchange_explicit(&g_sig_futex, 0u, memory_order_acq_rel) == 0u) {
+        (void)pthread_cond_timedwait(&g_sig_wait_cv, &g_sig_wait_mu, &abs_ts);
+    }
+    pthread_mutex_unlock(&g_sig_wait_mu);
 #endif
 }
 

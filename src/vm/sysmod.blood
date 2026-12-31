@@ -608,7 +608,7 @@ fn sys_module_names(w: World, mut t: Thread) -> Val needs { Sys } {
 }
 
 /// `sys.stdlib_module_names` (CPython 3.12 standard library module set).
-fn sys_stdlib_module_names(w: World, mut t: Thread) -> Val needs { Sys } {
+pub fn sys_stdlib_module_names(w: World, mut t: Thread) -> Val needs { Sys } {
     let fs = frozenset_new(w, mut t)
     let names: [str; 300] = [
         "__future__", "_abc", "_aix_support", "_ast", "_asyncio", "_bisect",
@@ -678,6 +678,7 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
     first_path: str, exe_path: str) needs { Sys } {
     let m = module_new_text(w, mut t, "sys")
     let d = module_dict(w, mut t, m.bits)
+    st(w, G_SYS_MOD, m.bits)
     st(w, G_SYS_DICT, d)
     st(w, G_SWITCH_INTERVAL, 0.005f64.to_bits())
     st(w, G_DLOPEN_FLAGS, 2)
@@ -712,8 +713,6 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
     dict_put_text(w, mut t, d, "argv", args)
     let builtin = sys_module_names(w, mut t)
     dict_put_text(w, mut t, d, "builtin_module_names", builtin)
-    let stdlib_names = sys_stdlib_module_names(w, mut t)
-    dict_put_text(w, mut t, d, "stdlib_module_names", stdlib_names)
     let path = sys_path(w, mut t, argv)
     let safe_path = (ld(w, G_CLI_FLAGS) & CLIF_SAFE_PATH) != 0
     if !safe_path && first_path == "\x02" && list_len(w, path.bits) > 0 {
@@ -728,7 +727,13 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
     dict_put_text(w, mut t, d, "path", path)
     let sdir = stdlib_dir(w, mut t)
     if sdir.len() > 0 {
-        let sd = str_new(w, mut t, path_abs(sdir))
+        let abs_sdir = path_abs(sdir)
+        let sd = str_new(w, mut t, abs_sdir)
+        let ignore_env = (ld(w, G_CLI_FLAGS) & CLIF_IGNORE_ENV) != 0
+        let overridden = !ignore_env && w.env.get("BPYTHON_STDLIB").is_some()
+        if !overridden {
+            st(w, G_STDLIB_PREFIX, sd.bits)
+        }
         dict_put_text(w, mut t, d, "_stdlib_dir", sd)
     }
 }

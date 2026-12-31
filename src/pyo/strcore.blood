@@ -8,19 +8,23 @@ namespace bpython
 
 pub const STR_HASH: u64 = 3
 pub const STR_LEN: u64 = 4
-pub const STR_INFO: u64 = 5
-pub const STR_DATA: u64 = 6
+pub const STR_DATA: u64 = 5
 
-pub const STR_KIND_MASK: u64 = 7
-pub const STR_ASCII: u64 = 8
-pub const STR_INTERNED: u64 = 16
-pub const STR_HASHED: u64 = 32
+// String kind/flags share the upper bits of OB_SHARED (bits 16..21; OBF_* use 0..15).
+pub const STR_INFO: u64 = OB_SHARED
+pub const STR_INFO_SHIFT: u64 = 16
+pub const STR_KIND_MASK: u64 = 7 << 16
+pub const STR_ASCII: u64 = 8 << 16
+pub const STR_INTERNED: u64 = 16 << 16
+pub const STR_HASHED: u64 = 32 << 16
 
 @inline(always)
 pub fn str_len(w: World, a: u64) -> u64 { ld(w, a + STR_LEN) }
 
 @inline(always)
-pub fn str_kind(w: World, a: u64) -> u64 { ld(w, a + STR_INFO) & STR_KIND_MASK }
+pub fn str_kind(w: World, a: u64) -> u64 {
+    (ld(w, a + STR_INFO) & STR_KIND_MASK) >> STR_INFO_SHIFT
+}
 
 @inline(always)
 pub fn str_is_ascii(w: World, a: u64) -> bool {
@@ -46,7 +50,8 @@ pub fn str_alloc(w: World, mut t: Thread, len: u64, max: u32) -> u64
     let a = alloc_words(w, mut t, PRE_PLAIN, n)
     obj_init(w, t, a, T_STR)
     st(w, a + STR_LEN, len)
-    st(w, a + STR_INFO, kind | (if max < 0x80 { STR_ASCII } else { 0 }))
+    st(w, a + STR_INFO,
+        (kind << STR_INFO_SHIFT) | (if max < 0x80 { STR_ASCII } else { 0 }))
     a
 }
 
@@ -58,10 +63,12 @@ pub fn str_alloc_raw(w: World, mut t: Thread, len: u64, max: u32) -> u64
     let kind = kind_for(max)
     let dw = str_data_words(len, kind)
     let a = alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)
-    obj_init(w, t, a, T_STR)
+    st(w, a + OB_REF, 1)
+    st(w, a + OB_SHARED,
+        (kind << STR_INFO_SHIFT) | (if max < 0x80 { STR_ASCII } else { 0 }))
+    st(w, a + OB_TYPE, T_STR)
     st(w, a + STR_HASH, 0)
     st(w, a + STR_LEN, len)
-    st(w, a + STR_INFO, kind | (if max < 0x80 { STR_ASCII } else { 0 }))
     if dw > 0 { st(w, a + STR_DATA + dw - 1, 0) }
     a
 }
@@ -401,7 +408,7 @@ pub fn str_hash(w: World, a: u64) -> i64 {
     let info = ld_acq(w, a + STR_INFO)
     if (info & STR_HASHED) != 0 { return ldi(w, a + STR_HASH) }
     let n = str_len(w, a)
-    let words = str_data_words(n, info & STR_KIND_MASK)
+    let words = str_data_words(n, (info & STR_KIND_MASK) >> STR_INFO_SHIFT)
     let h = if n == 0 { 0 } else { hash_words(w, a + STR_DATA, words, n) }
     sti(w, a + STR_HASH, h)
     let _ = mem_or(w, a + STR_INFO, STR_HASHED)

@@ -1,0 +1,368 @@
+/// Native x86_64 (System V AMD64) machine-code emitter for bpython's hot-loop JIT.
+///
+/// ABI: `int64_t fn(int64_t *regs /* rdi */, int64_t *aux /* rsi */)`
+///   aux[0] = cur, aux[1] = step, aux[2] = rem, aux[3] = batch_iters
+///   returns 0 on normal completion/batch end, 1 on deopt (pre-iteration state preserved).
+///
+/// Register map:
+///   r12 = regs ptr, r13 = aux ptr
+///   r14 = cur, r15 = step, rbx = rem, rbp = batch
+///   [rsp + 0..96)   = working vars w[0..11]
+///   [rsp + 96..192) = eval stack s[0..11]
+///   rax, rcx, rdx   = scratch registers
+namespace bpython
+
+fn x64_b(mut buf: Vec<u8>, b: u8) { buf.push(b) }
+
+fn x64_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+fn x64_u64(mut buf: Vec<u8>, v: u64) {
+    x64_u32(mut buf, (v & 0xFFFF_FFFFu64).to_u32())
+    x64_u32(mut buf, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+fn x64_patch_rel32(mut buf: Vec<u8>, at: u64, target: u64) {
+    let rel = (target.to_i64() - (at + 4).to_i64()).to_u64().to_u32()
+    buf[at] = (rel & 0xFF).to_u8()
+    buf[at + 1] = ((rel >> 8) & 0xFF).to_u8()
+    buf[at + 2] = ((rel >> 16) & 0xFF).to_u8()
+    buf[at + 3] = ((rel >> 24) & 0xFF).to_u8()
+}
+
+fn x64_ld_rsp_rax(mut buf: Vec<u8>, off: u32) {
+    // mov rax, [rsp + disp32]
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x8Bu8)
+    x64_b(mut buf, 0x84u8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_ld_rsp_rcx(mut buf: Vec<u8>, off: u32) {
+    // mov rcx, [rsp + disp32]
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x8Bu8)
+    x64_b(mut buf, 0x8Cu8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_st_rsp_rax(mut buf: Vec<u8>, off: u32) {
+    // mov [rsp + disp32], rax
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x89u8)
+    x64_b(mut buf, 0x84u8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_st_rsp_rcx(mut buf: Vec<u8>, off: u32) {
+    // mov [rsp + disp32], rcx
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x89u8)
+    x64_b(mut buf, 0x8Cu8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_ld_r12_rax(mut buf: Vec<u8>, off: u32) {
+    // mov rax, [r12 + disp32]
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x8Bu8)
+    x64_b(mut buf, 0x84u8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_st_r12_rax(mut buf: Vec<u8>, off: u32) {
+    // mov [r12 + disp32], rax
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8)
+    x64_b(mut buf, 0x84u8); x64_b(mut buf, 0x24u8)
+    x64_u32(mut buf, off)
+}
+
+fn x64_jcc_deopt(mut buf: Vec<u8>, cc: u8, mut deopt_fix: Vec<u64>) {
+    x64_b(mut buf, 0x0Fu8); x64_b(mut buf, cc)
+    deopt_fix.push(buf.len())
+    x64_u32(mut buf, 0u32)
+}
+
+/// Checks `rax` is within `[-2^50, 2^50 - 1]`. Clobbers `rdx`.
+fn x64_imm_check(mut buf: Vec<u8>, mut deopt_fix: Vec<u64>) {
+    // mov rdx, rax
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xC2u8)
+    // shl rdx, 13
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xC1u8); x64_b(mut buf, 0xE2u8); x64_b(mut buf, 13u8)
+    // sar rdx, 13
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xC1u8); x64_b(mut buf, 0xFAu8); x64_b(mut buf, 13u8)
+    // cmp rdx, rax
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x39u8); x64_b(mut buf, 0xC2u8)
+    // jne deopt (0x85)
+    x64_jcc_deopt(mut buf, 0x85u8, mut deopt_fix)
+}
+
+fn x64_setcc_op(cmp: u64) -> u8 {
+    match cmp {
+        CMP_LT => 0x9Cu8, // setl
+        CMP_LE => 0x9Eu8, // setle
+        CMP_EQ => 0x94u8, // sete
+        CMP_NE => 0x95u8, // setne
+        CMP_GT => 0x9Fu8, // setg
+        _ => 0x9Du8,      // setge
+    }
+}
+
+pub fn jit_emit_x64(plan: JitPlan) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(768)
+    let nvars = plan.vars.len()
+    let deopt_fix: Vec<u64> = []
+    let exit_fix: Vec<u64> = []
+    let jmp_fix: Vec<(u64, u64)> = []
+    let ir_off: Vec<u64> = Vec.with_capacity(plan.ir.len() + 1)
+
+    // Prologue: push rbx, rbp, r12..r15 (6*8=48; +8 ret = 56; sub rsp, 200 -> 256 aligned)
+    x64_b(mut buf, 0x53u8) // push rbx
+    x64_b(mut buf, 0x55u8) // push rbp
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x54u8) // push r12
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x55u8) // push r13
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x56u8) // push r14
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x57u8) // push r15
+    // sub rsp, 200
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xECu8); x64_u32(mut buf, 200u32)
+
+    // mov r12, rdi; mov r13, rsi
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xFCu8)
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xF5u8)
+
+    // r14 = [r13 + 0] (cur), r15 = [r13 + 8] (step), rbx = [r13 + 16] (rem), rbp = [r13 + 24] (batch)
+    x64_b(mut buf, 0x4Du8); x64_b(mut buf, 0x8Bu8); x64_b(mut buf, 0x75u8); x64_b(mut buf, 0u8)
+    x64_b(mut buf, 0x4Du8); x64_b(mut buf, 0x8Bu8); x64_b(mut buf, 0x7Du8); x64_b(mut buf, 8u8)
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x8Bu8); x64_b(mut buf, 0x5Du8); x64_b(mut buf, 16u8)
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x8Bu8); x64_b(mut buf, 0x6Du8); x64_b(mut buf, 24u8)
+
+    // ---- Loop top ----
+    let loop_top = buf.len()
+    // test rbx, rbx; jle exit
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xDBu8)
+    x64_b(mut buf, 0x0Fu8); x64_b(mut buf, 0x8Eu8)
+    exit_fix.push(buf.len()); x64_u32(mut buf, 0u32)
+    // test rbp, rbp; jle exit
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xEDu8)
+    x64_b(mut buf, 0x0Fu8); x64_b(mut buf, 0x8Eu8)
+    exit_fix.push(buf.len()); x64_u32(mut buf, 0u32)
+
+    // Copy committed vars -> working vars [rsp + 8*v]
+    for v in 0..nvars {
+        if plan.vars[v].read_before_write {
+            x64_ld_r12_rax(mut buf, (v * 8).to_u32())
+            x64_st_rsp_rax(mut buf, (v * 8).to_u32())
+        }
+    }
+
+    // ---- Emit IR body ----
+    for idx in 0..plan.ir.len() {
+        ir_off.push(buf.len())
+        let ins = plan.ir[idx]
+        let sp = ins.sp_before
+        match ins.op {
+            JIR_LOAD_ITER => {
+                // mov rax, r14; mov [rsp + 96 + 8*sp], rax
+                x64_b(mut buf, 0x4Cu8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xF0u8)
+                x64_st_rsp_rax(mut buf, (96 + sp * 8).to_u32())
+            },
+            JIR_LOAD_VAR => {
+                x64_ld_rsp_rax(mut buf, (ins.a * 8).to_u32())
+                x64_st_rsp_rax(mut buf, (96 + sp * 8).to_u32())
+            },
+            JIR_STORE_VAR => {
+                x64_ld_rsp_rax(mut buf, (96 + (sp - 1) * 8).to_u32())
+                x64_st_rsp_rax(mut buf, (ins.a * 8).to_u32())
+            },
+            JIR_LOAD_CONST => {
+                x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xB8u8)
+                x64_u64(mut buf, ins.val.to_u64())
+                x64_st_rsp_rax(mut buf, (96 + sp * 8).to_u32())
+            },
+            JIR_ADD | JIR_SUB | JIR_MUL | JIR_AND | JIR_OR | JIR_XOR
+                | JIR_RSHIFT | JIR_LSHIFT | JIR_FLOORDIV | JIR_MOD => {
+                let lhs_off = (96 + (sp - 2) * 8).to_u32()
+                let rhs_off = (96 + (sp - 1) * 8).to_u32()
+                x64_ld_rsp_rax(mut buf, lhs_off)
+                x64_ld_rsp_rcx(mut buf, rhs_off)
+                match ins.op {
+                    JIR_ADD => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x01u8); x64_b(mut buf, 0xC8u8)
+                        x64_imm_check(mut buf, mut deopt_fix)
+                    },
+                    JIR_SUB => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x29u8); x64_b(mut buf, 0xC8u8)
+                        x64_imm_check(mut buf, mut deopt_fix)
+                    },
+                    JIR_MUL => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x0Fu8); x64_b(mut buf, 0xAFu8); x64_b(mut buf, 0xC1u8)
+                        x64_jcc_deopt(mut buf, 0x80u8, mut deopt_fix) // jo deopt
+                        x64_imm_check(mut buf, mut deopt_fix)
+                    },
+                    JIR_AND => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x21u8); x64_b(mut buf, 0xC8u8)
+                    },
+                    JIR_OR => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x09u8); x64_b(mut buf, 0xC8u8)
+                    },
+                    JIR_XOR => {
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x31u8); x64_b(mut buf, 0xC8u8)
+                    },
+                    JIR_RSHIFT => {
+                        // cmp rcx, 64; jae deopt (0x83)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x83u8); x64_b(mut buf, 0xF9u8); x64_b(mut buf, 64u8)
+                        x64_jcc_deopt(mut buf, 0x83u8, mut deopt_fix)
+                        // sar rax, cl
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xD3u8); x64_b(mut buf, 0xF8u8)
+                    },
+                    JIR_LSHIFT => {
+                        // cmp rcx, 50; jae deopt
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x83u8); x64_b(mut buf, 0xF9u8); x64_b(mut buf, 50u8)
+                        x64_jcc_deopt(mut buf, 0x83u8, mut deopt_fix)
+                        // mov r8, rax; shl rax, cl; mov rdx, rax; sar rdx, cl; cmp rdx, r8; jne deopt
+                        x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xC0u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xD3u8); x64_b(mut buf, 0xE0u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xC2u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xD3u8); x64_b(mut buf, 0xFAu8)
+                        x64_b(mut buf, 0x4Cu8); x64_b(mut buf, 0x39u8); x64_b(mut buf, 0xC2u8)
+                        x64_jcc_deopt(mut buf, 0x85u8, mut deopt_fix)
+                        x64_imm_check(mut buf, mut deopt_fix)
+                    },
+                    JIR_FLOORDIV => {
+                        // test rcx, rcx; jz deopt (0x84)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xC9u8)
+                        x64_jcc_deopt(mut buf, 0x84u8, mut deopt_fix)
+                        // cqo; idiv rcx  (rax=q, rdx=r)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x99u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xF7u8); x64_b(mut buf, 0xF9u8)
+                        // test rdx, rdx; jz +12; xor rdx, rcx; jns +4; sub rax, 1
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xD2u8)
+                        x64_b(mut buf, 0x74u8); x64_b(mut buf, 9u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x31u8); x64_b(mut buf, 0xCAu8)
+                        x64_b(mut buf, 0x79u8); x64_b(mut buf, 4u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x83u8); x64_b(mut buf, 0xE8u8); x64_b(mut buf, 1u8)
+                        x64_imm_check(mut buf, mut deopt_fix)
+                    },
+                    _ => { // JIR_MOD
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xC9u8)
+                        x64_jcc_deopt(mut buf, 0x84u8, mut deopt_fix)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x99u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xF7u8); x64_b(mut buf, 0xF9u8)
+                        // mov rax, rdx; test rax, rax; jz +11; mov r8, rax; xor r8, rcx; jns +3; add rax, rcx
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xD0u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xC0u8)
+                        x64_b(mut buf, 0x74u8); x64_b(mut buf, 11u8)
+                        x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xC0u8)
+                        x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x31u8); x64_b(mut buf, 0xC8u8)
+                        x64_b(mut buf, 0x79u8); x64_b(mut buf, 3u8)
+                        x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x01u8); x64_b(mut buf, 0xC8u8)
+                    },
+                }
+                x64_st_rsp_rax(mut buf, lhs_off)
+            },
+            JIR_NEG => {
+                let off = (96 + (sp - 1) * 8).to_u32()
+                x64_ld_rsp_rax(mut buf, off)
+                x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xF7u8); x64_b(mut buf, 0xD8u8)
+                x64_imm_check(mut buf, mut deopt_fix)
+                x64_st_rsp_rax(mut buf, off)
+            },
+            JIR_INVERT => {
+                let off = (96 + (sp - 1) * 8).to_u32()
+                x64_ld_rsp_rax(mut buf, off)
+                x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xF7u8); x64_b(mut buf, 0xD0u8)
+                x64_st_rsp_rax(mut buf, off)
+            },
+            JIR_CMP => {
+                let lhs_off = (96 + (sp - 2) * 8).to_u32()
+                let rhs_off = (96 + (sp - 1) * 8).to_u32()
+                x64_ld_rsp_rax(mut buf, lhs_off)
+                x64_ld_rsp_rcx(mut buf, rhs_off)
+                // cmp rax, rcx; setcc al; movzx eax, al
+                x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x39u8); x64_b(mut buf, 0xC8u8)
+                x64_b(mut buf, 0x0Fu8); x64_b(mut buf, x64_setcc_op(ins.a)); x64_b(mut buf, 0xC0u8)
+                x64_b(mut buf, 0x0Fu8); x64_b(mut buf, 0xB6u8); x64_b(mut buf, 0xC0u8)
+                x64_st_rsp_rax(mut buf, lhs_off)
+            },
+            JIR_JZ | JIR_JNZ => {
+                x64_ld_rsp_rax(mut buf, (96 + (sp - 1) * 8).to_u32())
+                x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x85u8); x64_b(mut buf, 0xC0u8)
+                x64_b(mut buf, 0x0Fu8)
+                x64_b(mut buf, if ins.op == JIR_JZ { 0x84u8 } else { 0x85u8 })
+                jmp_fix.push((buf.len(), ins.a))
+                x64_u32(mut buf, 0u32)
+            },
+            JIR_JMP => {
+                x64_b(mut buf, 0xE9u8)
+                jmp_fix.push((buf.len(), ins.a))
+                x64_u32(mut buf, 0u32)
+            },
+            JIR_POP => {},
+            JIR_DUP => {
+                x64_ld_rsp_rax(mut buf, (96 + (sp - ins.a) * 8).to_u32())
+                x64_st_rsp_rax(mut buf, (96 + sp * 8).to_u32())
+            },
+            JIR_SWAP => {
+                let top_off = (96 + (sp - 1) * 8).to_u32()
+                let oth_off = (96 + (sp - ins.a) * 8).to_u32()
+                x64_ld_rsp_rax(mut buf, top_off)
+                x64_ld_rsp_rcx(mut buf, oth_off)
+                x64_st_rsp_rcx(mut buf, top_off)
+                x64_st_rsp_rax(mut buf, oth_off)
+            },
+            _ => return [],
+        }
+    }
+    ir_off.push(buf.len())
+
+    // ---- Commit working vars -> committed regs[0..nvars] ----
+    for v in 0..nvars {
+        if plan.vars[v].written {
+            x64_ld_rsp_rax(mut buf, (v * 8).to_u32())
+            x64_st_r12_rax(mut buf, (v * 8).to_u32())
+        }
+    }
+    // add r14, r15 (cur += step)
+    x64_b(mut buf, 0x4Du8); x64_b(mut buf, 0x01u8); x64_b(mut buf, 0xFEu8)
+    // sub rbx, 1 (rem -= 1)
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x83u8); x64_b(mut buf, 0xEBu8); x64_b(mut buf, 1u8)
+    // sub rbp, 1 (batch -= 1)
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x83u8); x64_b(mut buf, 0xEDu8); x64_b(mut buf, 1u8)
+    // jmp loop_top
+    x64_b(mut buf, 0xE9u8)
+    let back_at = buf.len()
+    x64_u32(mut buf, 0u32)
+    x64_patch_rel32(mut buf, back_at, loop_top)
+
+    // ---- Normal exit (eax = 0) ----
+    let exit_off = buf.len()
+    x64_b(mut buf, 0x31u8); x64_b(mut buf, 0xC0u8) // xor eax, eax
+    x64_b(mut buf, 0xE9u8)
+    let ep_jmp = buf.len()
+    x64_u32(mut buf, 0u32)
+
+    // ---- Deopt exit (eax = 1) ----
+    let deopt_off = buf.len()
+    x64_b(mut buf, 0xB8u8); x64_u32(mut buf, 1u32) // mov eax, 1
+
+    // ---- Shared epilogue ----
+    let ep_off = buf.len()
+    x64_patch_rel32(mut buf, ep_jmp, ep_off)
+    // [r13 + 0] = r14 (cur), [r13 + 16] = rbx (rem)
+    x64_b(mut buf, 0x4Du8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0x75u8); x64_b(mut buf, 0u8)
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0x5Du8); x64_b(mut buf, 16u8)
+    // add rsp, 200
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xC4u8); x64_u32(mut buf, 200u32)
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Fu8) // pop r15
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Eu8) // pop r14
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Du8) // pop r13
+    x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Cu8) // pop r12
+    x64_b(mut buf, 0x5Du8) // pop rbp
+    x64_b(mut buf, 0x5Bu8) // pop rbx
+    x64_b(mut buf, 0xC3u8) // ret
+
+    // ---- Patch jumps ----
+    for at in exit_fix { x64_patch_rel32(mut buf, at, exit_off) }
+    for at in deopt_fix { x64_patch_rel32(mut buf, at, deopt_off) }
+    for (at, tir) in jmp_fix { x64_patch_rel32(mut buf, at, ir_off[tir]) }
+    buf
+}

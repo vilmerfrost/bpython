@@ -2,14 +2,26 @@ namespace bpython
 
 /// Unlink before writing any bytes. Files avoid pipe capacity deadlocks,
 /// including when a program fills both streams before it reads stdin.
-fn probe_fd() -> i32 needs { Sys, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
-    let nonce = std.enc.hex_str(std.sys.Random.bytes(16)?)
-    let name = path_join(std.sys.temp_dir(), "bpython-$nonce")
-    let fd = std.sys.Fs.open(name, .ReadWriteCreateNew)?
+fn probe_fd_in(tmp_dir: str, tag: u64) -> i32 needs { Sys } fails { std.sys.IoError, std.os.Errno } {
+    let pid = std.sys.Process.pid()
+    let name = path_join(tmp_dir, "bpython-$pid-$tag")
+    let fd = try {
+        std.sys.Fs.open(name, .ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let nonce = std.enc.hex_str(std.sys.Random.bytes(16)?)
+            name = path_join(tmp_dir, "bpython-$nonce")
+            std.sys.Fs.open(name, .ReadWriteCreateNew)?
+        }
+    }
     errdefer std.sys.Fs.close(move fd) ?? ()
     std.sys.Fs.remove(name)?
     if fd.borrow().raw_fd() < 3 { fail std.sys.io(.Invalid, "standard descriptor closed") }
     std.os.into_raw(move fd)
+}
+
+fn probe_fd() -> i32 needs { Sys, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
+    probe_fd_in(std.sys.temp_dir(), std.perf.now_ns())?
 }
 
 fn probe_close(raw: i32) needs { std.sys.Fs } {
@@ -48,14 +60,22 @@ fn probe_exec(exe: str, args: [str]) needs { Sys } {
 /// Only a warm child returns None. Only the supervisor owns pending jobs.
 fn probe_spawn(p: ProbePlan, exe: str, input: [u8], pending: [ProbeChild])
     -> Option<ProbeChild> needs { Sys, std.sys.Env } fails { std.sys.IoError, std.os.Errno } {
-    let fd = std.os.from_raw(probe_fd()?)
-    defer std.sys.Fs.close(move fd) ?? ()
-    std.sys.Fs.write_all(fd, input)?
-    let raw = fd.borrow().raw_fd()
-    let _ = FcntlHost.lseek(raw, 0, 0)?
-    let out = probe_fd()?
+    let tmp_dir = std.sys.temp_dir()
+    let base_tag = std.perf.now_ns()
+    let in_fd = if input.len() == 0 {
+        std.sys.Fs.open("/dev/null", .Read)?
+    } else {
+        let fd = std.os.from_raw(probe_fd_in(tmp_dir, base_tag)?)
+        errdefer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd, input)?
+        let _ = FcntlHost.lseek(fd.borrow().raw_fd(), 0, 0)?
+        move fd
+    }
+    defer std.sys.Fs.close(move in_fd) ?? ()
+    let raw = in_fd.borrow().raw_fd()
+    let out = probe_fd_in(tmp_dir, base_tag + 1)?
     errdefer probe_close(out)
-    let err = probe_fd()?
+    let err = probe_fd_in(tmp_dir, base_tag + 2)?
     errdefer probe_close(err)
     let start = std.perf.now_ns()
     let pid = PosixExtHost.fork()?

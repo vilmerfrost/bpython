@@ -388,7 +388,7 @@ fn lsort_restore(w: World, mut t: Thread, l: u64, items: [Val], old_buf: u64,
     obj_unlock(w, mut t, l, lk)
     if untouched { return false }
     for i in 0..now_len { decref(w, mut t, ldv(w, now_buf + i)) }
-    if now_buf != 0 { free_words(w, mut t, now_buf) }
+    if now_buf != 0 && now_buf != l + LIST_INLINE { free_words(w, mut t, now_buf) }
     true
 }
 
@@ -408,6 +408,13 @@ pub fn list_sort(w: World, mut t: Thread, l: u64, key: Val, reverse: bool)
     }
     let old_buf = ld(w, l + LIST_BUF)
     let old_cap = ld(w, l + LIST_CAP)
+    if old_buf == l + LIST_INLINE {
+        let heap_buf = alloc_words(w, mut t, PRE_PLAIN, n)
+        mem_copy(w, heap_buf, old_buf, n)
+        for i in 0..n { st(w, old_buf + i, 0) }
+        old_buf = heap_buf
+        old_cap = n
+    }
     // Detach the backing buffer exclusively while sorting so concurrent
     // threads cannot alias or free it.
     st(w, l + LIST_LEN, 0)

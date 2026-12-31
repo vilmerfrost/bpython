@@ -1,0 +1,565 @@
+/// General-purpose hot-loop native JIT compiler and runtime driver.
+///
+/// Compiles hot `for <var> in range(...)` Python bytecode loops (over both
+/// function locals `LOAD_FAST`/`STORE_FAST` and single-threaded module globals
+/// `LOAD_NAME`/`STORE_NAME`/`LOAD_GLOBAL`/`STORE_GLOBAL`) into a typed
+/// immediate-int (`[-2^50, 2^50)`) linear register IR, then emits native
+/// machine code via `jit_emit_arm64` (macOS arm64) or `jit_emit_x64` (Linux
+/// x86_64) into W^X executable memory (`src/ffi/jit_shim.c`).
+///
+/// Transactional deoptimization: every iteration operates on working copies of
+/// loop variables and only commits them at the loop back-edge after every
+/// overflow, division-by-zero, and shift-range guard passes. Any guard failure
+/// returns cleanly with the pre-iteration state intact so the bytecode VM
+/// re-runs that exact iteration with full Python semantics (bigints,
+/// exceptions, signals, tracing).
+namespace bpython
+
+pub const JIT_MAX_VARS: u64 = 12
+pub const JIT_MAX_STACK: u64 = 12
+pub const JIT_MAX_IR: u64 = 256
+pub const JIT_BATCH_ITERS: i64 = 65_536
+pub const JIT_MIN_RANGE_LEN: u64 = 256
+const JIT_CACHE_MAX: u64 = 64
+
+pub const JIT_VK_FAST: u8 = 0
+pub const JIT_VK_NAME: u8 = 1
+pub const JIT_VK_GLOBAL: u8 = 2
+
+// IR opcodes
+pub const JIR_LOAD_ITER: u8 = 1    // push range current value `cur`
+pub const JIR_LOAD_VAR: u8 = 2     // push working var[a]
+pub const JIR_STORE_VAR: u8 = 3    // pop -> working var[a]
+pub const JIR_LOAD_CONST: u8 = 4   // push imm64 `val`
+pub const JIR_ADD: u8 = 5
+pub const JIR_SUB: u8 = 6
+pub const JIR_MUL: u8 = 7
+pub const JIR_AND: u8 = 8
+pub const JIR_OR: u8 = 9
+pub const JIR_XOR: u8 = 10
+pub const JIR_RSHIFT: u8 = 11
+pub const JIR_LSHIFT: u8 = 12
+pub const JIR_FLOORDIV: u8 = 13
+pub const JIR_MOD: u8 = 14
+pub const JIR_NEG: u8 = 15
+pub const JIR_INVERT: u8 = 16
+pub const JIR_CMP: u8 = 17         // a = CMP_* (0..5)
+pub const JIR_JZ: u8 = 18          // pop; if == 0 jump to IR index `a`
+pub const JIR_JNZ: u8 = 19         // pop; if != 0 jump to IR index `a`
+pub const JIR_JMP: u8 = 20         // jump to IR index `a`
+pub const JIR_POP: u8 = 21
+pub const JIR_DUP: u8 = 22         // copy stack[sp - a] (1-based)
+pub const JIR_SWAP: u8 = 23        // swap top with stack[sp - a]
+
+@derive(Copy)
+pub struct JitVarSpec {
+    pub kind: u8
+    pub slot: u64
+    pub read_before_write: bool
+    pub written: bool
+}
+
+@derive(Copy)
+pub struct JitIr {
+    pub op: u8
+    pub a: u64
+    pub sp_before: u64
+    pub val: i64
+}
+
+pub struct JitPlan {
+    pub vars: Vec<JitVarSpec>
+    pub ir: Vec<JitIr>
+    pub max_stack: u64
+    pub has_globals: bool
+}
+
+pub struct JitEntry {
+    pub code_id: u64
+    pub loop_pc: u64
+    pub fn_addr: u64
+    pub code_len: u64
+    pub failed: bool
+    pub has_globals: bool
+    pub vars: Vec<JitVarSpec>
+}
+
+priv fn jit_find_or_add_var(mut vars: Vec<JitVarSpec>, kind: u8, slot: u64,
+    is_write: bool, has_branch: bool) -> i64 {
+    for i in 0..vars.len() {
+        if vars[i].kind == kind && vars[i].slot == slot {
+            if is_write {
+                vars[i].written = true
+            } else if !vars[i].written || has_branch {
+                vars[i].read_before_write = true
+            }
+            return i.to_i64()
+        }
+    }
+    if vars.len() >= JIT_MAX_VARS { return -1 }
+    let idx = vars.len().to_i64()
+    vars.push(JitVarSpec {
+        kind,
+        slot,
+        read_before_write: !is_write || has_branch,
+        written: is_write,
+    })
+    idx
+}
+
+fn jit_map_binop(arg: u64) -> u8 {
+    match arg {
+        BNB_ADD | BNB_INPLACE_ADD => JIR_ADD,
+        BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => JIR_SUB,
+        BNB_MULTIPLY | BNB_INPLACE_MULTIPLY => JIR_MUL,
+        BNB_AND | BNB_INPLACE_AND => JIR_AND,
+        BNB_OR | BNB_INPLACE_OR => JIR_OR,
+        BNB_XOR | BNB_INPLACE_XOR => JIR_XOR,
+        BNB_RSHIFT | BNB_INPLACE_RSHIFT => JIR_RSHIFT,
+        BNB_LSHIFT | BNB_INPLACE_LSHIFT => JIR_LSHIFT,
+        BNB_FLOOR_DIVIDE | BNB_INPLACE_FLOOR_DIVIDE => JIR_FLOORDIV,
+        BNB_REMAINDER | BNB_INPLACE_REMAINDER => JIR_MOD,
+        _ => 0u8,
+    }
+}
+
+/// Compiles the Python bytecode loop `[loop_pc .. loop_pc + 2 + for_arg)`
+/// into a `JitPlan`, or returns `.None` if any bytecode is outside the
+/// supported integer subset.
+fn jit_build_plan(w: World, ev: Eval, loop_pc: u64, for_arg: u64)
+    -> Option<JitPlan> {
+    if for_arg < 2 || for_arg > 200 { return .None }
+    let body_start = loop_pc + 2
+    let body_end = body_start + for_arg
+    let jb_pc = body_end - 1
+    let jb_ins = ld(w, ev.instr + jb_pc)
+    let jb_op = jb_ins & 0xFF
+    if jb_op != OP_JUMP_BACKWARD && jb_op != OP_JUMP_BACKWARD_NO_INTERRUPT {
+        return .None
+    }
+    if (jb_pc + 1) - (jb_ins >> 8) != loop_pc { return .None }
+
+    let vars: Vec<JitVarSpec> = []
+    let ir: Vec<JitIr> = []
+    let pc_to_ir: Vec<i64> = Vec.with_capacity(for_arg + 1)
+    for _ in 0..(for_arg + 1) { pc_to_ir.push(-1) }
+    // Track pending forward jump patches: (ir_idx, target_pc)
+    let patches_ir: Vec<u64> = []
+    let patches_dst: Vec<u64> = []
+    // Track expected stack depth at each bytecode offset for jump consistency.
+    let pc_depth: Vec<i64> = Vec.with_capacity(for_arg + 1)
+    for _ in 0..(for_arg + 1) { pc_depth.push(-1) }
+
+    // FOR_ITER pushes `cur` onto the loop-body evaluation stack (depth 0 -> 1).
+    ir.push(JitIr { op: JIR_LOAD_ITER, a: 0, sp_before: 0, val: 0 })
+    let sp: u64 = 1
+    let max_stack: u64 = 1
+    let has_globals = false
+    let has_branch = false
+    let pc = body_start
+
+    while pc < jb_pc {
+        let rel = pc - body_start
+        if pc_depth[rel] >= 0 {
+            if pc_depth[rel].to_u64() != sp { return .None }
+        } else {
+            pc_depth[rel] = sp.to_i64()
+        }
+        pc_to_ir[rel] = ir.len().to_i64()
+        if ir.len() >= JIT_MAX_IR { return .None }
+
+        let ins = ld(w, ev.instr + pc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        pc += 1
+
+        match op {
+            OP_NOP | OP_CACHE => {},
+            OP_LOAD_FAST | OP_LOAD_FAST_CHECK => {
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_FAST, arg,
+                    false, has_branch)
+                if vi < 0 || sp >= JIT_MAX_STACK { return .None }
+                ir.push(JitIr { op: JIR_LOAD_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp += 1
+            },
+            OP_STORE_FAST => {
+                if sp == 0 { return .None }
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_FAST, arg,
+                    true, has_branch)
+                if vi < 0 { return .None }
+                ir.push(JitIr { op: JIR_STORE_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_LOAD_NAME => {
+                has_globals = true
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_NAME, arg,
+                    false, has_branch)
+                if vi < 0 || sp >= JIT_MAX_STACK { return .None }
+                ir.push(JitIr { op: JIR_LOAD_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp += 1
+            },
+            OP_STORE_NAME => {
+                if sp == 0 { return .None }
+                has_globals = true
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_NAME, arg,
+                    true, has_branch)
+                if vi < 0 { return .None }
+                ir.push(JitIr { op: JIR_STORE_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_LOAD_GLOBAL => {
+                if (arg & 1) != 0 { return .None }
+                pc += 4
+                has_globals = true
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_GLOBAL, arg >> 1,
+                    false, has_branch)
+                if vi < 0 || sp >= JIT_MAX_STACK { return .None }
+                ir.push(JitIr { op: JIR_LOAD_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp += 1
+            },
+            OP_STORE_GLOBAL => {
+                if sp == 0 { return .None }
+                has_globals = true
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_GLOBAL, arg,
+                    true, has_branch)
+                if vi < 0 { return .None }
+                ir.push(JitIr { op: JIR_STORE_VAR, a: vi.to_u64(), sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_LOAD_CONST => {
+                if sp >= JIT_MAX_STACK { return .None }
+                let cv = const_at(w, ev, arg)
+                let iv: i64 = if cv.is_int() {
+                    cv.int()
+                } else if cv.bits == TRUE.bits {
+                    1
+                } else if cv.bits == FALSE.bits {
+                    0
+                } else {
+                    return .None
+                }
+                ir.push(JitIr { op: JIR_LOAD_CONST, a: 0, sp_before: sp, val: iv })
+                sp += 1
+            },
+            OP_BINARY_OP => {
+                pc += 1
+                if sp < 2 { return .None }
+                let jop = jit_map_binop(arg)
+                if jop == 0u8 { return .None }
+                ir.push(JitIr { op: jop, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_UNARY_NEGATIVE => {
+                if sp < 1 { return .None }
+                ir.push(JitIr { op: JIR_NEG, a: 0, sp_before: sp, val: 0 })
+            },
+            OP_UNARY_INVERT => {
+                if sp < 1 { return .None }
+                ir.push(JitIr { op: JIR_INVERT, a: 0, sp_before: sp, val: 0 })
+            },
+            OP_COMPARE_OP => {
+                pc += 1
+                if sp < 2 { return .None }
+                let cmp = arg >> 4
+                if cmp > CMP_GE { return .None }
+                ir.push(JitIr { op: JIR_CMP, a: cmp, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                if sp < 1 { return .None }
+                let dst = pc + arg
+                if dst < body_start || dst > jb_pc { return .None }
+                has_branch = true
+                let jop = if op == OP_POP_JUMP_IF_FALSE { JIR_JZ } else { JIR_JNZ }
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(JitIr { op: jop, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+                let drel = dst - body_start
+                if pc_depth[drel] >= 0 && pc_depth[drel].to_u64() != sp {
+                    return .None
+                }
+                pc_depth[drel] = sp.to_i64()
+            },
+            OP_JUMP_FORWARD => {
+                let dst = pc + arg
+                if dst < body_start || dst > jb_pc { return .None }
+                has_branch = true
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(JitIr { op: JIR_JMP, a: 0, sp_before: sp, val: 0 })
+                let drel = dst - body_start
+                if pc_depth[drel] >= 0 && pc_depth[drel].to_u64() != sp {
+                    return .None
+                }
+                pc_depth[drel] = sp.to_i64()
+            },
+            OP_POP_TOP => {
+                if sp < 1 { return .None }
+                ir.push(JitIr { op: JIR_POP, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_COPY => {
+                if arg == 0 || arg > sp || sp >= JIT_MAX_STACK { return .None }
+                ir.push(JitIr { op: JIR_DUP, a: arg, sp_before: sp, val: 0 })
+                sp += 1
+            },
+            OP_SWAP => {
+                if arg < 2 || arg > sp { return .None }
+                ir.push(JitIr { op: JIR_SWAP, a: arg, sp_before: sp, val: 0 })
+            },
+            _ => return .None,
+        }
+        if sp > max_stack { max_stack = sp }
+    }
+    if sp != 0 { return .None }
+    pc_to_ir[jb_pc - body_start] = ir.len().to_i64()
+
+    for i in 0..patches_ir.len() {
+        let dst_rel = patches_dst[i] - body_start
+        let target_ir = pc_to_ir[dst_rel]
+        if target_ir < 0 { return .None }
+        ir[patches_ir[i]].a = target_ir.to_u64()
+    }
+    .Some(JitPlan { vars, ir, max_stack, has_globals })
+}
+
+fn jit_compile_entry(w: World, ev: Eval, code_id: u64, loop_pc: u64,
+    for_arg: u64) -> JitEntry needs { Sys } {
+    let arch = FcntlHost.jit_arch()
+    if arch == 0 {
+        return JitEntry { code_id, loop_pc, fn_addr: 0, code_len: 0,
+            failed: true, has_globals: false, vars: [] }
+    }
+    let .Some(plan) = jit_build_plan(w, ev, loop_pc, for_arg) else {
+        return JitEntry { code_id, loop_pc, fn_addr: 0, code_len: 0,
+            failed: true, has_globals: false, vars: [] }
+    }
+    let bytes: Vec<u8> = if arch == 1 {
+        jit_emit_arm64(plan)
+    } else if arch == 2 {
+        jit_emit_x64(plan)
+    } else {
+        []
+    }
+    if bytes.len() == 0 {
+        return JitEntry { code_id, loop_pc, fn_addr: 0, code_len: 0,
+            failed: true, has_globals: false, vars: [] }
+    }
+    let fn_addr = FcntlHost.jit_alloc(bytes.view_of())
+    if fn_addr == 0 {
+        return JitEntry { code_id, loop_pc, fn_addr: 0, code_len: 0,
+            failed: true, has_globals: false, vars: [] }
+    }
+    JitEntry {
+        code_id,
+        loop_pc,
+        fn_addr,
+        code_len: bytes.len(),
+        failed: false,
+        has_globals: plan.has_globals,
+        vars: plan.vars,
+    }
+}
+
+/// Frees all executable JIT buffers cached on thread `t`.
+pub fn jit_flush_thread(mut t: Thread) needs { Sys } {
+    for i in 0..t.jit_cache.len() {
+        let addr = t.jit_cache[i].fn_addr
+        let len = t.jit_cache[i].code_len
+        if addr != 0 { FcntlHost.jit_free(addr, len) }
+    }
+    t.jit_cache.truncate(0)
+}
+
+fn jit_lookup_or_compile(w: World, mut t: Thread, ev: Eval, code_id: u64,
+    loop_pc: u64, for_arg: u64) -> i64 needs { Sys } {
+    for i in 0..t.jit_cache.len() {
+        if t.jit_cache[i].code_id == code_id
+            && t.jit_cache[i].loop_pc == loop_pc {
+            return i.to_i64()
+        }
+    }
+    if t.jit_cache.len() >= JIT_CACHE_MAX { return -1 }
+    let entry = jit_compile_entry(w, ev, code_id, loop_pc, for_arg)
+    let idx = t.jit_cache.len().to_i64()
+    t.jit_cache.push(entry)
+    idx
+}
+
+/// Resolves a `NAME` or `GLOBAL` slot in a single-threaded exact str dict.
+/// Returns `(val_word_addr, dict_addr)` or `(0, 0)` if absent/non-cacheable.
+fn jit_resolve_dict_slot(w: World, ev: Eval, kind: u8, name_idx: u64)
+    -> (u64, u64) {
+    let d_val = if kind == JIT_VK_NAME {
+        ldv(w, ev.f + F_LOCALS)
+    } else {
+        ldv(w, ev.f + F_GLOBALS)
+    }
+    if d_val.bits == 0 || !is_exact(w, d_val, T_DICT) { return (0, 0) }
+    let name = name_at(w, ev, name_idx)
+    if !is_exact(w, name, T_STR) { return (0, 0) }
+    let keys = ld(w, d_val.bits + DICT_KEYS)
+    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return (0, 0) }
+    let e = dict_find_str(w, d_val.bits, name.bits, str_hash(w, name.bits))
+    if e == 0 { return (0, d_val.bits) }
+    (e + E_VALUE, d_val.bits)
+}
+
+/// Attempts to execute a hot `for ... in range(...)` loop via the native JIT.
+/// Returns `true` if the loop completed cleanly (iterator popped and `ev.pc`
+/// advanced past `END_FOR`), or `false` to fall back to the bytecode VM.
+pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
+    for_arg: u64) -> bool needs { Sys } fails { PyErr } {
+    let code = ld(w, ev.f + F_CODE)
+    let code_id = ld(w, code + CODE_ID)
+    if code_id == 0 { return false }
+    let loop_pc = ev.ipc
+    let ci = jit_lookup_or_compile(w, mut t, ev, code_id, loop_pc, for_arg)
+    if ci < 0 { return false }
+    let idx = ci.to_u64()
+    if t.jit_cache[idx].failed || t.jit_cache[idx].fn_addr == 0 {
+        return false
+    }
+    if t.jit_cache[idx].has_globals && ld(w, G_THREADED) != 0 {
+        return false
+    }
+
+    let it = peek(w, ev, 1)
+    let nvars = t.jit_cache[idx].vars.len()
+    let regs: [i64; 12] = [0i64; 12]
+    let slot_addrs: [u64; 12] = [0u64; 12]
+    let slot_dicts: [u64; 12] = [0u64; 12]
+    let slot_vers: [u64; 12] = [0u64; 12]
+
+    // Snapshot & type-guard all loop variables before entering native code.
+    for k in 0..nvars {
+        let vs = t.jit_cache[idx].vars[k]
+        if vs.kind == JIT_VK_FAST {
+            let v = ldv(w, ev.lp + vs.slot)
+            if v.bits == 0 {
+                if vs.read_before_write { return false }
+                regs[k] = 0
+            } else if v.is_int() {
+                regs[k] = v.int()
+            } else {
+                return false
+            }
+            slot_addrs[k] = ev.lp + vs.slot
+        } else {
+            let (addr, d) = jit_resolve_dict_slot(w, ev, vs.kind, vs.slot)
+            if d == 0 { return false }
+            if addr == 0 {
+                if vs.read_before_write { return false }
+                regs[k] = 0
+                slot_addrs[k] = 0
+                slot_dicts[k] = d
+                slot_vers[k] = ld(w, d + DICT_VERSION)
+            } else {
+                let v = ldv(w, addr)
+                if !v.is_int() { return false }
+                regs[k] = v.int()
+                slot_addrs[k] = addr
+                slot_dicts[k] = d
+                slot_vers[k] = ld(w, d + DICT_VERSION)
+            }
+        }
+    }
+
+    let cur = ldi(w, it.bits + RANGEITER_START)
+    let step = ldi(w, it.bits + RANGEITER_STEP)
+    let rem = ld(w, it.bits + RANGEITER_LEN).to_i64()
+    if !int_fits_imm(cur) || !int_fits_imm(step) { return false }
+    // Ensure final value stays within immediate-int range so cur += step never overflows.
+    if rem > 0 {
+        let last = cur.wrapping_add((rem - 1).wrapping_mul(step))
+        if !int_fits_imm(last) { return false }
+    }
+
+    let fn_addr = t.jit_cache[idx].fn_addr
+    let aux: [i64; 4] = [cur, step, rem, JIT_BATCH_ITERS]
+    let ran_any = false
+    let deopted = false
+
+    while aux[2] > 0 {
+        let prev_rem = aux[2]
+        aux[3] = JIT_BATCH_ITERS
+        let rc = FcntlHost.jit_call(fn_addr, mut regs, mut aux)
+        if aux[2] < prev_rem { ran_any = true }
+        if rc != 0 {
+            deopted = true
+            break
+        }
+        if aux[2] <= 0 { break }
+        // Poll signals / eval breaker between 65,536-iteration batches.
+        if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t) {
+            if FcntlHost.peek_shim_signals() != 0 {
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+            }
+        }
+        if ld(w, G_EVAL_BREAKER) != 0 {
+            // Write back state before running pending_work (may raise KeyboardInterrupt / STW GC).
+            sti(w, it.bits + RANGEITER_START, aux[0])
+            st(w, it.bits + RANGEITER_LEN, aux[2].to_u64())
+            if ran_any {
+                jit_writeback_vars(w, mut t, ev, idx, regs, slot_addrs, slot_dicts, slot_vers)
+            }
+            eval_breaker(w, mut t)?
+            // Re-validate global dict versions after pending_work in case signal handler mutated globals.
+            if t.jit_cache[idx].has_globals {
+                if ld(w, G_THREADED) != 0 {
+                    ev.pc = loop_pc
+                    return false
+                }
+                for k in 0..nvars {
+                    if slot_dicts[k] != 0
+                        && ld(w, slot_dicts[k] + DICT_VERSION) != slot_vers[k] {
+                        ev.pc = loop_pc
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    // Write back updated range iterator and loop variables.
+    sti(w, it.bits + RANGEITER_START, aux[0])
+    st(w, it.bits + RANGEITER_LEN, aux[2].to_u64())
+    if ran_any {
+        jit_writeback_vars(w, mut t, ev, idx, regs, slot_addrs, slot_dicts, slot_vers)
+    }
+    if deopted || aux[2] > 0 {
+        // Re-execute the deopted iteration in the bytecode VM.
+        ev.pc = loop_pc
+        return false
+    }
+    // Loop exhausted cleanly: pop iterator and advance past END_FOR.
+    let _ = pop(w, mut ev)
+    decref(w, mut t, it)
+    ev.pc = loop_pc + for_arg + 3
+    true
+}
+
+fn jit_writeback_vars(w: World, mut t: Thread, ev: Eval, idx: u64,
+    regs: [i64; 12], slot_addrs: [u64; 12], slot_dicts: [u64; 12],
+    slot_vers: [u64; 12]) needs { Sys } {
+    let nvars = t.jit_cache[idx].vars.len()
+    for k in 0..nvars {
+        let vs = t.jit_cache[idx].vars[k]
+        if !vs.written { continue }
+        let nv = imm(regs[k])
+        if vs.kind == JIT_VK_FAST {
+            let old = ldv(w, slot_addrs[k])
+            stv(w, slot_addrs[k], nv)
+            decref(w, mut t, old)
+        } else if slot_addrs[k] != 0
+            && ld(w, slot_dicts[k] + DICT_VERSION) == slot_vers[k] {
+            let old = ldv(w, slot_addrs[k])
+            stv(w, slot_addrs[k], nv)
+            decref(w, mut t, old)
+        } else {
+            let name = name_at(w, ev, vs.slot)
+            let _ = dict_set_str_exact(w, mut t, slot_dicts[k], name, nv)
+        }
+    }
+}

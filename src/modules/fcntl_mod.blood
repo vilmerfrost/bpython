@@ -130,6 +130,12 @@ shareable extern service FcntlRaw {
     fn libm_tan(x: f64) -> f64 = "bp_tan"
     fn libm_tanh(x: f64) -> f64 = "bp_tanh"
     fn libm_hypot(x: f64, y: f64) -> f64 = "bp_hypot"
+    fn frozen_len(name: [u8], expect_src_len: u64) -> i64 = "bp_frozen_len"
+    fn frozen_copy(name: [u8], mut out: [u8]) -> i64 = "bp_frozen_copy"
+    fn jit_arch() -> i32 = "bp_jit_arch"
+    fn jit_alloc(code: [u8]) -> u64 = "bp_jit_alloc"
+    fn jit_free(addr: u64, len: u64) = "bp_jit_free"
+    fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 = "bp_jit_call"
 }
 
 pub shareable service FcntlHost default FcntlHost.Live {
@@ -235,6 +241,12 @@ pub shareable service FcntlHost default FcntlHost.Live {
     fn libm_tan(x: f64) -> f64
     fn libm_tanh(x: f64) -> f64
     fn libm_hypot(x: f64, y: f64) -> f64
+    fn frozen_len(name: [u8], expect_src_len: u64) -> i64
+    fn frozen_copy(name: [u8], mut out: [u8]) -> i64
+    fn jit_arch() -> i32
+    fn jit_alloc(code: [u8]) -> u64
+    fn jit_free(addr: u64, len: u64)
+    fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64
 }
 
 pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
@@ -478,6 +490,18 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     fn libm_tan(x: f64) -> f64 { FcntlRaw.libm_tan(x) }
     fn libm_tanh(x: f64) -> f64 { FcntlRaw.libm_tanh(x) }
     fn libm_hypot(x: f64, y: f64) -> f64 { FcntlRaw.libm_hypot(x, y) }
+    fn frozen_len(name: [u8], expect_src_len: u64) -> i64 {
+        FcntlRaw.frozen_len(name, expect_src_len)
+    }
+    fn frozen_copy(name: [u8], mut out: [u8]) -> i64 {
+        FcntlRaw.frozen_copy(name, mut out)
+    }
+    fn jit_arch() -> i32 { FcntlRaw.jit_arch() }
+    fn jit_alloc(code: [u8]) -> u64 { FcntlRaw.jit_alloc(code) }
+    fn jit_free(addr: u64, len: u64) { FcntlRaw.jit_free(addr, len) }
+    fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 {
+        FcntlRaw.jit_call(fn_addr, mut regs, mut aux)
+    }
 }
 
 const FCNTL_F_DUPFD: i64 = 0

@@ -282,6 +282,7 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_STW_ACTIVE, 0)
     st(w, G_STW_PARKED, 0)
     st(w, G_SPAWN_STOP, 0)
+    st(w, G_SIG_PUMP_STARTED, 0)
     st(w, G_FORK_GEN, ld(w, G_FORK_GEN) + 1)
     st(w, G_SIG_PENDING, 0)
     st(w, G_FH_DEADLINE, 0)
@@ -312,8 +313,9 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     world_drain_sems(w)
     // Reset lock semaphore pool free list; word_lock_acquire drains on reuse.
     let link = ld(w, G_LOCK_POOL_LINK)
-    if link != 0 {
-        mem_fill(w, link, PY_LOCK_POOL_SIZE, 0)
+    let used_links = ld(w, G_LOCK_POOL_NEXT)
+    if link != 0 && used_links > 0 {
+        mem_fill(w, link, used_links, 0)
     }
     st(w, G_LOCK_POOL_HEAD, 0)
     st(w, G_LOCK_POOL_NEXT, 0)
@@ -335,7 +337,6 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
 /// Initializes the semaphore pool free-link block during runtime startup.
 pub fn sync_init(w: World) needs { Sys } {
     let link = heap_grow(w, PY_LOCK_POOL_SIZE)
-    mem_fill(w, link, PY_LOCK_POOL_SIZE, 0)
     st(w, G_LOCK_POOL_LINK, link)
     st(w, G_LOCK_POOL_HEAD, 0)
     st(w, G_LOCK_POOL_NEXT, 0)

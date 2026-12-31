@@ -266,13 +266,13 @@ test "py_sem_alloc and py_sem_free recycle semaphore slots" {
         let i0 = py_sem_alloc(w)
         let i1 = py_sem_alloc(w)
         assert i0 != i1
-        assert w.py_locks[i0].try_acquire_one()
-        assert !w.py_locks[i0].try_acquire_one()
+        assert world_py_lock_acquire_timeout(w, i0, 0)
+        assert !world_py_lock_acquire_timeout(w, i0, 0)
         py_sem_free(w, i0)
         let i2 = py_sem_alloc(w)
         assert i2 == i0
         // Recycled semaphore must start unlocked (1 permit).
-        assert w.py_locks[i2].try_acquire_one()
+        assert world_py_lock_acquire_timeout(w, i2, 0)
         world_py_lock_release(w, i2)
         py_sem_free(w, i2)
         py_sem_free(w, i1)

@@ -305,9 +305,109 @@ fn str_join_measure(w: World, mut t: Thread, sep: u64, base: u64, n: u64)
     (total, max)
 }
 
+/// Streams an ASCII iterator directly into a contiguous byte buffer, releasing
+/// each yielded string immediately so large generator joins avoid materializing
+/// an intermediate Python list of all items. Falls back to `str_join_list` if a
+/// non-ASCII string is encountered.
+fn str_join_stream(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let it = try { obj_iter(w, mut t, iterable)? } catch {
+        PyErr { .. } => {
+            err_swallow(w, mut t, T_TYPE_ERROR)?
+            fail type_error(w, mut t, "can only join an iterable")
+        }
+    }
+    defer decref(w, mut t, it)
+    let gap = str_len(w, sep.bits)
+    let sep_data = sep.bits + STR_DATA
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let count: u64 = 0
+    let first_single = NULL
+    loop {
+        let x = iter_next(w, mut t, it)?
+        if x.bits == 0 { break }
+        if !is_str(w, x) {
+            decref(w, mut t, first_single)
+            let tn = tname(w, x)
+            decref(w, mut t, x)
+            fail type_error2(w, mut t, "sequence item $count: expected str ",
+                "instance, $tn found")
+        }
+        if !str_is_ascii(w, x.bits) {
+            // Rare non-ASCII item: materialize prefix + remaining items into a list.
+            let list = list_new(w, mut t)
+            errdefer decref(w, mut t, list)
+            if first_single.bits != 0 {
+                list_push(w, mut t, list.bits, first_single)
+                first_single = NULL
+            } else if count > 0 {
+                let prefix = str_from_utf8(w, mut t, buf.view_of())
+                list_push(w, mut t, list.bits, prefix)
+            }
+            list_push(w, mut t, list.bits, x)
+            loop {
+                let nx = iter_next(w, mut t, it)?
+                if nx.bits == 0 { break }
+                list_push(w, mut t, list.bits, nx)
+            }
+            let (base, n) = str_join_span(w, list)
+            let (total, max) = str_join_measure(w, mut t, sep.bits, base, n)?
+            if total == 0 { return str_empty(w) }
+            str_check_room(w, mut t, total, max)?
+            let r = str_alloc_raw(w, mut t, total, max)
+            let at: u64 = 0
+            for i in 0..n {
+                if i > 0 {
+                    str_copy(w, r, at, sep.bits, 0, gap)
+                    at += gap
+                }
+                let item = ld(w, base + i)
+                let ilen = str_len(w, item)
+                str_copy(w, r, at, item, 0, ilen)
+                at += ilen
+            }
+            decref(w, mut t, list)
+            return ptr(r)
+        }
+        if count == 0 {
+            first_single = x
+            count = 1
+            continue
+        }
+        if count == 1 {
+            let f_len = str_len(w, first_single.bits)
+            if f_len > 0 { wbytes_out(w, first_single.bits + STR_DATA, 0, f_len, mut buf) }
+            decref(w, mut t, first_single)
+            first_single = NULL
+        }
+        if gap > 0 { wbytes_out(w, sep_data, 0, gap, mut buf) }
+        let xlen = str_len(w, x.bits)
+        if xlen > 0 { wbytes_out(w, x.bits + STR_DATA, 0, xlen, mut buf) }
+        decref(w, mut t, x)
+        count += 1
+    }
+    if count == 0 { return str_empty(w) }
+    if count == 1 {
+        if is_exact(w, first_single, T_STR) { return first_single }
+        let r = str_exact(w, mut t, first_single)
+        decref(w, mut t, first_single)
+        return r
+    }
+    let total = buf.len()
+    if total == 0 { return str_empty(w) }
+    str_check_room(w, mut t, total, 0x7F)?
+    let r = str_alloc_raw(w, mut t, total, 0x7F)
+    bytes_in(w, r + STR_DATA, 0, buf.view_of())
+    ptr(r)
+}
+
 /// `sep.join(iterable)`.
 pub fn str_join(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if !is_exact(w, iterable, T_LIST) && !is_exact(w, iterable, T_TUPLE)
+        && str_is_ascii(w, sep.bits) {
+        return str_join_stream(w, mut t, sep, iterable)?
+    }
     let items = str_join_items(w, mut t, iterable)?
     defer decref(w, mut t, items)
     let (base, n) = str_join_span(w, items)
@@ -318,7 +418,7 @@ pub fn str_join(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
     if total == 0 { return str_empty(w) }
     str_check_room(w, mut t, total, max)?
     let gap = str_len(w, sep.bits)
-    let r = str_alloc(w, mut t, total, max)
+    let r = str_alloc_raw(w, mut t, total, max)
     let at: u64 = 0
     for i in 0..n {
         if i > 0 {

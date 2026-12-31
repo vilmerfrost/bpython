@@ -32,6 +32,8 @@ pub linear struct Thread {
     pub dealloc_depth: u64
     /// Polls spent on `EB_CHILD_SIG` before lazily starting `signal_pump`.
     pub child_sig_polls: u64
+    /// Backward-jump ticks for lazy main-thread signal polling before pump starts.
+    pub sig_ticks: u64
     /// Objects whose deallocation was postponed to bound native recursion.
     pub trash: Vec<u64>
     /// Thread-private bump region carved from the shared heap.
@@ -91,6 +93,8 @@ pub linear struct Thread {
     /// so spawning workers, starting `signal_pump`, and `os.fork` reset have
     /// zero overhead on the hot `World` borrow path).
     pub world_owner: Vec<WorldOwner>
+    /// Per-thread native JIT cache of compiled hot range loops.
+    pub jit_cache: Vec<JitEntry>
 }
 
 pub fn Thread.new(tid: u64) -> Thread {
@@ -108,6 +112,7 @@ pub fn Thread.new(tid: u64) -> Thread {
         native_depth_max: NATIVE_DEPTH_MAX,
         dealloc_depth: 0,
         child_sig_polls: 0,
+        sig_ticks: 0,
         trash: [],
         bump: 0,
         bump_end: 0,
@@ -140,6 +145,7 @@ pub fn Thread.new(tid: u64) -> Thread {
         bpyc_state: 0u8,
         state_node: 0,
         world_owner: [],
+        jit_cache: [],
     }
 }
 

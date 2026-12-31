@@ -1,8 +1,8 @@
 import sys
 import builtins as bltns
 from types import MappingProxyType, DynamicClassAttribute
-from operator import or_ as _or_
-from functools import reduce
+from _operator import or_ as _or_
+from _functools import reduce
 
 
 __all__ = [

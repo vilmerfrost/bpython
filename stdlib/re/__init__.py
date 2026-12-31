@@ -123,7 +123,7 @@ This module also defines an exception 'error'.
 
 import enum
 from . import _compiler, _parser
-import functools
+import _functools
 import _sre
 
 
@@ -328,10 +328,15 @@ def _compile(pattern, flags):
     _cache2[key] = p
     return p
 
-@functools.lru_cache(_MAXCACHE)
-def _compile_template(pattern, repl):
+def _compile_template_raw(pattern, repl):
     # internal: compile replacement pattern
     return _sre.template(pattern, _parser.parse_template(repl, pattern))
+
+def _make_cache_info(hits, misses, maxsize, currsize):
+    return (hits, misses, maxsize, currsize)
+
+_compile_template = _functools._lru_cache_wrapper(
+    _compile_template_raw, _MAXCACHE, False, _make_cache_info)
 
 # register myself for pickling
 

@@ -248,6 +248,7 @@ pub struct SreState {
     pub repeats: Vec<SreRepeat>
     pub repeat_idx: i64
     pub sigcount: u64
+    pub ctx_stack: Vec<SreCtx>
 }
 
 pub fn sre_state_new(inp: SreInput, groups: u64, start: u64, end: u64)
@@ -273,6 +274,7 @@ pub fn sre_state_new(inp: SreInput, groups: u64, start: u64, end: u64)
         repeats: [],
         repeat_idx: -1,
         sigcount: 0,
+        ctx_stack: [],
     }
 }
 
@@ -417,22 +419,91 @@ fn sre_count(w: World, mut t: Thread, mut st: SreState, code: [u32],
         end = ptr + max_u64
     }
     let inp = st.inp
+    let fast_u8 = !inp.isbytes && inp.kind == 1u8
     let op = code[pat]
     match op {
         SRE_OP_IN => {
+            if fast_u8 {
+                let c0 = code[pat + 2]
+                if c0 == SRE_OP_CATEGORY && code[pat + 4] == SRE_OP_FAILURE {
+                    let cat = code[pat + 3]
+                    if cat == SRE_CAT_DIGIT || cat == SRE_CAT_UNI_DIGIT {
+                        while ptr < end {
+                            let b = wldb(w, inp.data, ptr)
+                            if b < '0' || b > '9' { break }
+                            ptr += 1
+                        }
+                        return (ptr - st.ptr).to_i64()
+                    }
+                    if cat == SRE_CAT_WORD || cat == SRE_CAT_UNI_WORD {
+                        while ptr < end {
+                            let b = wldb(w, inp.data, ptr)
+                            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                                || (b >= '0' && b <= '9') || b == '_'
+                                || (b >= 128 && cat == SRE_CAT_UNI_WORD
+                                    && sre_uni_is_word(b.to_u32()))
+                            if !ok { break }
+                            ptr += 1
+                        }
+                        return (ptr - st.ptr).to_i64()
+                    }
+                    if cat == SRE_CAT_SPACE || cat == SRE_CAT_UNI_SPACE {
+                        while ptr < end {
+                            let b = wldb(w, inp.data, ptr)
+                            let ok = b == ' ' || (b >= 9 && b <= 13)
+                                || (b >= 128 && cat == SRE_CAT_UNI_SPACE
+                                    && uni_isspace(b.to_u32()))
+                            if !ok { break }
+                            ptr += 1
+                        }
+                        return (ptr - st.ptr).to_i64()
+                    }
+                } else if c0 == SRE_OP_RANGE && code[pat + 5] == SRE_OP_FAILURE {
+                    let lo = code[pat + 3]
+                    let hi = code[pat + 4]
+                    if hi < 256 {
+                        let lo8 = lo.to_u8()
+                        let hi8 = hi.to_u8()
+                        while ptr < end {
+                            let b = wldb(w, inp.data, ptr)
+                            if b < lo8 || b > hi8 { break }
+                            ptr += 1
+                        }
+                        return (ptr - st.ptr).to_i64()
+                    }
+                } else if c0 == SRE_OP_CHARSET && code[pat + 11] == SRE_OP_FAILURE {
+                    while ptr < end {
+                        let b = wldb(w, inp.data, ptr).to_u32()
+                        if ((code[pat + 3 + (b >> 5).to_u64()] >> (b & 31)) & 1) == 0 {
+                            break
+                        }
+                        ptr += 1
+                    }
+                    return (ptr - st.ptr).to_i64()
+                }
+            }
             while ptr < end && sre_charset(code, pat + 2, sre_ch(w, inp, ptr)) {
                 ptr += 1
             }
         },
         SRE_OP_ANY => {
-            while ptr < end && !sre_is_linebreak(sre_ch(w, inp, ptr)) {
-                ptr += 1
+            if fast_u8 {
+                while ptr < end && wldb(w, inp.data, ptr) != '\n' { ptr += 1 }
+            } else {
+                while ptr < end && !sre_is_linebreak(sre_ch(w, inp, ptr)) {
+                    ptr += 1
+                }
             }
         },
         SRE_OP_ANY_ALL => { ptr = end },
         SRE_OP_LITERAL => {
             let chr = code[pat + 1]
-            while ptr < end && sre_ch(w, inp, ptr) == chr { ptr += 1 }
+            if fast_u8 && chr < 256 {
+                let c8 = chr.to_u8()
+                while ptr < end && wldb(w, inp.data, ptr) == c8 { ptr += 1 }
+            } else {
+                while ptr < end && sre_ch(w, inp, ptr) == chr { ptr += 1 }
+            }
         },
         SRE_OP_LITERAL_IGNORE => {
             let chr = code[pat + 1]
@@ -512,7 +583,7 @@ const PH_DISPATCH: u64 = 1
 const PH_RETURN: u64 = 2
 const PH_RESUME: u64 = 3
 
-struct SreCtx {
+pub struct SreCtx {
     pat: u64
     ptr: i64
     count: i64
@@ -548,7 +619,13 @@ fn sre_ctx_new(pat: u64, toplevel: bool, jmp: u64) -> SreCtx {
 
 fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
     start_pat: u64, toplevel: bool) -> i64 needs { Sys } fails { PyErr } {
-    let stack: Vec<SreCtx> = [sre_ctx_new(start_pat, toplevel, JMP_NONE)]
+    let stack = std.mem.take(mut st.ctx_stack)
+    stack.truncate(0)
+    stack.push(sre_ctx_new(start_pat, toplevel, JMP_NONE))
+    defer {
+        stack.truncate(0)
+        st.ctx_stack = move stack
+    }
     let phase = PH_ENTER
     let ret: i64 = 0
     let resume_jmp: u64 = JMP_NONE
@@ -1755,6 +1832,131 @@ fn sre_match_inner(w: World, mut t: Thread, mut st: SreState, code: [u32],
     }
 }
 
+/// Fast deterministic straight-line matcher for 1-byte non-bytes subjects
+/// when the suffix bytecode contains only `MARK`, `LITERAL`, and simple
+/// `REPEAT_ONE(IN: DIGIT/WORD/SPACE/RANGE/CHARSET)` followed by a disjoint
+/// stop condition (`SUCCESS`, or `MARK`* + `LITERAL` outside the charset).
+/// Returns `1` on match, `0` on definite mismatch, or `-1` to delegate to
+/// `sre_match_inner`.
+fn sre_try_fast_u8_match(w: World, mut st: SreState, code: [u32],
+    start_pat: u64) -> i64 {
+    let data = st.inp.data
+    let ptr = st.ptr
+    let end = st.end
+    let pat = start_pat
+    let lastmark = st.lastmark
+    let lastindex = st.lastindex
+    loop {
+        let op = code[pat]
+        if op == SRE_OP_SUCCESS {
+            if st.match_all && ptr != end { return 0 }
+            st.ptr = ptr
+            st.lastmark = lastmark
+            st.lastindex = lastindex
+            return 1
+        }
+        if op == SRE_OP_MARK {
+            let gi = code[pat + 1].to_i64()
+            st.marks[gi.to_u64()] = ptr.to_i64()
+            if gi > lastmark { lastmark = gi }
+            if (gi & 1) != 0 { lastindex = (gi >> 1) + 1 }
+            pat += 2
+            continue
+        }
+        if op == SRE_OP_LITERAL {
+            let ch = code[pat + 1]
+            if ch >= 256 || ptr >= end || wldb(w, data, ptr).to_u32() != ch {
+                return 0
+            }
+            ptr += 1
+            pat += 2
+            continue
+        }
+        if op == SRE_OP_REPEAT_ONE {
+            let skip = code[pat + 1].to_u64()
+            let minc = code[pat + 2].to_u64()
+            let maxc = code[pat + 3].to_u64()
+            let next_pat = pat + 1 + skip
+            if code[pat + 4] != SRE_OP_IN { return -1 }
+            // Verify tail starts with SUCCESS or MARK* + disjoint LITERAL so
+            // greedy consumption needs zero backtracking.
+            let tp = next_pat
+            while code[tp] == SRE_OP_MARK { tp += 2 }
+            let next_op = code[tp]
+            let stop_ch: i64 = if next_op == SRE_OP_SUCCESS {
+                -1
+            } else if next_op == SRE_OP_LITERAL && code[tp + 1] < 256 {
+                code[tp + 1].to_i64()
+            } else {
+                return -1
+            }
+            let c0 = code[pat + 6]
+            let lim = if maxc == SRE_MAXREPEAT || ptr + maxc > end {
+                end
+            } else {
+                ptr + maxc
+            }
+            let p0 = ptr
+            if c0 == SRE_OP_CATEGORY && code[pat + 8] == SRE_OP_FAILURE {
+                let cat = code[pat + 7]
+                if cat == SRE_CAT_DIGIT || cat == SRE_CAT_UNI_DIGIT {
+                    if stop_ch >= 48 && stop_ch <= 57 { return -1 }
+                    while ptr < lim {
+                        let b = wldb(w, data, ptr)
+                        if b < '0' || b > '9' { break }
+                        ptr += 1
+                    }
+                } else if cat == SRE_CAT_WORD || cat == SRE_CAT_UNI_WORD {
+                    if stop_ch >= 0 && sre_is_word(stop_ch.to_u32()) { return -1 }
+                    while ptr < lim {
+                        let b = wldb(w, data, ptr)
+                        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                            || (b >= '0' && b <= '9') || b == '_'
+                            || (b >= 128 && cat == SRE_CAT_UNI_WORD
+                                && sre_uni_is_word(b.to_u32()))
+                        if !ok { break }
+                        ptr += 1
+                    }
+                } else {
+                    return -1
+                }
+            } else if c0 == SRE_OP_RANGE && code[pat + 9] == SRE_OP_FAILURE {
+                let lo = code[pat + 7]
+                let hi = code[pat + 8]
+                if hi >= 256 { return -1 }
+                if stop_ch >= lo.to_i64() && stop_ch <= hi.to_i64() { return -1 }
+                let lo8 = lo.to_u8()
+                let hi8 = hi.to_u8()
+                while ptr < lim {
+                    let b = wldb(w, data, ptr)
+                    if b < lo8 || b > hi8 { break }
+                    ptr += 1
+                }
+            } else if c0 == SRE_OP_CHARSET && code[pat + 15] == SRE_OP_FAILURE {
+                if stop_ch >= 0 {
+                    let sc = stop_ch.to_u32()
+                    if ((code[pat + 7 + (sc >> 5).to_u64()] >> (sc & 31)) & 1) != 0 {
+                        return -1
+                    }
+                }
+                while ptr < lim {
+                    let b = wldb(w, data, ptr).to_u32()
+                    if ((code[pat + 7 + (b >> 5).to_u64()] >> (b & 31)) & 1) == 0 {
+                        break
+                    }
+                    ptr += 1
+                }
+            } else {
+                return -1
+            }
+            if ptr - p0 < minc { return 0 }
+            pat = next_pat
+            continue
+        }
+        return -1
+    }
+}
+
 pub fn sre_match(w: World, mut t: Thread, mut st: SreState, code: [u32])
     -> i64 needs { Sys } fails { PyErr } {
     sre_match_inner(w, mut t, mut st, code, 0, true)?
@@ -1846,7 +2048,12 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
             if ptr >= end { return 0 }
             let i: u64 = 1
             loop {
-                if sre_ch(w, inp, ptr) == code[prefix_pos + i] {
+                let ch_now = if fast_u8 {
+                    wldb(w, inp.data, ptr).to_u32()
+                } else {
+                    sre_ch(w, inp, ptr)
+                }
+                if ch_now == code[prefix_pos + i] {
                     i += 1
                     if i != prefix_len {
                         ptr += 1
@@ -1856,8 +2063,17 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
                     st.start = ptr - (prefix_len - 1)
                     st.ptr = st.start + prefix_skip
                     if (flags & SRE_INFO_LITERAL) != 0 { return 1 }
-                    let status = sre_match_inner(w, mut t, mut st, code,
-                        pat + 2 * prefix_skip, false)?
+                    let tail_pat = pat + 2 * prefix_skip
+                    let status = if fast_u8 {
+                        let fr = sre_try_fast_u8_match(w, mut st, code, tail_pat)
+                        if fr >= 0 { fr } else {
+                            st.lastmark = -1
+                            st.lastindex = -1
+                            sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
+                        }
+                    } else {
+                        sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
+                    }
                     if status != 0 { return status }
                     ptr += 1
                     if ptr >= end { return 0 }

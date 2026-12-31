@@ -735,14 +735,17 @@ fn eval_map_add(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let value = pop(w, mut ev)
     let key = pop(w, mut ev)
+    let d = peek(w, ev, arg).bits
     if key.is_int() && value.is_int() {
-        dict_set_hashed(w, mut t, peek(w, ev, arg).bits, key,
-            hash_imm(key.int()), value)?
+        dict_set_hashed(w, mut t, d, key, hash_imm(key.int()), value)?
+        return
+    }
+    if is_exact(w, key, T_STR) && dict_set_str_steal(w, mut t, d, key, value) {
         return
     }
     defer decref(w, mut t, value)
     defer decref(w, mut t, key)
-    dict_set(w, mut t, peek(w, ev, arg).bits, key, value)?
+    dict_set(w, mut t, d, key, value)?
 }
 
 @cold
@@ -825,6 +828,14 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     eval_hook_jump_back(w, mut t, ev, dst)?
                 }
                 ev.pc = dst
+                t.sig_ticks += 1
+                if (t.sig_ticks & 2047) == 0
+                    && ld(w, G_SIG_PUMP_STARTED) == 0
+                    && is_main_thread(w, t) {
+                    if FcntlHost.peek_shim_signals() != 0 {
+                        let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+                    }
+                }
                 eval_breaker(w, mut t)?
             },
             OP_JUMP_BACKWARD_NO_INTERRUPT => {
@@ -1052,11 +1063,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 drop_n(w, mut t, mut ev, arg)
                 push(w, mut ev, v)
             },
-            OP_BUILD_LIST => {
-                let v = list_from_words(w, mut t, ev.sp - arg, arg)
-                drop_n(w, mut t, mut ev, arg)
-                push(w, mut ev, v)
-            },
+            OP_BUILD_LIST => op_build_list_fast(w, mut t, mut ev, arg),
             OP_BUILD_SET => op_build_set(w, mut t, mut ev, arg)?,
             OP_BUILD_MAP => op_build_map(w, mut t, mut ev, arg)?,
             OP_BUILD_CONST_KEY_MAP =>

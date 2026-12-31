@@ -1022,6 +1022,12 @@ fn is_core_shutdown_mod(name: str) -> bool {
 /// are still intact (PEP 442 shutdown semantics).
 pub fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
     st(w, G_SHUTTING_DOWN, 1)
+    let cbs = ld(w, G_GC_CALLBACKS)
+    let has_cbs = cbs != 0 && list_len(w, cbs) != 0
+    if ld(w, G_FINALIZE_NEEDED) == 0 && ld(w, G_DEBUG_FLAGS) == 0
+        && !has_cbs {
+        return
+    }
     let sys_d = ld(w, G_SYS_DICT)
     let clear_sys: [str; 4] = [
         "last_exc", "last_value", "last_type", "last_traceback",
@@ -1284,6 +1290,119 @@ fn main_inner() -> u8 needs { Sys, std.sys.Env } {
     interpreter(args, read_raw_cmdline(), ProbePlan {})
 }
 
+fn dir_has_site_hooks(dir: str) -> bool needs { Sys } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for e in entries {
+        if e.name.ends_with(".pth")
+            || e.name == "sitecustomize.py"
+            || e.name == "usercustomize.py" {
+            return true
+        }
+    }
+    false
+}
+
+/// Fast Pure-Blood `site` path when no `pyvenv.cfg`, `sitecustomize.py`,
+/// `usercustomize.py`, or site-packages `.pth` files exist. Returns `true`
+/// if site initialization completed without needing to execute `stdlib/site.py`.
+fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
+    has_pth: bool) -> bool needs { Sys } {
+    if has_pth || opts.mode == CLI_STDIN || opts.inspect || opts.env_inspect {
+        return false
+    }
+    if sys_pyvenv_home(invoked).len() > 0 { return false }
+    let extra_dirs: Vec<str> = []
+    if !opts.isolated {
+        let sdir = ld(w, G_STDLIB_PREFIX)
+        if sdir != 0 {
+            let sd = str_text(w, sdir)
+            if path_exists(path_join(sd, "sitecustomize.py"))
+                || path_exists(path_join(sd, "usercustomize.py")) {
+                return false
+            }
+        }
+        let pfx = sys_get(w, mut t, S_PREFIX)
+        let pfx_s = if pfx.bits != 0 && has_flag(w, pfx, TPF_STR) {
+            str_text(w, pfx.bits)
+        } else { "" }
+        decref(w, mut t, pfx)
+        if pfx_s.len() > 0 {
+            let sp_dir = path_join(pfx_s, "lib/python3.12/site-packages")
+            if path_exists(sp_dir) {
+                if dir_has_site_hooks(sp_dir) { return false }
+                extra_dirs.push(sp_dir)
+            }
+        }
+        if !opts.no_user_site {
+            let home = world_env_get(w, "HOME")
+            if home.starts_with("/") {
+                let udir = if FcntlHost.is_darwin() != 0 {
+                    path_join(home, "Library/Python/3.12/lib/python/site-packages")
+                } else {
+                    path_join(home, ".local/lib/python3.12/site-packages")
+                }
+                if path_exists(udir) {
+                    if dir_has_site_hooks(udir) { return false }
+                    extra_dirs.push(udir)
+                }
+            }
+        }
+    }
+    // Check sys.path entries for sitecustomize/usercustomize and normalize
+    // relative paths + deduplicate (matching site.removeduppaths()).
+    let sp = sys_get(w, mut t, S_PATH)
+    if is_exact(w, sp, T_LIST) {
+        let n = list_len(w, sp.bits)
+        let seen: Set<str> = Set.new()
+        let out_items: Vec<Val> = []
+        let need_fallback = for i in 0..n {
+            let item = list_get(w, sp.bits, i)
+            if !has_flag(w, item, TPF_STR) { continue }
+            let raw = str_text(w, item.bits)
+            let abs = path_abs(raw)
+            if !opts.isolated && raw.len() > 0 {
+                let sdir = ld(w, G_STDLIB_PREFIX)
+                let is_stdlib = sdir != 0 && abs == str_text(w, sdir)
+                if !is_stdlib
+                    && (path_exists(path_join(abs, "sitecustomize.py"))
+                        || path_exists(path_join(abs, "usercustomize.py"))) {
+                    break true
+                }
+            }
+            if seen.insert(abs.clone()) {
+                if abs == raw {
+                    out_items.push(newref(w, t, item))
+                } else {
+                    out_items.push(str_new(w, mut t, abs))
+                }
+            }
+        } else { false }
+        if need_fallback {
+            for v in out_items { decref(w, mut t, v) }
+            decref(w, mut t, sp)
+            return false
+        }
+        for ed in extra_dirs {
+            let abs = path_abs(ed)
+            if seen.insert(abs.clone()) {
+                out_items.push(str_new(w, mut t, abs))
+            }
+        }
+        list_splice(w, mut t, sp.bits, 0, n, out_items)
+    }
+    decref(w, mut t, sp)
+    let bd = ld(w, G_BUILTINS)
+    let sys_exit_v = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_EXIT))
+    if sys_exit_v.bits != 0 {
+        dict_set_str(w, mut t, bd, nm(w, S_QUIT), sys_exit_v)
+        dict_set_str(w, mut t, bd, nm(w, S_EXIT), sys_exit_v)
+        decref(w, mut t, sys_exit_v)
+    }
+    true
+}
+
 fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs { Sys, std.sys.Env } {
     let (opts, ok) = parse_cli(args)
     if !ok {
@@ -1539,7 +1658,9 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
     }
     sys_set_xoptions(w, mut t, opts.xoptions)
     sys_init_stdio(w, mut t, eff_unbuf)
-    importlib_bootstrap_init(w, mut t)
+    // Reset finalizer flag after core bootstrap/stdio; stdout & stderr are
+    // flushed explicitly on exit.
+    st(w, G_FINALIZE_NEEDED, 0)
     // Fork before the signal pump starts or site can execute project code.
     if probe.warm > 0 {
         let request = ""
@@ -1547,9 +1668,6 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
         if probe.command == "worker" { opts.target = move request }
     }
     FcntlHost.signal_init_main()
-    if !signal_ensure_pump(w, t) {
-        t.child_sig_polls = 16
-    }
     let code: u8 = 0
     if eff_warnopts.len() > 0 {
         let _ = try {
@@ -1561,7 +1679,7 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
         }
     }
     let before_site = sys_get(w, mut t, S_PATH)
-    if !opts.no_site {
+    if !opts.no_site && !fast_site_init(w, mut t, opts, invoked, has_pth) {
         let _ = try {
             let sm = import_module(w, mut t, "site")?
             decref(w, mut t, sm)

@@ -783,6 +783,7 @@ fn type_new_fill(w: World, mut t: Thread, tp: u64, meta: u64, base: u64,
     st(w, tp + TP_CLEAR, N_SUBTYPE_CLEAR)
     if ld(w, tp + TP_FINALIZE) != 0 {
         st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
+        st(w, G_FINALIZE_NEEDED, 1)
     }
 }
 
@@ -1139,6 +1140,7 @@ fn type_resync_slots(w: World, mut t: Thread, tp: u64) needs { Sys } {
     st(w, tp + TP_CLEAR, N_SUBTYPE_CLEAR)
     if ld(w, tp + TP_FINALIZE) != 0 {
         st(w, tp + TP_FLAGS, ld(w, tp + TP_FLAGS) | TPF_HAS_FINALIZE)
+        st(w, G_FINALIZE_NEEDED, 1)
     }
 }
 

@@ -344,7 +344,7 @@ fn signal_pump_entry(move data: std.sync.Shared<World>) needs { Sys } {
             let shim = FcntlHost.peek_shim_signals()
             if shim != 0 {
                 let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
-                w.py_locks[MAIN_LOCK_SEM].release(1)
+                w.main_lock_sem.release(1)
             }
             let dl = ld_acq(w, G_FH_DEADLINE)
             let timeout_ms: i32 = if dl == 0 {
@@ -376,6 +376,7 @@ pub fn signal_ensure_pump(w: World, t: Thread) -> bool needs { Sys } {
     std.sync.Shared.with(t.world_owner[0].sig_slot, { m =>
         m.with { mut state =>
             if state.active.len() > 0 {
+                st_rel(w, G_SIG_PUMP_STARTED, 1)
                 let _ = mem_and(w, G_EVAL_BREAKER,
                     0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
                 return true
@@ -388,6 +389,7 @@ pub fn signal_ensure_pump(w: World, t: Thread) -> bool needs { Sys } {
             match std.sys.Thread.spawn(move data, opts, signal_pump_entry) {
                 .Ok(th) => {
                     state.active.push_linear(move th)
+                    st_rel(w, G_SIG_PUMP_STARTED, 1)
                     let _ = mem_and(w, G_EVAL_BREAKER,
                         0xFFFF_FFFF_FFFF_FFFF ^ EB_CHILD_SIG)
                     true

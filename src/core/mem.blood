@@ -7,7 +7,7 @@
 /// storage. A relaxed load or store compiles to a plain move.
 namespace bpython
 
-pub const PY_LOCK_POOL_SIZE: u64 = 2048
+pub const PY_LOCK_POOL_SIZE: u64 = 64
 pub const MAIN_LOCK_SEM: u64 = PY_LOCK_POOL_SIZE
 
 pub linear struct ReaperHandle {
@@ -33,6 +33,7 @@ pub struct World {
     pub yield_sem: std.sync.Semaphore
     pub reap_sem: std.sync.Semaphore
     pub reap_done_sem: std.sync.Semaphore
+    pub main_lock_sem: std.sync.Semaphore
     pub py_locks: Vec<std.sync.Semaphore>
     pub env: std.sys.EnvMap
 }
@@ -44,8 +45,8 @@ pub linear struct WorldOwner {
 }
 
 pub fn World.new_with_env(heap_words: u64, move env: std.sys.EnvMap) -> World {
-    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(PY_LOCK_POOL_SIZE + 1)
-    for _ in 0..(PY_LOCK_POOL_SIZE + 1) {
+    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(PY_LOCK_POOL_SIZE)
+    for _ in 0..PY_LOCK_POOL_SIZE {
         locks.push(std.sync.Semaphore.new(1))
     }
     World {
@@ -55,6 +56,7 @@ pub fn World.new_with_env(heap_words: u64, move env: std.sys.EnvMap) -> World {
         yield_sem: std.sync.Semaphore.new(0),
         reap_sem: std.sync.Semaphore.new(0),
         reap_done_sem: std.sync.Semaphore.new(0),
+        main_lock_sem: std.sync.Semaphore.new(1),
         py_locks: move locks,
         env: move env,
     }
@@ -184,22 +186,37 @@ pub fn world_drain_sems(w: World) {
     while w.yield_sem.try_acquire(1) {}
     while w.reap_sem.try_acquire(1) {}
     while w.reap_done_sem.try_acquire(1) {}
-    while w.py_locks[MAIN_LOCK_SEM].try_acquire(1) {}
+    while w.main_lock_sem.try_acquire(1) {}
 }
 
 pub fn world_py_lock_drain(w: World, idx: u64) {
+    if idx == MAIN_LOCK_SEM {
+        while w.main_lock_sem.try_acquire(1) {}
+        return
+    }
     while w.py_locks[idx].try_acquire(1) {}
 }
 
 pub fn world_py_lock_acquire(w: World, idx: u64) {
+    if idx == MAIN_LOCK_SEM {
+        w.main_lock_sem.acquire(1)
+        return
+    }
     w.py_locks[idx].acquire(1)
 }
 
 pub fn world_py_lock_acquire_timeout(w: World, idx: u64, ns: i64) -> bool {
+    if idx == MAIN_LOCK_SEM {
+        return w.main_lock_sem.acquire_timeout(1, std.time.Duration { ns: ns })
+    }
     w.py_locks[idx].acquire_timeout(1, std.time.Duration { ns: ns })
 }
 
 pub fn world_py_lock_release(w: World, idx: u64) {
+    if idx == MAIN_LOCK_SEM {
+        w.main_lock_sem.release(1)
+        return
+    }
     w.py_locks[idx].release(1)
 }
 

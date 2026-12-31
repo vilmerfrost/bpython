@@ -26,6 +26,8 @@ Package {
                 "src/ffi/dlopen_dbm_shim.c",
                 "src/ffi/dlopen_readline_shim.c",
                 "src/ffi/bext_shim.c",
+                "src/ffi/frozen_stdlib.c",
+                "src/ffi/jit_shim.c",
             ]
         }
         // Links nothing but libc and libm. The shims load every other library

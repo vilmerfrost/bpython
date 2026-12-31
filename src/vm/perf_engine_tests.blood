@@ -1,0 +1,122 @@
+/// Unit tests for the bpython 10x engine optimizations:
+/// - Hot-loop native JIT (arithmetic, branches, floored div/mod, overflow &
+///   error deopt, negative step, thread cleanup)
+/// - Compact `str` flags in `OB_SHARED`
+/// - Inline 3-item `list` storage and ownership-stealing list/dict paths
+/// - Amortized Gen-2 GC and cycle collection
+/// - Streaming `str.join` (ASCII + mid-stream Unicode + TypeError)
+/// - Embedded frozen stdlib lookup
+namespace bpython
+
+fn perf_eval_int(src: str, name: str) -> i64 needs { Sys } fails { PyErr } {
+    let w = test_world()
+    let t = test_thread(w)
+    defer Thread.release(move t)
+    builtins_init(w, mut t)
+    let co = compile_str(w, mut t, src, "<perf-test>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    defer decref(w, mut t, g)
+    let nm_v = str_new(w, mut t, "__main__")
+    dict_put_text(w, mut t, g.bits, "__name__", nm_v)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    let k = str_new(w, mut t, name)
+    defer decref(w, mut t, k)
+    let v = dict_get(w, mut t, g.bits, k)?
+    assert v.bits != 0 && v.is_int()
+    v.int()
+}
+
+test "jit hot loop executes arithmetic, bitwise, branches, and floored divmod" {
+    provide { Sys } {
+        let src = "def f(n):\n    s = 0\n    neg = 0\n    for i in range(n):\n        x = (i * 3) ^ (i >> 1)\n        if (i & 7) == 0:\n            s += x\n        else:\n            s += (-i) // 3 + ((-i) % 5)\n        neg += ~i\n    return s, neg\na, b = f(5000)\ns2 = 0\nneg2 = 0\nfor i in range(5000):\n    x = (i * 3) ^ (i >> 1)\n    if (i & 7) == 0:\n        s2 += x\n    else:\n        s2 += (-i) // 3 + ((-i) % 5)\n    neg2 += ~i\nres = a if (a == s2 and b == neg2 and b == -12502500) else -1\n"
+        assert perf_eval_int(src, "res")? == 1165522
+    }
+}
+
+test "jit deopts cleanly on 51-bit overflow to exact Python bigint" {
+    provide { Sys } {
+        let src = "def overflow_loop():\n    s = 1 << 49\n    for i in range(2000):\n        s = s + (1 << 44)\n    return s\nres = overflow_loop()\nok = 1 if res == (1 << 49) + 2000 * (1 << 44) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "jit deopts cleanly on ZeroDivisionError and negative range step" {
+    provide { Sys } {
+        let src = "def div_deopt():\n    s = 0\n    try:\n        for i in range(1000, -5, -1):\n            s += 10000 // i\n    except ZeroDivisionError:\n        return s\n    return -1\ndef neg_step():\n    s = 0\n    for i in range(2000, 0, -3):\n        s += i\n    return s\nr1 = div_deopt()\nr2 = neg_step()\nok = 1 if (r1 == 74380 and r2 == 667667) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "compact str flags in OB_SHARED preserve kind, ascii, hash, intern, and OBF bits" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let a = str_new(w, mut t, "hello_world")
+        let u = str_new(w, mut t, "héllo")
+        let w4 = str_new(w, mut t, "a😀b")
+        defer {
+            decref(w, mut t, a)
+            decref(w, mut t, u)
+            decref(w, mut t, w4)
+        }
+        assert str_kind(w, a.bits) == 1 && str_is_ascii(w, a.bits)
+        assert str_kind(w, u.bits) == 1 && !str_is_ascii(w, u.bits)
+        assert str_kind(w, w4.bits) == 4 && !str_is_ascii(w, w4.bits)
+        let h1 = str_hash(w, a.bits)
+        let h2 = str_hash(w, a.bits)
+        assert h1 == h2 && (ld(w, a.bits + OB_SHARED) & STR_HASHED) != 0
+        assert (ld(w, a.bits + OB_SHARED) & 0xFFFF) == 0
+    }
+}
+
+test "inline 3-item lists grow, sort, and clear cleanly" {
+    provide { Sys } {
+        let src = "a = [3, 1, 2]\na.sort()\ns1 = a[0] * 100 + a[1] * 10 + a[2]\na.append(4)\ns2 = len(a) * 10 + a[3]\nb = []\nb.append(7)\nb.append(8)\nb.clear()\ns3 = len(b)\nok = 1 if (s1 == 123 and s2 == 44 and s3 == 0) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "compact DK_MIN_SIZE=4 dicts and dict_set_str_steal handle overwrites and growth" {
+    provide { Sys } {
+        let src = "d = {'a': 1, 'b': 2, 'c': 3}\nd['b'] = 20\nd['d'] = 4\nd2 = {f'k_{i}': [i, i + 1, 'v'] for i in range(500)}\nd2['k_10'] = [99, 100, 'x']\ns1 = d['a'] + d['b'] + d['c'] + d['d']\ns2 = len(d2) + d2['k_10'][0] + d2['k_499'][1]\nok = 1 if (s1 == 28 and s2 == 1099) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "streaming str.join handles ASCII, mid-stream Unicode upgrade, and TypeError" {
+    provide { Sys } {
+        let src = "a = ','.join(f'x{i}' for i in range(200))\nu = '-'.join(s for s in ['ab', 'cd', 'é', '😀', 'z'])\ne = ':'.join(s for s in [])\none = ':'.join(s for s in ['only'])\nerr = 0\ntry:\n    ','.join(x for x in ['ok', 123])\nexcept TypeError:\n    err = 1\nok = 1 if (len(a) > 500 and u == 'ab-cd-é-😀-z' and e == '' and one == 'only' and err == 1) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "amortized gen2 gc still collects reference cycles cleanly" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let src = "d = {f'k_{i}': [i, i + 1, 'v'] for i in range(3000)}\ncyc = []\ncyc.append(cyc)\ndel cyc\n"
+        let co = compile_str(w, mut t, src, "<gc-test>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        let collected = gc_collect_gen(w, mut t, 2)
+        assert collected >= 1
+    }
+}
+
+test "frozen stdlib embeds core hot modules" {
+    provide { Sys } {
+        assert FcntlHost.frozen_len("json/__init__.py", 0) > 0
+        assert FcntlHost.frozen_len("re/__init__.py", 0) > 0
+        assert FcntlHost.frozen_len("enum.py", 0) > 0
+        assert FcntlHost.frozen_len("importlib/_bootstrap.py", 0) > 0
+        assert FcntlHost.frozen_len("nonexistent_xyz.py", 0) < 0
+    }
+}

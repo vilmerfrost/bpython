@@ -266,6 +266,11 @@ fn bpyc_try_store(w: World, mut t: Thread, path: str, raw_len: u64,
 pub fn compile_bytes(w: World, mut t: Thread, raw: [u8], filename: str,
     mode: u8, flags: u64, optimize: i64) -> Val
     needs { Sys } fails { PyErr } {
+    if mode == PARSE_EXEC && flags == 0 && optimize == 0
+        && filename.ends_with(".py") && ld(w, G_STDLIB_PREFIX) != 0 {
+        let fz = frozen_try_stdlib_path(w, mut t, filename, filename, raw.len())
+        if fz.bits != 0 { return fz }
+    }
     let cacheable = mode == PARSE_EXEC && flags == 0
         && raw.len() >= BPYC_MIN_BYTES && filename.ends_with(".py")
         && ld(w, G_SYS_DICT) != 0

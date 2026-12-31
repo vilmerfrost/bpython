@@ -1,7 +1,5 @@
 """Implementation of JSONEncoder
 """
-import re
-
 try:
     from _json import encode_basestring_ascii as c_encode_basestring_ascii
 except ImportError:
@@ -15,9 +13,21 @@ try:
 except ImportError:
     c_make_encoder = None
 
-ESCAPE = re.compile(r'[\x00-\x1f\\"\b\f\n\r\t]')
-ESCAPE_ASCII = re.compile(r'([\\"]|[^\ -~])')
-HAS_UTF8 = re.compile(b'[\x80-\xff]')
+def _load_re_helpers():
+    global re, ESCAPE, ESCAPE_ASCII, HAS_UTF8
+    if 'ESCAPE' not in globals():
+        import re as _re
+        re = _re
+        ESCAPE = _re.compile(r'[\x00-\x1f\\"\b\f\n\r\t]')
+        ESCAPE_ASCII = _re.compile(r'([\\"]|[^\ -~])')
+        HAS_UTF8 = _re.compile(b'[\x80-\xff]')
+
+def __getattr__(name):
+    if name in ('re', 'ESCAPE', 'ESCAPE_ASCII', 'HAS_UTF8'):
+        _load_re_helpers()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 ESCAPE_DCT = {
     '\\': '\\\\',
     '"': '\\"',
@@ -38,6 +48,7 @@ def py_encode_basestring(s):
     """Return a JSON representation of a Python string
 
     """
+    _load_re_helpers()
     def replace(match):
         return ESCAPE_DCT[match.group(0)]
     return '"' + ESCAPE.sub(replace, s) + '"'
@@ -50,6 +61,7 @@ def py_encode_basestring_ascii(s):
     """Return an ASCII-only JSON representation of a Python string
 
     """
+    _load_re_helpers()
     def replace(match):
         s = match.group(0)
         try:

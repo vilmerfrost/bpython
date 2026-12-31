@@ -5,7 +5,9 @@ namespace bpython
 pub const LIST_LEN: u64 = 3
 pub const LIST_CAP: u64 = 4
 pub const LIST_BUF: u64 = 5
-pub const LIST_WORDS: u64 = 6
+pub const LIST_INLINE: u64 = 6
+pub const LIST_INLINE_CAP: u64 = 3
+pub const LIST_WORDS: u64 = 9
 
 // @setup
 pub fn list_setup(w: World) {
@@ -36,13 +38,19 @@ pub fn list_reserve(w: World, mut t: Thread, l: u64, n: u64) needs { Sys } {
     let lk = obj_lock(w, mut t, l)
     defer obj_unlock(w, mut t, l, lk)
     if n <= ld(w, l + LIST_CAP) { return }
+    let old = ld(w, l + LIST_BUF)
+    if old == 0 && n <= LIST_INLINE_CAP && obj_type(w, l) == T_LIST {
+        st(w, l + LIST_BUF, l + LIST_INLINE)
+        st(w, l + LIST_CAP, LIST_INLINE_CAP)
+        let _ = mem_or(w, l + OB_SHARED, OBF_SORT_DIRTY)
+        return
+    }
     // CPython's growth pattern: about an eighth over, in multiples of 4.
     let cap = (n + (n >> 3) + 6) & ~3u64
     let buf = alloc_words(w, mut t, PRE_PLAIN, cap)
-    let old = ld(w, l + LIST_BUF)
     if old != 0 {
         mem_copy(w, buf, old, list_len(w, l))
-        free_words(w, mut t, old)
+        if old != l + LIST_INLINE { free_words(w, mut t, old) }
     }
     st(w, l + LIST_BUF, buf)
     st(w, l + LIST_CAP, cap)
@@ -53,8 +61,13 @@ pub fn list_with_capacity(w: World, mut t: Thread, n: u64) -> Val
     needs { Sys } {
     let l = list_new(w, mut t)
     if n != 0 {
-        st(w, l.bits + LIST_BUF, alloc_words(w, mut t, PRE_PLAIN, n))
-        st(w, l.bits + LIST_CAP, n)
+        if n <= LIST_INLINE_CAP {
+            st(w, l.bits + LIST_BUF, l.bits + LIST_INLINE)
+            st(w, l.bits + LIST_CAP, LIST_INLINE_CAP)
+        } else {
+            st(w, l.bits + LIST_BUF, alloc_words(w, mut t, PRE_PLAIN, n))
+            st(w, l.bits + LIST_CAP, n)
+        }
     }
     l
 }
@@ -81,6 +94,35 @@ pub fn list_from_words(w: World, mut t: Thread, base: u64, n: u64) -> Val
     let l = list_with_capacity(w, mut t, n)
     let buf = list_buf(w, l.bits)
     for i in 0..n { stv(w, buf + i, newref(w, t, ldv(w, base + i))) }
+    st(w, l.bits + LIST_LEN, n)
+    l
+}
+
+/// A list taking ownership of `n` consecutive owned references (zero incref/decref).
+pub fn list_from_words_steal(w: World, mut t: Thread, base: u64, n: u64) -> Val
+    needs { Sys } {
+    if n <= LIST_INLINE_CAP {
+        let a = alloc_words_raw(w, mut t, PRE_GC, LIST_WORDS)
+        st(w, a - PRE_GC_NEXT, 0)
+        st(w, a - PRE_GC_PREV, 0)
+        st(w, a + OB_REF, 1)
+        st(w, a + OB_SHARED, 0)
+        st(w, a + OB_TYPE, T_LIST)
+        st(w, a + LIST_LEN, n)
+        if n == 0 {
+            st(w, a + LIST_CAP, 0)
+            st(w, a + LIST_BUF, 0)
+        } else {
+            st(w, a + LIST_CAP, LIST_INLINE_CAP)
+            st(w, a + LIST_BUF, a + LIST_INLINE)
+            for i in 0..n { st(w, a + LIST_INLINE + i, ld(w, base + i)) }
+        }
+        gc_track(w, a)
+        return ptr(a)
+    }
+    let l = list_with_capacity(w, mut t, n)
+    let buf = list_buf(w, l.bits)
+    mem_copy(w, buf, base, n)
     st(w, l.bits + LIST_LEN, n)
     l
 }
@@ -116,6 +158,16 @@ pub fn list_clear(w: World, mut t: Thread, l: u64) needs { Sys } {
     st(w, l + LIST_CAP, 0)
     st(w, l + LIST_BUF, 0)
     let _ = mem_or(w, l + OB_SHARED, OBF_SORT_DIRTY)
+    if buf == l + LIST_INLINE {
+        let vals: [Val; 3] = [NULL, NULL, NULL]
+        for i in 0..n {
+            vals[i] = ldv(w, buf + i)
+            st(w, buf + i, 0)
+        }
+        obj_unlock(w, mut t, l, lk)
+        for i in 0..n { decref(w, mut t, vals[i]) }
+        return
+    }
     obj_unlock(w, mut t, l, lk)
     for i in 0..n { decref(w, mut t, ldv(w, buf + i)) }
     free_words(w, mut t, buf)

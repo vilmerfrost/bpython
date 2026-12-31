@@ -289,6 +289,7 @@ pub fn weakref_new(w: World, mut t: Thread, tp: u64, obj: Val, callback: Val)
         if res.bits != 0 { return res }
     }
     let wr = type_alloc(w, mut t, tp, 0)
+    if cb.bits != 0 { st(w, G_FINALIZE_NEEDED, 1) }
     stv(w, wr + WR_CALLBACK, newref(w, t, cb))
     st(w, wr + WR_HASH, WR_NO_HASH)
     wr_lock(w)

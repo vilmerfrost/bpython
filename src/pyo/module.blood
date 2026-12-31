@@ -119,8 +119,23 @@ pub fn module_name_text(w: World, mut t: Thread, m: u64) -> str
 // @slot T_MODULE.tp_getattro
 pub fn module_getattro(w: World, mut t: Thread, m: Val, name: Val) -> Val
     needs { Sys } fails { PyErr } {
+    if m.bits == ld(w, G_SYS_MOD) && is_exact(w, name, T_STR) {
+        if ld(w, G_IMPORTLIB_READY) == 0
+            && (str_is(w, name.bits, "meta_path")
+                || str_is(w, name.bits, "path_hooks")
+                || str_is(w, name.bits, "path_importer_cache")) {
+            importlib_ensure_bootstrapped(w, mut t)
+        }
+    }
     let v = generic_getattr_ex(w, mut t, m, name, true)?
     if v.bits != 0 { return v }
+    if m.bits == ld(w, G_SYS_MOD) && is_exact(w, name, T_STR)
+        && str_is(w, name.bits, "stdlib_module_names") {
+        let fs = sys_stdlib_module_names(w, mut t)
+        let sd = module_dict(w, mut t, m.bits)
+        dict_set_str(w, mut t, sd, name, fs)
+        return fs
+    }
     let d = module_dict(w, mut t, m.bits)
     let hook = dict_get_str(w, t, d, nm(w, SD_GETATTR))
     if hook.bits != 0 {

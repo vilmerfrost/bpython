@@ -48,8 +48,8 @@ fn binary_slow(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
     }
 }
 
-/// Fast immediate-int arithmetic (`+`, `-`, `*`, `&`, `|`, `^`); NULL when
-/// the result overflows immediate range or the operator is not covered.
+/// Fast immediate-int arithmetic (`+`, `-`, `*`, `//`, `%`, `&`, `|`, `^`, `<<`, `>>`);
+/// NULL when the result overflows immediate range or the operator is not covered.
 @inline
 pub fn imm_binop(a: Val, b: Val, op: u64) -> Val {
     let x = a.int()
@@ -72,6 +72,29 @@ pub fn imm_binop(a: Val, b: Val, op: u64) -> Val {
         return imm(x | y)
     } else if op == BNB_XOR || op == BNB_INPLACE_XOR {
         return imm(x ^ y)
+    } else if op == BNB_RSHIFT || op == BNB_INPLACE_RSHIFT {
+        if y >= 0 {
+            if y >= 63 { return imm(if x < 0 { -1 } else { 0 }) }
+            return imm(x >> y)
+        }
+    } else if op == BNB_LSHIFT || op == BNB_INPLACE_LSHIFT {
+        if y >= 0 && y < 50 {
+            let s = x << y
+            if int_fits_imm(s) && (s >> y) == x { return imm(s) }
+        }
+    } else if op == BNB_REMAINDER || op == BNB_INPLACE_REMAINDER {
+        if y != 0 {
+            let r = x % y
+            if r != 0 && ((r < 0) != (y < 0)) { r += y }
+            return imm(r)
+        }
+    } else if op == BNB_FLOOR_DIVIDE || op == BNB_INPLACE_FLOOR_DIVIDE {
+        if y != 0 {
+            let q = x / y
+            let r = x % y
+            if r != 0 && ((r < 0) != (y < 0)) { q -= 1 }
+            if int_fits_imm(q) { return imm(q) }
+        }
     }
     NULL
 }
@@ -106,7 +129,7 @@ fn try_append_local(w: World, t: Thread, ev: Eval, a: Val, b: Val) -> bool {
         return false
     }
     let info = ld(w, a.bits + STR_INFO)
-    let kind = info & STR_KIND_MASK
+    let kind = (info & STR_KIND_MASK) >> STR_INFO_SHIFT
     if (info & STR_INTERNED) != 0 || kind != str_kind(w, b.bits) { return false }
     let n = str_len(w, a.bits)
     let m = str_len(w, b.bits)
@@ -116,7 +139,9 @@ fn try_append_local(w: World, t: Thread, ev: Eval, a: Val, b: Val) -> bool {
     if words > str_data_words(n, kind) { st(w, a.bits + STR_DATA + words - 1, 0) }
     str_copy(w, a.bits, n, b.bits, 0, m)
     st(w, a.bits + STR_LEN, n + m)
-    st(w, a.bits + STR_INFO, kind | (info & ld(w, b.bits + STR_INFO) & STR_ASCII))
+    st(w, a.bits + STR_INFO,
+        (info & 0xFFFF) | (kind << STR_INFO_SHIFT)
+        | (info & ld(w, b.bits + STR_INFO) & STR_ASCII))
     st(w, a.bits + STR_HASH, 0)
     true
 }
@@ -237,6 +262,12 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     let v = if it.is_ptr() {
         let tp = obj_type(w, it.bits)
         if tp == T_RANGE_ITER {
+            if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
+                && ld(w, it.bits + RANGEITER_LEN) >= JIT_MIN_RANGE_LEN {
+                if jit_try_run_range_loop(w, mut t, mut ev, arg)? {
+                    return
+                }
+            }
             rangeiter_next(w, mut t, it)
         } else if tp == T_LIST_ITER && ld(w, G_THREADED) == 0 {
             listiter_next(w, mut t, it)
@@ -1173,9 +1204,77 @@ pub fn op_build_set(w: World, mut t: Thread, mut ev: Eval, n: u64)
     push(w, mut ev, s)
 }
 
+/// Returns an exact iteration length hint when `OP_BUILD_LIST 0` or
+/// `OP_BUILD_MAP 0` is immediately followed by an unfiltered comprehension
+/// (`SWAP 2; FOR_ITER ...`). Returns 0 otherwise.
+fn comp_iter_hint(w: World, ev: Eval) -> u64 {
+    if ev.sp <= ld(w, ev.f + F_STACK) { return 0 }
+    let next1 = ld(w, ev.instr + ev.pc)
+    if next1 != (OP_SWAP | (2 << 8)) { return 0 }
+    let next2 = ld(w, ev.instr + ev.pc + 1)
+    if (next2 & 0xFF) != OP_FOR_ITER { return 0 }
+    let body_len = next2 >> 8
+    // Skip pre-sizing if the comprehension body contains a conditional filter.
+    let scan_end = ev.pc + 3 + body_len
+    let p = ev.pc + 3
+    while p < scan_end {
+        let op = ld(w, ev.instr + p) & 0xFF
+        if op == OP_POP_JUMP_IF_FALSE || op == OP_POP_JUMP_IF_TRUE
+            || op == OP_POP_JUMP_IF_NONE || op == OP_POP_JUMP_IF_NOT_NONE {
+            return 0
+        }
+        p += 1
+    }
+    let it = peek(w, ev, 1)
+    if !it.is_ptr() { return 0 }
+    let tp = obj_type(w, it.bits)
+    if tp == T_RANGE_ITER { return ld(w, it.bits + RANGEITER_LEN) }
+    if tp == T_LIST_ITER {
+        let seq = ld(w, it.bits + ITER_SEQ)
+        if seq == 0 { return 0 }
+        let idx = ld(w, it.bits + ITER_INDEX)
+        let n = list_len(w, seq)
+        return if idx < n { n - idx } else { 0 }
+    }
+    if tp == T_TUPLE_ITER {
+        let seq = ld(w, it.bits + ITER_SEQ)
+        if seq == 0 { return 0 }
+        let idx = ld(w, it.bits + ITER_INDEX)
+        let n = tuple_len(w, seq)
+        return if idx < n { n - idx } else { 0 }
+    }
+    0
+}
+
+pub fn op_build_list_fast(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } {
+    if arg == 0 {
+        let hint = comp_iter_hint(w, ev)
+        if hint > LIST_INLINE_CAP && hint <= 4_000_000
+            && hint < (heap_room(w) >> 2) {
+            push(w, mut ev, list_with_capacity(w, mut t, hint))
+            return
+        }
+        push(w, mut ev, list_new(w, mut t))
+        return
+    }
+    let v = list_from_words_steal(w, mut t, ev.sp - arg, arg)
+    ev.sp -= arg
+    push(w, mut ev, v)
+}
+
 pub fn op_build_map(w: World, mut t: Thread, mut ev: Eval, n: u64)
     needs { Sys } fails { PyErr } {
     let d = dict_new(w, mut t)
+    if n == 0 {
+        let hint = comp_iter_hint(w, ev)
+        if hint > 3 && hint <= 1_000_000
+            && hint * 6 < (heap_room(w) >> 2) {
+            dict_reserve(w, mut t, d.bits, hint)
+        }
+        push(w, mut ev, d)
+        return
+    }
     let base = ev.sp - 2 * n
     for i in 0..n {
         let k = ldv(w, base + 2 * i)
@@ -1198,8 +1297,18 @@ pub fn op_build_const_key_map(w: World, mut t: Thread, mut ev: Eval, n: u64)
         fail system_error(w, mut t,
             "bad BUILD_CONST_KEY_MAP keys argument")
     }
-    let d = dict_new(w, mut t)
     let base = ev.sp - 1 - n
+    if n > 0 && n <= 16 && ld(w, G_THREADED) == 0 {
+        let fast = dict_from_const_str_keys(w, mut t, keys.bits, base, n)
+        if fast.bits != 0 {
+            // Ownership of values transferred into dict; drop keys tuple only.
+            ev.sp = base
+            decref(w, mut t, keys)
+            push(w, mut ev, fast)
+            return
+        }
+    }
+    let d = dict_new(w, mut t)
     for i in 0..n {
         let k = tuple_get(w, keys.bits, i)
         try { dict_set(w, mut t, d.bits, k, ldv(w, base + i))? } catch {
@@ -1404,6 +1513,36 @@ pub fn op_format_value(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     let conv = arg & 3
     if conv == 0 && value.is_int() {
         if spec.bits == 0 {
+            if (t.tracing | ld(w, G_MON_ACTIVE)) == 0 {
+                let next1 = ld(w, ev.instr + ev.pc)
+                let op1 = next1 & 0xFF
+                if op1 == OP_BUILD_STRING && (next1 >> 8) == 2 {
+                    let pre = peek(w, ev, 1)
+                    if is_exact(w, pre, T_STR) && str_is_ascii(w, pre.bits) {
+                        let _ = pop(w, mut ev)
+                        let s = str_concat_i64_2(w, mut t, pre.bits, value.int())
+                        decref(w, mut t, pre)
+                        push(w, mut ev, s)
+                        ev.pc += 1
+                        return
+                    }
+                } else if op1 == OP_LOAD_CONST {
+                    let next2 = ld(w, ev.instr + ev.pc + 1)
+                    if (next2 & 0xFF) == OP_BUILD_STRING && (next2 >> 8) == 3 {
+                        let pre = peek(w, ev, 1)
+                        let suf = const_at(w, ev, next1 >> 8)
+                        if is_exact(w, pre, T_STR) && str_is_ascii(w, pre.bits)
+                            && is_exact(w, suf, T_STR) && str_is_ascii(w, suf.bits) {
+                            let _ = pop(w, mut ev)
+                            let s = str_concat_i64_3(w, mut t, pre.bits, value.int(), suf.bits)
+                            decref(w, mut t, pre)
+                            push(w, mut ev, s)
+                            ev.pc += 2
+                            return
+                        }
+                    }
+                }
+            }
             push(w, mut ev, str_from_i64_dec(w, mut t, value.int(), 0, ' '))
             return
         }

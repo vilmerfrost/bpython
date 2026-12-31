@@ -194,6 +194,14 @@ pub const G_IN_REPL_OR_INSPECT: u64 = 228 // 1 while REPL or -i follow-up remain
 pub const G_FORKED_FROM_WORKER: u64 = 229 // 1 if child was forked from non-main thread
 pub const G_REAP_UNJOINED: u64 = 230      // spawned worker OS threads awaiting reaper join
 pub const G_REAP_FLUSH_REQ: u64 = 231     // callers waiting for reaper to flush finished threads
+pub const G_SIG_PUMP_STARTED: u64 = 232   // 1 once bp-signal thread is active in this process
+pub const G_FINALIZE_NEEDED: u64 = 233    // 1 once any finalizable object or weakref callback exists
+pub const G_SYS_MOD: u64 = 234            // sys module object address
+pub const G_IMPORTLIB_READY: u64 = 235    // 1 once importlib._bootstrap is initialized
+pub const G_STDLIB_PREFIX: u64 = 236      // bundled stdlib dir str address (0 if overridden)
+pub const G_CODE_ID: u64 = 237            // monotonic unique id assigned to each T_CODE object
+pub const G_GC_LONG_LIVED_PENDING: u64 = 238 // objects promoted to gen2 since last gen2 gc
+pub const G_GC_LONG_LIVED_TOTAL: u64 = 239   // objects surviving in gen2 after last gen2 gc
 
 pub const CLIF_NO_SITE: u64 = 1 << 0
 pub const CLIF_NO_USER_SITE: u64 = 1 << 1

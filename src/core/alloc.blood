@@ -240,6 +240,7 @@ fn spill_free_class(w: World, mut t: Thread, c: u64) {
 /// Flushes a thread's deferred trash, argument stack, free lists, and
 /// unused bump region back to the global allocator before thread exit.
 pub fn alloc_flush_thread(w: World, mut t: Thread) needs { Sys } {
+    jit_flush_thread(mut t)
     while t.frame_pool.len() > 0 {
         let last = t.frame_pool.len() - 1
         let f = t.frame_pool[last]

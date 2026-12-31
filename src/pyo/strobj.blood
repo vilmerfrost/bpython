@@ -46,7 +46,7 @@ pub fn str_from_char(w: World, mut t: Thread, c: u32) -> Val needs { Sys } {
 pub fn str_max(w: World, a: u64) -> u32 {
     let info = ld(w, a + STR_INFO)
     if (info & STR_ASCII) != 0 { return 0x7F }
-    match info & STR_KIND_MASK {
+    match (info & STR_KIND_MASK) >> STR_INFO_SHIFT {
         1 => 0xFF,
         2 => 0xFFFF,
         _ => 0x10_FFFF,
@@ -267,59 +267,37 @@ pub fn str_concat(w: World, mut t: Thread, a: u64, b: u64) -> Val
 
 /// Formats an i64 in decimal with optional right-aligned width padding
 /// (`pad` is `' '` or `'0'`) directly into a canonical ASCII Python str.
-pub fn str_from_i64_dec(w: World, mut t: Thread, n: i64, width: u64, pad: u8)
-    -> Val needs { Sys } {
-    if n >= 0 && n <= 9 && width <= 1 {
-        return str_from_char(w, mut t, 48u32 + n.to_u32())
-    }
-    let neg = n < 0
-    let mag: u64 = if neg { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
-    // Pack up to 20 reversed decimal ASCII digits into three u64 words (0 heap).
+/// Packs reversed decimal ASCII digits of `mag` into `(d0, d1, d2, nd)`.
+@inline
+fn i64_dec_digits(mag: u64) -> (u64, u64, u64, u64) {
+    if mag == 0 { return (48u64, 0u64, 0u64, 1u64) }
     let d0: u64 = 0
     let d1: u64 = 0
     let d2: u64 = 0
     let nd: u64 = 0
-    if mag == 0 {
-        d0 = 48u64
-        nd = 1
-    } else {
-        let x = mag
-        while x != 0 {
-            let digit = 48u64 + (x % 10)
-            if nd < 8 {
-                d0 |= digit << (nd * 8)
-            } else if nd < 16 {
-                d1 |= digit << ((nd - 8) * 8)
-            } else {
-                d2 |= digit << ((nd - 16) * 8)
-            }
-            nd += 1
-            x /= 10
+    let x = mag
+    while x != 0 {
+        let digit = 48u64 + (x % 10)
+        if nd < 8 {
+            d0 |= digit << (nd * 8)
+        } else if nd < 16 {
+            d1 |= digit << ((nd - 8) * 8)
+        } else {
+            d2 |= digit << ((nd - 16) * 8)
         }
+        nd += 1
+        x /= 10
     }
-    let core = nd + (if neg { 1 } else { 0 })
-    let total = if width > core { width } else { core }
-    let pad_n = total - core
-    let a = str_alloc(w, mut t, total, 0x7F)
-    let at: u64 = 0
-    if pad == '0' {
-        if neg {
-            stb(w, a + STR_DATA, at, '-')
-            at += 1
-        }
-        for _ in 0..pad_n {
-            stb(w, a + STR_DATA, at, '0')
-            at += 1
-        }
-    } else {
-        for _ in 0..pad_n {
-            stb(w, a + STR_DATA, at, pad)
-            at += 1
-        }
-        if neg {
-            stb(w, a + STR_DATA, at, '-')
-            at += 1
-        }
+    (d0, d1, d2, nd)
+}
+
+@inline
+fn write_dec_digits(w: World, data: u64, at0: u64, neg: bool,
+    d0: u64, d1: u64, d2: u64, nd: u64) -> u64 {
+    let at = at0
+    if neg {
+        wstb(w, data, at, '-')
+        at += 1
     }
     let i = nd
     while i > 0 {
@@ -331,10 +309,84 @@ pub fn str_from_i64_dec(w: World, mut t: Thread, n: i64, width: u64, pad: u8)
         } else {
             ((d2 >> ((i - 16) * 8)) & 0xFF).to_u8()
         }
-        stb(w, a + STR_DATA, at, ch)
+        wstb(w, data, at, ch)
         at += 1
     }
+    at
+}
+
+pub fn str_from_i64_dec(w: World, mut t: Thread, n: i64, width: u64, pad: u8)
+    -> Val needs { Sys } {
+    if n >= 0 && n <= 9 && width <= 1 {
+        return str_from_char(w, mut t, 48u32 + n.to_u32())
+    }
+    let neg = n < 0
+    let mag: u64 = if neg { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let (d0, d1, d2, nd) = i64_dec_digits(mag)
+    let core = nd + (if neg { 1 } else { 0 })
+    let total = if width > core { width } else { core }
+    let pad_n = total - core
+    let a = str_alloc_raw(w, mut t, total, 0x7F)
+    let data = a + STR_DATA
+    let at: u64 = 0
+    if pad == '0' {
+        if neg {
+            wstb(w, data, at, '-')
+            at += 1
+        }
+        for _ in 0..pad_n {
+            wstb(w, data, at, '0')
+            at += 1
+        }
+        let _ = write_dec_digits(w, data, at, false, d0, d1, d2, nd)
+    } else {
+        for _ in 0..pad_n {
+            wstb(w, data, at, pad)
+            at += 1
+        }
+        let _ = write_dec_digits(w, data, at, neg, d0, d1, d2, nd)
+    }
     ptr(a)
+}
+
+/// Fused `f"{pre}{n}"` for an exact ASCII `str` prefix and immediate `i64`.
+pub fn str_concat_i64_2(w: World, mut t: Thread, pre: u64, n: i64) -> Val
+    needs { Sys } {
+    let neg = n < 0
+    let mag: u64 = if neg { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let (d0, d1, d2, nd) = i64_dec_digits(mag)
+    let plen = str_len(w, pre)
+    let total = plen + nd + (if neg { 1 } else { 0 })
+    let r = str_alloc_raw(w, mut t, total, 0x7F)
+    let rdata = r + STR_DATA
+    if plen > 0 {
+        let pw = words_for_bytes(plen)
+        for j in 0..pw { st(w, rdata + j, ld(w, pre + STR_DATA + j)) }
+    }
+    let _ = write_dec_digits(w, rdata, plen, neg, d0, d1, d2, nd)
+    ptr(r)
+}
+
+/// Fused `f"{pre}{n}{suf}"` for exact ASCII `str` prefix/suffix and immediate `i64`.
+pub fn str_concat_i64_3(w: World, mut t: Thread, pre: u64, n: i64, suf: u64)
+    -> Val needs { Sys } {
+    let neg = n < 0
+    let mag: u64 = if neg { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let (d0, d1, d2, nd) = i64_dec_digits(mag)
+    let plen = str_len(w, pre)
+    let slen = str_len(w, suf)
+    let total = plen + nd + (if neg { 1 } else { 0 }) + slen
+    let r = str_alloc_raw(w, mut t, total, 0x7F)
+    let rdata = r + STR_DATA
+    if plen > 0 {
+        let pw = words_for_bytes(plen)
+        for j in 0..pw { st(w, rdata + j, ld(w, pre + STR_DATA + j)) }
+    }
+    let at = write_dec_digits(w, rdata, plen, neg, d0, d1, d2, nd)
+    if slen > 0 {
+        str_data_copy(w, rdata, at, suf + STR_DATA, 0, slen)
+    }
+    ptr(r)
 }
 
 /// The concatenation of `n` consecutive str values.
@@ -349,7 +401,7 @@ pub fn str_join_words(w: World, mut t: Thread, base: u64, n: u64) -> Val
     }
     if total == 0 { return str_empty(w) }
     if n == 1 { return str_exact(w, mut t, ldv(w, base)) }
-    let r = str_alloc(w, mut t, total, max)
+    let r = str_alloc_raw(w, mut t, total, max)
     let at: u64 = 0
     for i in 0..n {
         let s = ld(w, base + i)
@@ -532,7 +584,9 @@ fn str_subtype_new(w: World, mut t: Thread, tp: u64, s: u64) -> Val
     let words = str_data_words(str_len(w, s), str_kind(w, s))
     let a = type_alloc(w, mut t, tp, words)
     st(w, a + STR_LEN, str_len(w, s))
-    st(w, a + STR_INFO, ld(w, s + STR_INFO) & (STR_KIND_MASK | STR_ASCII))
+    st(w, a + STR_INFO,
+        (ld(w, a + STR_INFO) & 0xFFFF)
+        | (ld(w, s + STR_INFO) & (STR_KIND_MASK | STR_ASCII)))
     mem_copy(w, a + STR_DATA, s + STR_DATA, words)
     ptr(a)
 }

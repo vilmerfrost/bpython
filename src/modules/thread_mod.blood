@@ -112,7 +112,7 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
 
     let is_main = intr && is_main_thread(w, t)
     let pump_active = true
-    if is_main && (ld_acq(w, G_EVAL_BREAKER) & EB_CHILD_SIG) != 0 {
+    if is_main && ld_acq(w, G_SIG_PUMP_STARTED) == 0 {
         pump_active = signal_ensure_pump(w, t)
     }
     let has_deadline = timeout_ns > 0
