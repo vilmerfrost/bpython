@@ -18,7 +18,10 @@ from [apython](https://github.com/jgarzik/apython).
 
 bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
 bytecode directly, provides a native interactive REPL, runs CPython's
-unmodified `stdlib/` modules across multiple OS threads with no GIL,
+`stdlib/` modules (with minimal startup and lazy-import adaptations in
+bundled `json/decoder.py`, `json/encoder.py`, `json/scanner.py`, `enum.py`,
+and `re/__init__.py` that preserve CPython public behavior) across multiple
+OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap` and `site`, and passes
 **1,316 / 1,407** usable differential tests on Linux `x86_64` (**93.5%**
 against Ubuntu CPython 3.12.3) and **1,264 / 1,337** on macOS `arm64`
@@ -134,7 +137,9 @@ interpreters:
   sockets).
 - Free-threaded: bytecode runs in parallel on several cores, with no GIL.
 - Fast on Linux x86-64 and correct on Linux AArch64.
-- Run CPython's standard library unmodified.
+- Run CPython's standard library with full public-behavior compatibility
+  (using only minimal startup/lazy-import adaptations in bundled
+  `json/decoder.py` and a few boot modules).
 
 ## Non-goals
 

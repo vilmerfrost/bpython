@@ -553,6 +553,201 @@ class Runtime(unittest.TestCase):
         self.assertTrue(q4_rows[13]["ok"])
         self.assertTrue(q4_rows[13]["pong"])
 
+        # Cold Stress #5 regressions:
+        # 1) Boot-module Python function __dict__ isolation (json/re/os.path/class methods)
+        mut_fn_dicts = self.root / "mut_fn_dicts.py"
+        mut_fn_dicts.write_text(
+            "import json, os, re\n"
+            "json.dumps.audit = 1\n"
+            "re.compile.audit = 1\n"
+            "os.path.join.audit = 1\n"
+            "json.decoder.JSONDecoder.decode.audit = 1\n"
+        )
+        check_fn_dicts = self.root / "check_fn_dicts.py"
+        check_fn_dicts.write_text(
+            "import json, os, re\n"
+            "print(\n"
+            "    getattr(json.dumps, 'audit', 0),\n"
+            "    getattr(re.compile, 'audit', 0),\n"
+            "    getattr(os.path.join, 'audit', 0),\n"
+            "    getattr(json.decoder.JSONDecoder.decode, 'audit', 0),\n"
+            ")\n"
+        )
+        false_pass_fn_dict = self.root / "test_fn_dict_leak.py"
+        false_pass_fn_dict.write_text(
+            "import json\n"
+            "def test_must_not_see_leak():\n"
+            "    assert getattr(json.dumps, 'audit', 0) == 1\n"
+        )
+
+        # 2) Pytest source/definition order (class before func + reversed method names)
+        pytest_order_repro = self.root / "test_pytest_order_repro.py"
+        pytest_order_repro.write_text(
+            "state = []\n"
+            "class TestOrder:\n"
+            "    def test_first(self):\n"
+            "        assert state == [1]\n"
+            "def test_last():\n"
+            "    state.append(1)\n"
+        )
+        pytest_order_full = self.root / "test_pytest_order_full.py"
+        pytest_order_full.write_text(
+            "order = []\n"
+            "class Base:\n"
+            "    def test_base_z(self):\n"
+            "        order.append('base_z')\n"
+            "    def test_base_a(self):\n"
+            "        order.append('base_a')\n"
+            "class TestMethods(Base):\n"
+            "    def test_z(self):\n"
+            "        order.append('z')\n"
+            "    def test_a(self):\n"
+            "        order.append('a')\n"
+            "def test_mid():\n"
+            "    order.append('mid')\n"
+            "class TestSecond:\n"
+            "    def test_b(self):\n"
+            "        order.append('b')\n"
+            "    def test_check(self):\n"
+            "        assert order == ['z', 'a', 'base_z', 'base_a', 'mid', 'b'], order\n"
+        )
+
+        # 3) Multiple failing subTests in one test must not subtract from passing sibling test
+        multi_subtest = self.root / "test_multi_subtest.py"
+        multi_subtest.write_text(
+            "import unittest\n"
+            "class MultiSub(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        for i in (1, 2, 3, 4):\n"
+            "            with self.subTest(i=i):\n"
+            "                self.assertLess(i, 3)\n"
+            "    def test_b(self):\n"
+            "        self.assertEqual(2 + 2, 4)\n"
+        )
+
+        # 4) unittest.SkipTest inside pytest xunit setup hooks
+        skip_mod = self.root / "test_skip_setup_mod.py"
+        skip_mod.write_text(
+            "import unittest\n"
+            "def setup_module():\n"
+            "    raise unittest.SkipTest('skip-mod')\n"
+            "def teardown_module():\n"
+            "    raise AssertionError('teardown_module must not run')\n"
+            "def test_f1():\n"
+            "    print('SHOULD_NOT_RUN')\n"
+            "def test_f2():\n"
+            "    pass\n"
+            "class TestPlainSkip:\n"
+            "    def test_p1(self): pass\n"
+            "    def test_p2(self): pass\n"
+            "class CaseSkip(unittest.TestCase):\n"
+            "    def test_tc1(self): pass\n"
+        )
+        skip_cls = self.root / "test_skip_setup_cls.py"
+        skip_cls.write_text(
+            "import unittest\n"
+            "class TestSkipped:\n"
+            "    def setup_class(cls):\n"
+            "        raise unittest.SkipTest('skip-cls')\n"
+            "    def teardown_class(cls):\n"
+            "        raise AssertionError('teardown_class must not run')\n"
+            "    def test_s1(self): pass\n"
+            "    def test_s2(self): pass\n"
+            "def test_ok():\n"
+            "    pass\n"
+        )
+        skip_fn = self.root / "test_skip_setup_fn.py"
+        skip_fn.write_text(
+            "import unittest\n"
+            "torndown = []\n"
+            "def setup_function(fn):\n"
+            "    if fn.__name__ == 'test_skip_me':\n"
+            "        raise unittest.SkipTest('skip-fn')\n"
+            "def teardown_function(fn):\n"
+            "    torndown.append(fn.__name__)\n"
+            "def test_skip_me():\n"
+            "    raise AssertionError('must not run')\n"
+            "def test_keep_me():\n"
+            "    assert torndown == []\n"
+            "def teardown_module():\n"
+            "    assert torndown == ['test_keep_me'], torndown\n"
+        )
+        skip_meth = self.root / "test_skip_setup_meth.py"
+        skip_meth.write_text(
+            "import unittest\n"
+            "class TestSkipMeth:\n"
+            "    torndown = []\n"
+            "    def setup_method(self, meth):\n"
+            "        if meth.__name__ == 'test_skip_m':\n"
+            "            raise unittest.SkipTest('skip-meth')\n"
+            "    def teardown_method(self, meth):\n"
+            "        self.torndown.append(meth.__name__)\n"
+            "    def test_skip_m(self):\n"
+            "        raise AssertionError('must not run')\n"
+            "    def test_keep_m(self):\n"
+            "        assert self.torndown == []\n"
+            "    def teardown_class(cls):\n"
+            "        assert cls.torndown == ['test_keep_m'], cls.torndown\n"
+        )
+
+        cs5_reqs = [
+            {"mode": "exec", "file": str(mut_fn_dicts)},
+            {"mode": "exec", "file": str(check_fn_dicts)},
+            {"mode": "pytest", "file": str(false_pass_fn_dict)},
+            {"mode": "pytest", "file": str(pytest_order_repro)},
+            {"mode": "pytest", "file": str(pytest_order_full)},
+            {"mode": "unittest", "file": str(multi_subtest)},
+            {"mode": "pytest", "file": str(multi_subtest)},
+            {"mode": "pytest", "file": str(skip_mod)},
+            {"mode": "pytest", "file": str(skip_cls)},
+            {"mode": "pytest", "file": str(skip_fn)},
+            {"mode": "pytest", "file": str(skip_meth)},
+        ]
+        cs5_data = "".join(json.dumps(r) + "\n" for r in cs5_reqs)
+        cs5_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=cs5_data).splitlines()]
+        self.assertEqual(len(cs5_rows), len(cs5_reqs))
+        # 1) Function __dict__ isolation
+        self.assertTrue(cs5_rows[0]["ok"], cs5_rows[0])
+        self.assertTrue(cs5_rows[1]["ok"], cs5_rows[1])
+        self.assertEqual(cs5_rows[1]["stdout"].strip(), "0 0 0 0")
+        self.assertFalse(cs5_rows[2]["ok"], cs5_rows[2])
+        self.assertEqual((cs5_rows[2]["passed"], cs5_rows[2]["failed"], cs5_rows[2]["errors"]),
+                         (0, 1, 0), cs5_rows[2])
+        # 2) Pytest source/definition order
+        self.assertFalse(cs5_rows[3]["ok"], cs5_rows[3])
+        self.assertEqual((cs5_rows[3]["passed"], cs5_rows[3]["failed"], cs5_rows[3]["errors"], cs5_rows[3]["skipped"]),
+                         (1, 1, 0, 0), cs5_rows[3])
+        self.assertIn("TestOrder.test_first", cs5_rows[3]["failures"][0]["name"])
+        self.assertTrue(cs5_rows[4]["ok"], cs5_rows[4])
+        self.assertEqual((cs5_rows[4]["passed"], cs5_rows[4]["failed"], cs5_rows[4]["errors"], cs5_rows[4]["skipped"]),
+                         (7, 0, 0, 0), cs5_rows[4])
+        # 3) Accurate passed count with multiple failing subTests
+        for idx in (5, 6):
+            self.assertFalse(cs5_rows[idx]["ok"], cs5_rows[idx])
+            self.assertEqual((cs5_rows[idx]["passed"], cs5_rows[idx]["failed"], cs5_rows[idx]["errors"], cs5_rows[idx]["skipped"]),
+                             (1, 2, 0, 0), cs5_rows[idx])
+            self.assertEqual(len(cs5_rows[idx]["failures"]), 2, cs5_rows[idx])
+            self.assertIn("(i=3)", cs5_rows[idx]["failures"][0]["name"])
+            self.assertIn("(i=4)", cs5_rows[idx]["failures"][1]["name"])
+        # 4) SkipTest in pytest xunit setup hooks
+        self.assertTrue(cs5_rows[7]["ok"], cs5_rows[7])
+        self.assertEqual((cs5_rows[7]["passed"], cs5_rows[7]["failed"], cs5_rows[7]["errors"], cs5_rows[7]["skipped"]),
+                         (0, 0, 0, 5), cs5_rows[7])
+        self.assertEqual(cs5_rows[7]["failures"], [])
+        self.assertNotIn("SHOULD_NOT_RUN", cs5_rows[7]["stdout"])
+        self.assertTrue(cs5_rows[8]["ok"], cs5_rows[8])
+        self.assertEqual((cs5_rows[8]["passed"], cs5_rows[8]["failed"], cs5_rows[8]["errors"], cs5_rows[8]["skipped"]),
+                         (1, 0, 0, 2), cs5_rows[8])
+        self.assertEqual(cs5_rows[8]["failures"], [])
+        self.assertTrue(cs5_rows[9]["ok"], cs5_rows[9])
+        self.assertEqual((cs5_rows[9]["passed"], cs5_rows[9]["failed"], cs5_rows[9]["errors"], cs5_rows[9]["skipped"]),
+                         (1, 0, 0, 1), cs5_rows[9])
+        self.assertEqual(cs5_rows[9]["failures"], [])
+        self.assertTrue(cs5_rows[10]["ok"], cs5_rows[10])
+        self.assertEqual((cs5_rows[10]["passed"], cs5_rows[10]["failed"], cs5_rows[10]["errors"], cs5_rows[10]["skipped"]),
+                         (1, 0, 0, 1), cs5_rows[10])
+        self.assertEqual(cs5_rows[10]["failures"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

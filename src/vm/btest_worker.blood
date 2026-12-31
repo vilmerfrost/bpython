@@ -46,6 +46,7 @@ _b_set = set
 _b_type = type
 _b_len = len
 _b_isinstance = isinstance
+_b_issubclass = issubclass
 _b_getattr = getattr
 _b_setattr = setattr
 _b_callable = callable
@@ -55,6 +56,7 @@ _b_func_type = types.FunctionType
 _b_method_type = types.MethodType
 _b_classmethod = classmethod
 _b_staticmethod = staticmethod
+_b_property = property
 _b_dict_pop = dict.pop
 _b_dict_clear = dict.clear
 _b_dict_update = dict.update
@@ -76,6 +78,7 @@ _b_linecache_cache = linecache.cache
 _b_unittest = unittest
 _b_test_loader_cls = unittest.TestLoader
 _b_test_case_cls = unittest.TestCase
+_b_skip_test_cls = unittest.SkipTest
 _b_base_test_suite_cls = unittest.suite.BaseTestSuite
 _b_test_suite_cls = unittest.TestSuite
 _b_test_result_cls = unittest.TestResult
@@ -90,6 +93,7 @@ _b_warnings_onceregistry = getattr(warnings, "onceregistry", None)
 _b_SystemExit = SystemExit
 _b_BaseException = BaseException
 _b_Exception = Exception
+_b_AssertionError = AssertionError
 _b_OSError = OSError
 _b_SENTINEL = object()
 _perf_counter = time.perf_counter
@@ -106,6 +110,7 @@ _boot_mod_dicts = {}
 _boot_mod_items = {}
 _boot_class_snaps = []
 _boot_func_snaps = []
+_boot_obj_dict_snaps = []
 _boot_copyreg_snaps = []
 _boot_linecache_snap = {}
 _boot_linecache_items = ()
@@ -119,9 +124,14 @@ class _BtestResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
         self.failure_items = []
+        self.failed_tests = _b_set()
+        self.errored_tests = _b_set()
+        self.skipped_tests = _b_set()
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
+        parent = _b_getattr(test, "test_case", test)
+        self.failed_tests.add(parent.id())
         self.failure_items.append({
             "name": test.id(),
             "traceback": self._exc_info_to_string(err, test),
@@ -129,14 +139,25 @@ class _BtestResult(unittest.TestResult):
 
     def addError(self, test, err):
         super().addError(test, err)
+        parent = _b_getattr(test, "test_case", test)
+        self.errored_tests.add(parent.id())
         self.failure_items.append({
             "name": test.id(),
             "traceback": self._exc_info_to_string(err, test),
         })
 
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        parent = _b_getattr(test, "test_case", test)
+        self.skipped_tests.add(parent.id())
+
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is not None:
+            if _b_issubclass(err[0], test.failureException):
+                self.failed_tests.add(test.id())
+            else:
+                self.errored_tests.add(test.id())
             self.failure_items.append({
                 "name": subtest.id(),
                 "traceback": self._exc_info_to_string(err, test),
@@ -144,10 +165,22 @@ class _BtestResult(unittest.TestResult):
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
+        parent = _b_getattr(test, "test_case", test)
+        self.failed_tests.add(parent.id())
         self.failure_items.append({
             "name": test.id(),
             "traceback": "AssertionError: Unexpected success\n",
         })
+
+    def counts(self):
+        failed = _b_len(self.failures) + _b_len(self.unexpectedSuccesses)
+        errors = _b_len(self.errors)
+        skipped = _b_len(self.skipped)
+        non_passed = _b_len(self.failed_tests | self.errored_tests | self.skipped_tests)
+        passed = self.testsRun - non_passed
+        if passed < 0:
+            passed = 0
+        return passed, failed, errors, skipped
 
 
 def _restore_mod_dict(md, saved, saved_items):
@@ -199,10 +232,8 @@ def _restore_class_attrs(cls, saved, saved_items):
                 pass
 
 
-def _restore_boot_objects():
-    for cls, saved, saved_items in _boot_class_snaps:
-        _restore_class_attrs(cls, saved, saved_items)
-    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items, orig_fd, orig_fd_items in _boot_func_snaps:
+def _restore_func_snaps(snaps):
+    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items, orig_fd, orig_fd_items, orig_fd_len in snaps:
         if fn.__code__ is not orig_code:
             fn.__code__ = orig_code
         if fn.__defaults__ is not orig_defaults:
@@ -217,8 +248,19 @@ def _restore_boot_objects():
             else:
                 _restore_mod_dict(cur_kw, orig_kw, orig_kw_items)
         cur_fd = fn.__dict__
-        if _b_len(cur_fd) != _b_len(orig_fd) or _b_len(orig_fd) != 0:
+        if _b_len(cur_fd) != orig_fd_len or orig_fd_len:
             _restore_mod_dict(cur_fd, orig_fd, orig_fd_items)
+
+
+def _restore_boot_objects():
+    for cls, saved, saved_items in _boot_class_snaps:
+        _restore_class_attrs(cls, saved, saved_items)
+    _restore_func_snaps(_boot_func_snaps)
+    for obj, orig_od, orig_od_items, orig_od_len in _boot_obj_dict_snaps:
+        cur_od = _b_getattr(obj, "__dict__", None)
+        if _b_isinstance(cur_od, _b_dict):
+            if _b_len(cur_od) != orig_od_len or orig_od_len:
+                _restore_mod_dict(cur_od, orig_od, orig_od_items)
     for tname, tbl, tsnap, titems in _boot_copyreg_snaps:
         if _b_getattr(_b_copyreg, tname, _b_SENTINEL) is not tbl:
             _b_setattr(_b_copyreg, tname, tbl)
@@ -352,28 +394,41 @@ def _run_unittest_module(mod, tests):
              loader.loadTestsFromNames(tests, mod))
     res = _BtestResult()
     suite.run(res)
-    failed = len(res.failures) + len(res.unexpectedSuccesses)
-    errors = len(res.errors)
-    skipped = len(res.skipped)
-    passed = res.testsRun - failed - errors - skipped
-    if passed < 0:
-        passed = 0
+    passed, failed, errors, skipped = res.counts()
     return passed, failed, errors, skipped, res.failure_items
+
+
+def _is_skip_exc(exc):
+    return _b_isinstance(exc, _b_skip_test_cls) or _b_type(exc).__name__ == "Skipped"
+
+
+def _collect_plain_class_methods(cls):
+    meth_names = []
+    seen = _b_set()
+    for base in cls.__mro__:
+        for name in _b_list(base.__dict__.keys()):
+            if name in seen:
+                continue
+            seen.add(name)
+            if not name.startswith("test_"):
+                continue
+            raw_attr = _b_getattr(cls, name, None)
+            if _b_callable(raw_attr):
+                meth_names.append(name)
+    return meth_names
 
 
 def _run_pytest_callable(fn, name, failures):
     try:
         fn()
         return 1, 0, 0, 0
-    except unittest.SkipTest:
-        return 0, 0, 0, 1
-    except BaseException as exc:
-        if type(exc).__name__ == "Skipped":
+    except _b_BaseException as exc:
+        if _is_skip_exc(exc):
             return 0, 0, 0, 1
-        if isinstance(exc, AssertionError):
-            failures.append({"name": name, "traceback": traceback.format_exc()})
+        if _b_isinstance(exc, _b_AssertionError):
+            failures.append({"name": name, "traceback": _safe_format_exc()})
             return 0, 1, 0, 0
-        failures.append({"name": name, "traceback": traceback.format_exc()})
+        failures.append({"name": name, "traceback": _safe_format_exc()})
         return 0, 0, 1, 0
 
 
@@ -411,164 +466,237 @@ def _run_pytest_module(mod, mod_name):
     skipped = 0
     failures = []
 
-    tc_classes = []
-    plain_classes = []
-    funcs = []
-    for attr_name, obj in list(mod.__dict__.items()):
-        if isinstance(obj, type) and getattr(obj, "__module__", None) == mod_name:
-            if issubclass(obj, unittest.TestCase) and obj is not unittest.TestCase:
-                tc_classes.append(obj)
+    items = []
+    for attr_name, obj in _b_list(mod.__dict__.items()):
+        if _b_isinstance(obj, _b_type) and _b_getattr(obj, "__module__", None) == mod_name:
+            if _b_issubclass(obj, _b_test_case_cls) and obj is not _b_test_case_cls:
+                if items and items[-1][0] == "tc":
+                    items[-1][2].append(obj)
+                else:
+                    items.append(("tc", attr_name, [obj], None))
             elif attr_name.startswith("Test"):
-                plain_classes.append((attr_name, obj))
-        elif attr_name.startswith("test_") and callable(obj):
-            if getattr(obj, "__module__", None) == mod_name:
-                funcs.append((attr_name, obj))
+                meth_names = _collect_plain_class_methods(obj)
+                if meth_names:
+                    items.append(("plain", attr_name, obj, meth_names))
+        elif attr_name.startswith("test_") and _b_callable(obj):
+            if _b_getattr(obj, "__module__", None) == mod_name:
+                items.append(("func", attr_name, obj, None))
 
-    setup_mod = getattr(mod, "setup_module", None)
-    teardown_mod = getattr(mod, "teardown_module", None)
-    if callable(setup_mod):
+    setup_mod = _b_getattr(mod, "setup_module", None)
+    teardown_mod = _b_getattr(mod, "teardown_module", None)
+    if _b_callable(setup_mod):
         try:
             _call_xunit_hook(setup_mod, mod)
-        except BaseException:
+        except _b_BaseException as exc:
+            if _is_skip_exc(exc):
+                loader = _active_test_loader()
+                for kind, _item_name, obj, extra in items:
+                    if kind == "func":
+                        skipped += 1
+                    elif kind == "plain":
+                        skipped += _b_len(extra)
+                    else:
+                        for tc_cls in obj:
+                            skipped += loader.loadTestsFromTestCase(tc_cls).countTestCases()
+                return passed, failed, errors, skipped, failures
             errors += 1
             failures.append({"name": f"{mod_name}.setup_module", "traceback": _safe_format_exc()})
             return passed, failed, errors, skipped, failures
 
+    setup_fn = _b_getattr(mod, "setup_function", None)
+    teardown_fn = _b_getattr(mod, "teardown_function", None)
     try:
-        if tc_classes:
-            loader = _active_test_loader()
-            suite = _b_test_suite_cls()
-            for cls in tc_classes:
-                suite.addTests(loader.loadTestsFromTestCase(cls))
-            res = _BtestResult()
-            suite.run(res)
-            f_cnt = len(res.failures) + len(res.unexpectedSuccesses)
-            e_cnt = len(res.errors)
-            s_cnt = len(res.skipped)
-            p_cnt = res.testsRun - f_cnt - e_cnt - s_cnt
-            if p_cnt < 0:
-                p_cnt = 0
-            passed += p_cnt
-            failed += f_cnt
-            errors += e_cnt
-            skipped += s_cnt
-            failures.extend(res.failure_items)
-
-        setup_fn = getattr(mod, "setup_function", None)
-        teardown_fn = getattr(mod, "teardown_function", None)
-        for fn_name, fn in funcs:
-            full_name = f"{mod_name}.{fn_name}"
-            sf_ok = False
-            try:
-                if callable(setup_fn):
-                    _call_xunit_hook(setup_fn, fn)
-                sf_ok = True
-                p, f, e, s = _run_pytest_callable(fn, full_name, failures)
-                passed += p
-                failed += f
-                errors += e
-                skipped += s
-            except BaseException:
-                errors += 1
-                failures.append({"name": full_name, "traceback": _safe_format_exc()})
-            finally:
-                if sf_ok and callable(teardown_fn):
-                    try:
-                        _call_xunit_hook(teardown_fn, fn)
-                    except BaseException:
-                        errors += 1
-                        failures.append({"name": full_name, "traceback": _safe_format_exc()})
-
-        for cls_name, cls in plain_classes:
-            setup_cls = getattr(cls, "setup_class", None)
-            teardown_cls = getattr(cls, "teardown_class", None)
-            if callable(setup_cls):
+        for kind, item_name, obj, extra in items:
+            if kind == "tc":
+                loader = _active_test_loader()
+                suite = _b_test_suite_cls()
+                for tc_cls in obj:
+                    suite.addTests(loader.loadTestsFromTestCase(tc_cls))
+                res = _BtestResult()
+                suite.run(res)
+                p_cnt, f_cnt, e_cnt, s_cnt = res.counts()
+                passed += p_cnt
+                failed += f_cnt
+                errors += e_cnt
+                skipped += s_cnt
+                failures.extend(res.failure_items)
+            elif kind == "func":
+                full_name = f"{mod_name}.{item_name}"
+                sf_ok = False
                 try:
-                    _call_xunit_hook(setup_cls, cls)
-                except BaseException:
-                    errors += 1
-                    failures.append({"name": f"{mod_name}.{cls_name}", "traceback": _safe_format_exc()})
-                    continue
-            try:
-                for meth_name in dir(cls):
-                    if not meth_name.startswith("test_"):
-                        continue
-                    raw_attr = getattr(cls, meth_name, None)
-                    if not callable(raw_attr):
-                        continue
-                    full_name = f"{mod_name}.{cls_name}.{meth_name}"
-                    try:
-                        inst = cls()
-                    except BaseException:
+                    if _b_callable(setup_fn):
+                        _call_xunit_hook(setup_fn, obj)
+                    sf_ok = True
+                    p, f, e, s = _run_pytest_callable(obj, full_name, failures)
+                    passed += p
+                    failed += f
+                    errors += e
+                    skipped += s
+                except _b_BaseException as exc:
+                    if _is_skip_exc(exc):
+                        skipped += 1
+                    else:
                         errors += 1
                         failures.append({"name": full_name, "traceback": _safe_format_exc()})
-                        continue
-                    sm = getattr(inst, "setup_method", None)
-                    tm = getattr(inst, "teardown_method", None)
-                    bound = getattr(inst, meth_name)
-                    sm_ok = False
+                finally:
+                    if sf_ok and _b_callable(teardown_fn):
+                        try:
+                            _call_xunit_hook(teardown_fn, obj)
+                        except _b_BaseException:
+                            errors += 1
+                            failures.append({"name": full_name, "traceback": _safe_format_exc()})
+            else:
+                cls_name = item_name
+                cls = obj
+                meth_names = extra
+                setup_cls = _b_getattr(cls, "setup_class", None)
+                teardown_cls = _b_getattr(cls, "teardown_class", None)
+                if _b_callable(setup_cls):
                     try:
-                        if callable(sm):
-                            _call_xunit_hook(sm, bound)
-                        sm_ok = True
-                        p, f, e, s = _run_pytest_callable(bound, full_name, failures)
-                        passed += p
-                        failed += f
-                        errors += e
-                        skipped += s
-                    except BaseException:
-                        errors += 1
-                        failures.append({"name": full_name, "traceback": _safe_format_exc()})
-                    finally:
-                        if sm_ok and callable(tm):
-                            try:
-                                _call_xunit_hook(tm, bound)
-                            except BaseException:
-                                errors += 1
-                                failures.append({"name": full_name, "traceback": _safe_format_exc()})
-            finally:
-                if callable(teardown_cls):
-                    try:
-                        _call_xunit_hook(teardown_cls, cls)
-                    except BaseException:
+                        _call_xunit_hook(setup_cls, cls)
+                    except _b_BaseException as exc:
+                        if _is_skip_exc(exc):
+                            skipped += _b_len(meth_names)
+                            continue
                         errors += 1
                         failures.append({"name": f"{mod_name}.{cls_name}", "traceback": _safe_format_exc()})
+                        continue
+                try:
+                    for meth_name in meth_names:
+                        full_name = f"{mod_name}.{cls_name}.{meth_name}"
+                        try:
+                            inst = cls()
+                        except _b_BaseException:
+                            errors += 1
+                            failures.append({"name": full_name, "traceback": _safe_format_exc()})
+                            continue
+                        sm = _b_getattr(inst, "setup_method", None)
+                        tm = _b_getattr(inst, "teardown_method", None)
+                        bound = _b_getattr(inst, meth_name)
+                        sm_ok = False
+                        try:
+                            if _b_callable(sm):
+                                _call_xunit_hook(sm, bound)
+                            sm_ok = True
+                            p, f, e, s = _run_pytest_callable(bound, full_name, failures)
+                            passed += p
+                            failed += f
+                            errors += e
+                            skipped += s
+                        except _b_BaseException as exc:
+                            if _is_skip_exc(exc):
+                                skipped += 1
+                            else:
+                                errors += 1
+                                failures.append({"name": full_name, "traceback": _safe_format_exc()})
+                        finally:
+                            if sm_ok and _b_callable(tm):
+                                try:
+                                    _call_xunit_hook(tm, bound)
+                                except _b_BaseException:
+                                    errors += 1
+                                    failures.append({"name": full_name, "traceback": _safe_format_exc()})
+                finally:
+                    if _b_callable(teardown_cls):
+                        try:
+                            _call_xunit_hook(teardown_cls, cls)
+                        except _b_BaseException:
+                            errors += 1
+                            failures.append({"name": f"{mod_name}.{cls_name}", "traceback": _safe_format_exc()})
     finally:
-        if callable(teardown_mod):
+        if _b_callable(teardown_mod):
             try:
                 _call_xunit_hook(teardown_mod, mod)
-            except BaseException:
+            except _b_BaseException:
                 errors += 1
                 failures.append({"name": f"{mod_name}.teardown_module", "traceback": _safe_format_exc()})
 
     return passed, failed, errors, skipped, failures
 
 
+def _collect_func_snap(fn, seen_funcs, out_funcs):
+    if not _b_isinstance(fn, _b_func_type):
+        return
+    fid = _b_id(fn)
+    if fid in seen_funcs:
+        return
+    seen_funcs.add(fid)
+    kw = fn.__kwdefaults__
+    kw_snap = _b_dict(kw) if _b_isinstance(kw, _b_dict) else None
+    kw_items = _b_tuple(kw_snap.items()) if kw_snap is not None else None
+    fd = fn.__dict__
+    fd_snap = _b_dict(fd) if _b_isinstance(fd, _b_dict) else {}
+    fd_items = _b_tuple(fd_snap.items())
+    out_funcs.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items, fd_snap, fd_items, _b_len(fd_snap)))
+    wrapped = _b_getattr(fn, "__wrapped__", None)
+    if _b_isinstance(wrapped, _b_func_type):
+        _collect_func_snap(wrapped, seen_funcs, out_funcs)
+
+
+def _collect_class_funcs(cls, seen_classes, seen_funcs, out_funcs):
+    cid = _b_id(cls)
+    if cid in seen_classes:
+        return
+    seen_classes.add(cid)
+    try:
+        cd = cls.__dict__
+    except _b_Exception:
+        return
+    for v in cd.values():
+        if _b_isinstance(v, _b_func_type):
+            _collect_func_snap(v, seen_funcs, out_funcs)
+        elif _b_isinstance(v, (_b_classmethod, _b_staticmethod)):
+            _collect_func_snap(v.__func__, seen_funcs, out_funcs)
+        elif _b_isinstance(v, _b_property):
+            _collect_func_snap(v.fget, seen_funcs, out_funcs)
+            _collect_func_snap(v.fset, seen_funcs, out_funcs)
+            _collect_func_snap(v.fdel, seen_funcs, out_funcs)
+        elif _b_isinstance(v, _b_type):
+            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs)
+        else:
+            wrapped = _b_getattr(v, "__wrapped__", None)
+            if _b_isinstance(wrapped, _b_func_type):
+                _collect_func_snap(wrapped, seen_funcs, out_funcs)
+
+
+def _collect_module_funcs(md, seen_classes, seen_funcs, out_funcs, out_obj_dicts=None, seen_objs=None):
+    for v in md.values():
+        if _b_isinstance(v, _b_func_type):
+            _collect_func_snap(v, seen_funcs, out_funcs)
+        elif _b_isinstance(v, _b_method_type):
+            _collect_func_snap(v.__func__, seen_funcs, out_funcs)
+        elif _b_isinstance(v, _b_type):
+            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs)
+        else:
+            wrapped = _b_getattr(v, "__wrapped__", None)
+            if _b_isinstance(wrapped, _b_func_type):
+                _collect_func_snap(wrapped, seen_funcs, out_funcs)
+            if out_obj_dicts is not None and _b_type(v).__name__ == "_lru_cache_wrapper":
+                oid = _b_id(v)
+                if oid not in seen_objs:
+                    seen_objs.add(oid)
+                    od = _b_getattr(v, "__dict__", None)
+                    if _b_isinstance(od, _b_dict):
+                        osnap = _b_dict(od)
+                        out_obj_dicts.append((v, osnap, _b_tuple(osnap.items()), _b_len(osnap)))
+
+
 def _init_boot_snapshot():
     global _boot_linecache_items, _boot_json_enc_items, _boot_json_dec_items
     _boot_class_snaps.clear()
     _boot_func_snaps.clear()
+    _boot_obj_dict_snaps.clear()
     _boot_copyreg_snaps.clear()
+    seen_classes = _b_set()
     seen_funcs = _b_set()
+    seen_objs = _b_set()
     for cls in (_b_test_loader_cls, _b_test_case_cls, _b_base_test_suite_cls,
                 _b_test_suite_cls, _b_test_result_cls, _b_test_runner_cls,
                 _b_test_text_result_cls, _BtestResult,
                 _b_json_encoder_cls, _b_json_decoder_cls):
         csnap = _b_dict(cls.__dict__)
         _boot_class_snaps.append((cls, csnap, _b_tuple(csnap.items())))
-        for v in csnap.values():
-            fn = v.__func__ if _b_isinstance(v, (_b_classmethod, _b_staticmethod)) else v
-            if _b_isinstance(fn, _b_func_type):
-                fid = _b_id(fn)
-                if fid not in seen_funcs:
-                    seen_funcs.add(fid)
-                    kw = fn.__kwdefaults__
-                    kw_snap = _b_dict(kw) if _b_isinstance(kw, _b_dict) else None
-                    kw_items = _b_tuple(kw_snap.items()) if kw_snap is not None else None
-                    fd = fn.__dict__
-                    fd_snap = _b_dict(fd) if _b_isinstance(fd, _b_dict) else {}
-                    fd_items = _b_tuple(fd_snap.items())
-                    _boot_func_snaps.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items, fd_snap, fd_items))
+        _collect_class_funcs(cls, seen_classes, seen_funcs, _boot_func_snaps)
     for tname in ("dispatch_table", "_extension_registry", "_inverted_registry", "_extension_cache"):
         tbl = _b_getattr(_b_copyreg, tname, None)
         if _b_isinstance(tbl, _b_dict):
@@ -596,6 +724,9 @@ def _init_boot_snapshot():
             snap = _b_dict(md)
             _boot_mod_dicts[name] = snap
             _boot_mod_items[name] = _b_tuple(snap.items())
+            if name != "__main__":
+                _collect_module_funcs(snap, seen_classes, seen_funcs, _boot_func_snaps,
+                                      _boot_obj_dict_snaps, seen_objs)
 
 
 def _safe_format_exc():
@@ -630,6 +761,7 @@ def _handle_request(req, seq):
                     if _b_isinstance(_b_warnings_onceregistry, _b_dict) else None)
     pre_modules = _b_dict(_b_sys_modules)
     extra_mod_dicts = {}
+    extra_func_snaps = None
     for name, m in pre_modules.items():
         if m is None:
             continue
@@ -639,6 +771,13 @@ def _handle_request(req, seq):
         if _b_isinstance(md, _b_dict):
             snap = _b_dict(md)
             extra_mod_dicts[name] = (snap, _b_tuple(snap.items()))
+    if extra_mod_dicts:
+        extra_func_snaps = []
+        _ec = _b_set()
+        _ef = _b_set()
+        for name, (snap, _items) in extra_mod_dicts.items():
+            if name != "__main__":
+                _collect_module_funcs(snap, _ec, _ef, extra_func_snaps)
 
     cap_out = io.StringIO()
     cap_err = io.StringIO()
@@ -783,6 +922,8 @@ def _handle_request(req, seq):
             _b_sys.stdout = cap_out
             _b_sys.stderr = cap_err
             _restore_boot_objects()
+            if extra_func_snaps:
+                _restore_func_snaps(extra_func_snaps)
             if filepath:
                 _safe_linecache_pop(filepath)
         finally:
