@@ -124,14 +124,35 @@ class _BtestResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
         self.failure_items = []
+        self._exec_seq = 0
+        self._cur_exec_id = None
+        self._cur_test = None
         self.failed_tests = _b_set()
         self.errored_tests = _b_set()
         self.skipped_tests = _b_set()
 
+    def startTest(self, test):
+        super().startTest(test)
+        self._exec_seq += 1
+        self._cur_exec_id = self._exec_seq
+        self._cur_test = test
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self._cur_exec_id = None
+        self._cur_test = None
+
+    def _exec_key(self, test):
+        parent = _b_getattr(test, "test_case", test)
+        if self._cur_exec_id is not None and parent is self._cur_test:
+            return self._cur_exec_id
+        return None
+
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        parent = _b_getattr(test, "test_case", test)
-        self.failed_tests.add(parent.id())
+        key = self._exec_key(test)
+        if key is not None:
+            self.failed_tests.add(key)
         self.failure_items.append({
             "name": test.id(),
             "traceback": self._exc_info_to_string(err, test),
@@ -139,8 +160,9 @@ class _BtestResult(unittest.TestResult):
 
     def addError(self, test, err):
         super().addError(test, err)
-        parent = _b_getattr(test, "test_case", test)
-        self.errored_tests.add(parent.id())
+        key = self._exec_key(test)
+        if key is not None:
+            self.errored_tests.add(key)
         self.failure_items.append({
             "name": test.id(),
             "traceback": self._exc_info_to_string(err, test),
@@ -148,16 +170,19 @@ class _BtestResult(unittest.TestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        parent = _b_getattr(test, "test_case", test)
-        self.skipped_tests.add(parent.id())
+        key = self._exec_key(test)
+        if key is not None:
+            self.skipped_tests.add(key)
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is not None:
-            if _b_issubclass(err[0], test.failureException):
-                self.failed_tests.add(test.id())
-            else:
-                self.errored_tests.add(test.id())
+            key = self._exec_key(test)
+            if key is not None:
+                if _b_issubclass(err[0], test.failureException):
+                    self.failed_tests.add(key)
+                else:
+                    self.errored_tests.add(key)
             self.failure_items.append({
                 "name": subtest.id(),
                 "traceback": self._exc_info_to_string(err, test),
@@ -165,8 +190,9 @@ class _BtestResult(unittest.TestResult):
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
-        parent = _b_getattr(test, "test_case", test)
-        self.failed_tests.add(parent.id())
+        key = self._exec_key(test)
+        if key is not None:
+            self.failed_tests.add(key)
         self.failure_items.append({
             "name": test.id(),
             "traceback": "AssertionError: Unexpected success\n",
@@ -399,13 +425,26 @@ def _run_unittest_module(mod, tests):
 
 
 def _is_skip_exc(exc):
-    return _b_isinstance(exc, _b_skip_test_cls) or _b_type(exc).__name__ == "Skipped"
+    if _b_isinstance(exc, _b_skip_test_cls):
+        return True
+    po = _b_sys_modules.get("_pytest.outcomes")
+    if po is not None:
+        ps = _b_getattr(po, "Skipped", None)
+        if _b_isinstance(ps, _b_type) and _b_isinstance(exc, ps):
+            return True
+    et = _b_type(exc)
+    if et.__name__ == "Skipped":
+        em = _b_getattr(et, "__module__", "")
+        if _b_isinstance(em, _b_str) and em.startswith("_pytest"):
+            return True
+    return False
 
 
 def _collect_plain_class_methods(cls):
-    meth_names = []
+    groups = []
     seen = _b_set()
     for base in cls.__mro__:
+        names = []
         for name in _b_list(base.__dict__.keys()):
             if name in seen:
                 continue
@@ -414,7 +453,12 @@ def _collect_plain_class_methods(cls):
                 continue
             raw_attr = _b_getattr(cls, name, None)
             if _b_callable(raw_attr):
-                meth_names.append(name)
+                names.append(name)
+        if names:
+            groups.append(names)
+    meth_names = []
+    for names in groups[::-1]:
+        meth_names.extend(names)
     return meth_names
 
 

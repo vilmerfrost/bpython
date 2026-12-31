@@ -596,11 +596,15 @@ class Runtime(unittest.TestCase):
             "class Base:\n"
             "    def test_base_z(self):\n"
             "        order.append('base_z')\n"
+            "    def test_over(self):\n"
+            "        order.append('base_over')\n"
             "    def test_base_a(self):\n"
             "        order.append('base_a')\n"
             "class TestMethods(Base):\n"
             "    def test_z(self):\n"
             "        order.append('z')\n"
+            "    def test_over(self):\n"
+            "        order.append('child_over')\n"
             "    def test_a(self):\n"
             "        order.append('a')\n"
             "def test_mid():\n"
@@ -609,7 +613,7 @@ class Runtime(unittest.TestCase):
             "    def test_b(self):\n"
             "        order.append('b')\n"
             "    def test_check(self):\n"
-            "        assert order == ['z', 'a', 'base_z', 'base_a', 'mid', 'b'], order\n"
+            "        assert order == ['base_z', 'base_a', 'z', 'child_over', 'a', 'mid', 'b'], order\n"
         )
 
         # 3) Multiple failing subTests in one test must not subtract from passing sibling test
@@ -720,7 +724,7 @@ class Runtime(unittest.TestCase):
         self.assertIn("TestOrder.test_first", cs5_rows[3]["failures"][0]["name"])
         self.assertTrue(cs5_rows[4]["ok"], cs5_rows[4])
         self.assertEqual((cs5_rows[4]["passed"], cs5_rows[4]["failed"], cs5_rows[4]["errors"], cs5_rows[4]["skipped"]),
-                         (7, 0, 0, 0), cs5_rows[4])
+                         (8, 0, 0, 0), cs5_rows[4])
         # 3) Accurate passed count with multiple failing subTests
         for idx in (5, 6):
             self.assertFalse(cs5_rows[idx]["ok"], cs5_rows[idx])
@@ -747,6 +751,60 @@ class Runtime(unittest.TestCase):
         self.assertEqual((cs5_rows[10]["passed"], cs5_rows[10]["failed"], cs5_rows[10]["errors"], cs5_rows[10]["skipped"]),
                          (1, 0, 0, 1), cs5_rows[10])
         self.assertEqual(cs5_rows[10]["failures"], [])
+
+        # QA parity fixes:
+        # 1) Inherited pytest methods run base-first (matching stock pytest 9.0.3)
+        test_inherit = self.root / "test_inherit.py"
+        test_inherit.write_text(
+            "state = []\n"
+            "class Base:\n"
+            "    def test_base(self):\n"
+            "        assert state == [1]\n"
+            "class TestChild(Base):\n"
+            "    def test_child(self):\n"
+            "        state.append(1)\n"
+        )
+        # 2) User-defined class Skipped(Exception) must error, not skip
+        test_named = self.root / "test_named.py"
+        test_named.write_text(
+            "class Skipped(Exception):\n"
+            "    pass\n"
+            "def setup_function():\n"
+            "    raise Skipped('ordinary error')\n"
+            "def test_one():\n"
+            "    assert False\n"
+        )
+        # 3) Repeated unittest method executions must not deduplicate passed count
+        test_twice = self.root / "test_twice.py"
+        test_twice.write_text(
+            "import unittest\n"
+            "class TestDup(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        self.fail('dup fail')\n"
+        )
+        qa_reqs = [
+            {"mode": "pytest", "file": str(test_inherit)},
+            {"mode": "pytest", "file": str(test_named)},
+            {"mode": "unittest", "file": str(test_twice),
+             "tests": ["TestDup.test_a", "TestDup.test_a"]},
+        ]
+        qa_data = "".join(json.dumps(r) + "\n" for r in qa_reqs)
+        qa_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=qa_data).splitlines()]
+        self.assertEqual(len(qa_rows), len(qa_reqs))
+        self.assertFalse(qa_rows[0]["ok"], qa_rows[0])
+        self.assertEqual((qa_rows[0]["passed"], qa_rows[0]["failed"], qa_rows[0]["errors"], qa_rows[0]["skipped"]),
+                         (1, 1, 0, 0), qa_rows[0])
+        self.assertEqual(len(qa_rows[0]["failures"]), 1, qa_rows[0])
+        self.assertIn("TestChild.test_base", qa_rows[0]["failures"][0]["name"])
+        self.assertFalse(qa_rows[1]["ok"], qa_rows[1])
+        self.assertEqual((qa_rows[1]["passed"], qa_rows[1]["failed"], qa_rows[1]["errors"], qa_rows[1]["skipped"]),
+                         (0, 0, 1, 0), qa_rows[1])
+        self.assertEqual(len(qa_rows[1]["failures"]), 1, qa_rows[1])
+        self.assertIn("ordinary error", qa_rows[1]["failures"][0]["traceback"])
+        self.assertFalse(qa_rows[2]["ok"], qa_rows[2])
+        self.assertEqual((qa_rows[2]["passed"], qa_rows[2]["failed"], qa_rows[2]["errors"], qa_rows[2]["skipped"]),
+                         (0, 2, 0, 0), qa_rows[2])
+        self.assertEqual(len(qa_rows[2]["failures"]), 2, qa_rows[2])
 
 
 if __name__ == "__main__":
