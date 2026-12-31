@@ -2,5 +2,5 @@
 namespace bpython
 
 pub const BPYC_COMPILER_HASH: u64 = 0xbc4e3be83771157fu64
-pub const BUILD_COMMIT: str = "7a0b57f82233"
-pub const SYS_VERSION: str = "3.12.12 (bpython 7a0b57f82233) [Blood 0.0.28]"
+pub const BUILD_COMMIT: str = "c7cf50bdb276"
+pub const SYS_VERSION: str = "3.12.12 (bpython c7cf50bdb276) [Blood 0.0.28]"
