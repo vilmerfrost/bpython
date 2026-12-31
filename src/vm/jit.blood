@@ -895,7 +895,8 @@ priv fn jit_check_builtin_range(w: World, mut t: Thread, ev: Eval) -> bool
 
 priv fn jit_snapshot_vars(w: World, ev: Eval, vars: [JitVarSpec],
     mut regs: [i64; 12], mut slot_addrs: [u64; 12], mut slot_dicts: [u64; 12],
-    mut slot_vers: [u64; 12]) -> bool {
+    mut slot_vers: [u64; 12], mut may_del_bail: bool) -> bool {
+    may_del_bail = false
     for k in 0..vars.len() {
         let vs = vars[k]
         if vs.kind == JIT_VK_TEMP {
@@ -905,6 +906,10 @@ priv fn jit_snapshot_vars(w: World, ev: Eval, vars: [JitVarSpec],
         if vs.kind == JIT_VK_FAST {
             let v = ldv(w, ev.lp + vs.slot)
             if !vs.read_before_write {
+                if val_may_del_on_overwrite(w, v) {
+                    may_del_bail = true
+                    return false
+                }
                 regs[k] = 0
             } else {
                 let vt = jit_val_type(w, v)
@@ -928,6 +933,10 @@ priv fn jit_snapshot_vars(w: World, ev: Eval, vars: [JitVarSpec],
                     if vt != vs.vtype { return false }
                     regs[k] = jit_val_bits(w, v, vt)
                 } else {
+                    if val_may_del_on_overwrite(w, v) {
+                        may_del_bail = true
+                        return false
+                    }
                     regs[k] = 0
                 }
                 slot_addrs[k] = addr
@@ -1064,12 +1073,15 @@ pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
+    let may_del_bail = false
     if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers) {
-        let zd = t.jit_cache[idx].zero_deopts + 1u32
-        t.jit_cache[idx].zero_deopts = zd
-        if zd >= 2u32 {
-            let _ = mem_or(w, it.bits + OB_SHARED, OBF_ITER_NO_JIT)
+        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
+        if !may_del_bail {
+            let zd = t.jit_cache[idx].zero_deopts + 1u32
+            t.jit_cache[idx].zero_deopts = zd
+            if zd >= 2u32 {
+                let _ = mem_or(w, it.bits + OB_SHARED, OBF_ITER_NO_JIT)
+            }
         }
         return false
     }
@@ -1218,8 +1230,9 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
+    let may_del_bail = false
     if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers) {
+        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
         return false
     }
 
@@ -1445,12 +1458,15 @@ pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
+    let may_del_bail = false
     if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers) {
-        let zd = t.jit_cache[idx].zero_deopts + 1u32
-        t.jit_cache[idx].zero_deopts = zd
-        if zd >= 2u32 {
-            let _ = mem_or(w, it.bits + OB_SHARED, OBF_ITER_NO_JIT)
+        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
+        if !may_del_bail {
+            let zd = t.jit_cache[idx].zero_deopts + 1u32
+            t.jit_cache[idx].zero_deopts = zd
+            if zd >= 2u32 {
+                let _ = mem_or(w, it.bits + OB_SHARED, OBF_ITER_NO_JIT)
+            }
         }
         return false
     }

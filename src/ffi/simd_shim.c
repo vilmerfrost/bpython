@@ -723,83 +723,89 @@ int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
     size_t count = 0;
 
 #if defined(BP_SIMD_NEON)
-    const uint8x16_t vanchor = vdupq_n_u8(anchor_b);
-    size_t scan = pos + anc;
-    size_t simd_end = (lim > tail_after_anc + 16u) ? (lim - tail_after_anc - 16u) : 0u;
-    while (scan <= simd_end && pos + plen <= lim) {
-        if (scan < pos + anc) scan = pos + anc;
-        if (scan > simd_end) break;
-        uint8x16_t v = vld1q_u8(src + scan);
-        uint8x16_t eq = vceqq_u8(v, vanchor);
-        uint8x8_t res = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
-        uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(res), 0)
-            & 0x8888888888888888ULL;
-        while (bits != 0ULL) {
-            size_t lane = (size_t)(__builtin_ctzll(bits) >> 2);
-            bits &= bits - 1ULL;
-            size_t cand = scan + lane - anc;
-            if (cand < pos) continue;
-            if (bp_pfx_match(src, cand, pfx, plen)) {
-                size_t gs = cand + plen;
-                size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
-                size_t ge = gs;
-                if (mode == 0) {
-                    while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
-                } else {
-                    while (ge < glim && lut[src[ge]]) ge++;
-                }
-                if ((uint64_t)(ge - gs) >= minc) {
-                    if ((count + 1u) * 2u > span_cap) return -2;
-                    out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
-                    out_spans[count * 2u + 1u] = (uint64_t)ge;
-                    count++;
-                    pos = ge;
-                    if (pos + anc >= scan + 16u) break;
+    if (tail_after_anc <= lim && lim - tail_after_anc >= 16u) {
+        const uint8x16_t vanchor = vdupq_n_u8(anchor_b);
+        size_t scan = pos + anc;
+        size_t simd_end = lim - tail_after_anc - 16u;
+        while (scan <= simd_end && plen <= lim && pos <= lim - plen) {
+            if (scan < pos + anc) scan = pos + anc;
+            if (scan > simd_end) break;
+            uint8x16_t v = vld1q_u8(src + scan);
+            uint8x16_t eq = vceqq_u8(v, vanchor);
+            uint8x8_t res = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(res), 0)
+                & 0x8888888888888888ULL;
+            while (bits != 0ULL) {
+                size_t lane = (size_t)(__builtin_ctzll(bits) >> 2);
+                bits &= bits - 1ULL;
+                size_t cand = scan + lane - anc;
+                if (cand < pos || cand + plen > lim) continue;
+                if (bp_pfx_match(src, cand, pfx, plen)) {
+                    size_t gs = cand + plen;
+                    if (gs > lim) continue;
+                    size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
+                    size_t ge = gs;
+                    if (mode == 0) {
+                        while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
+                    } else {
+                        while (ge < glim && lut[src[ge]]) ge++;
+                    }
+                    if ((uint64_t)(ge - gs) >= minc) {
+                        if ((count + 1u) * 2u > span_cap) return -2;
+                        out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
+                        out_spans[count * 2u + 1u] = (uint64_t)ge;
+                        count++;
+                        pos = ge;
+                        if (pos + anc >= scan + 16u) break;
+                    }
                 }
             }
+            scan += 16u;
+            if (pos + anc > scan) scan = pos + anc;
         }
-        scan += 16u;
-        if (pos + anc > scan) scan = pos + anc;
     }
 #elif defined(BP_SIMD_SSE2)
-    const __m128i vanchor = _mm_set1_epi8((char)anchor_b);
-    size_t scan = pos + anc;
-    size_t simd_end = (lim > tail_after_anc + 16u) ? (lim - tail_after_anc - 16u) : 0u;
-    while (scan <= simd_end && pos + plen <= lim) {
-        if (scan < pos + anc) scan = pos + anc;
-        if (scan > simd_end) break;
-        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(src + scan));
-        unsigned int bits = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vanchor));
-        while (bits != 0U) {
-            size_t lane = (size_t)__builtin_ctz(bits);
-            bits &= bits - 1U;
-            size_t cand = scan + lane - anc;
-            if (cand < pos) continue;
-            if (bp_pfx_match(src, cand, pfx, plen)) {
-                size_t gs = cand + plen;
-                size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
-                size_t ge = gs;
-                if (mode == 0) {
-                    while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
-                } else {
-                    while (ge < glim && lut[src[ge]]) ge++;
-                }
-                if ((uint64_t)(ge - gs) >= minc) {
-                    if ((count + 1u) * 2u > span_cap) return -2;
-                    out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
-                    out_spans[count * 2u + 1u] = (uint64_t)ge;
-                    count++;
-                    pos = ge;
-                    if (pos + anc >= scan + 16u) break;
+    if (tail_after_anc <= lim && lim - tail_after_anc >= 16u) {
+        const __m128i vanchor = _mm_set1_epi8((char)anchor_b);
+        size_t scan = pos + anc;
+        size_t simd_end = lim - tail_after_anc - 16u;
+        while (scan <= simd_end && plen <= lim && pos <= lim - plen) {
+            if (scan < pos + anc) scan = pos + anc;
+            if (scan > simd_end) break;
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(src + scan));
+            unsigned int bits = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vanchor));
+            while (bits != 0U) {
+                size_t lane = (size_t)__builtin_ctz(bits);
+                bits &= bits - 1U;
+                size_t cand = scan + lane - anc;
+                if (cand < pos || cand + plen > lim) continue;
+                if (bp_pfx_match(src, cand, pfx, plen)) {
+                    size_t gs = cand + plen;
+                    if (gs > lim) continue;
+                    size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
+                    size_t ge = gs;
+                    if (mode == 0) {
+                        while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
+                    } else {
+                        while (ge < glim && lut[src[ge]]) ge++;
+                    }
+                    if ((uint64_t)(ge - gs) >= minc) {
+                        if ((count + 1u) * 2u > span_cap) return -2;
+                        out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
+                        out_spans[count * 2u + 1u] = (uint64_t)ge;
+                        count++;
+                        pos = ge;
+                        if (pos + anc >= scan + 16u) break;
+                    }
                 }
             }
+            scan += 16u;
+            if (pos + anc > scan) scan = pos + anc;
         }
-        scan += 16u;
-        if (pos + anc > scan) scan = pos + anc;
     }
 #endif
 
-    while (pos + plen <= lim) {
+    while (plen <= lim && pos <= lim - plen) {
         size_t search_start = pos + anc;
         size_t search_end = lim - tail_after_anc;
         if (search_start >= search_end) break;
@@ -807,8 +813,10 @@ int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
             (int)anchor_b, search_end - search_start);
         if (hit == NULL) break;
         size_t cand = (size_t)(hit - src) - anc;
+        if (cand + plen > lim) break;
         if (bp_pfx_match(src, cand, pfx, plen)) {
             size_t gs = cand + plen;
+            if (gs > lim) break;
             size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
             size_t ge = gs;
             if (mode == 0) {

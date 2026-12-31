@@ -723,3 +723,203 @@ ok = 1
         assert spans[6] == 45 && spans[7] == 47
     }
 }
+
+test "round5 qa-fix: F1 regex prefix bounds, F2 last_k owned ref, F3 threaded __del__, F4 pre-loop __del__" {
+    provide { Sys } {
+        // F1: Direct NEON/SSE2 SIMD prefix scanner bounds check when lim <= tail + 16
+        let pfx_s = "Zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let pfx: [u8] = pfx_s
+        let text_s = "bbbbbbbbbbZaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa123cccccccccccccccccccccccccccccc"
+        let text: [u8] = text_s
+        let short_s = "bbbbbbbbbbZaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let short_b: [u8] = short_s
+        let spans: Vec<u64> = Vec.filled(16, 0u64)
+        // Full text matches '123' at [70, 73)
+        assert FcntlHost.sre_findall_prefix_u8(text, 0, text.len(), pfx, 0, 0i32, 1, 100, 1i32, mut spans) == 1
+        assert spans[0] == 70 && spans[1] == 73
+        // Slice end=64 (lim <= tail + 16): must NOT underflow or read past end
+        assert FcntlHost.sre_findall_prefix_u8(text, 0, 64, pfx, 0, 0i32, 1, 100, 1i32, mut spans) == 0
+        // Truncated 64-byte subject: must NOT read past buffer end
+        assert FcntlHost.sre_findall_prefix_u8(short_b, 0, short_b.len(), pfx, 0, 0i32, 1, 100, 1i32, mut spans) == 0
+        // Exact SIMD boundary lim == tail + 16 (75) and lim == tail + 15 (74)
+        assert FcntlHost.sre_findall_prefix_u8(text, 0, 75, pfx, 0, 0i32, 1, 100, 1i32, mut spans) == 1
+        assert spans[0] == 70 && spans[1] == 73
+        assert FcntlHost.sre_findall_prefix_u8(text, 0, 74, pfx, 0, 0i32, 1, 100, 1i32, mut spans) == 1
+        assert spans[0] == 70 && spans[1] == 73
+
+        // F2 + F3 + F4 in Python VM
+        let src = r#"
+class D:
+    def __init__(self, cb):
+        self.cb = cb
+    def __del__(self):
+        self.cb()
+
+# F2a: __del__ replaces L[-1] while jit_run_dict_list_store holds last_k
+def test_f2_replace_last():
+    L = [f"key-number-{i}-long-enough" for i in range(600)]
+    d = {L[-1]: D(lambda: (L.__setitem__(-1, "REPLACED"), [f"junk-{j}-filler-bytes" for j in range(60)]))}
+    for k in L:
+        d[k] = 1
+    _spray = [f"XXXX-{j}-reuse-memory-block" for j in range(300)]
+    assert k == "key-number-599-long-enough", f"got {k!r}"
+    assert len(d) == 600
+
+test_f2_replace_last()
+
+# F2b: __del__ replaces L[:] in place (same length) and with different length
+def test_f2_slice_replace():
+    L1 = [f"same-len-{i}-payload" for i in range(350)]
+    d1 = {L1[100]: D(lambda: L1.__setitem__(slice(None), [f"new-item-{i}-payload" for i in range(350)]))}
+    for k in L1:
+        d1[k] = 2
+    assert k == "new-item-349-payload"
+    assert d1["new-item-349-payload"] == 2
+    L2 = [f"shrink-{i}-payload" for i in range(350)]
+    d2 = {L2[100]: D(lambda: L2.__setitem__(slice(None), [f"short-{i}" for i in range(50)]))}
+    for k in L2:
+        d2[k] = 3
+    assert k == "shrink-100-payload"
+    assert len(d2) == 101
+
+test_f2_slice_replace()
+
+# F3: __del__ spawns a thread mutating d during dict list store and range store
+import _thread
+def test_f3_threaded():
+    lock = _thread.allocate_lock()
+    done = _thread.allocate_lock()
+    done.acquire()
+    d = {}
+    L = [f"q{i}" for i in range(2000)]
+    def worker():
+        for j in range(200):
+            d[f"t{j}"] = j
+        done.release()
+    def go():
+        _thread.start_new_thread(worker, ())
+    d["q100"] = D(go)
+    for k in L:
+        d[k] = 1
+    done.acquire()
+    assert len(d) == 2200 and len(list(d)) == 2200
+
+    done2 = _thread.allocate_lock()
+    done2.acquire()
+    dr = {}
+    def worker2():
+        for j in range(200):
+            dr[f"r{j}"] = j
+        done2.release()
+    dr[100] = D(lambda: _thread.start_new_thread(worker2, ()))
+    for i in range(2000):
+        dr[i] = 1
+    done2.acquire()
+    assert len(dr) == 2200 and len(list(dr)) == 2200
+
+test_f3_threaded()
+
+# F4a: pre-loop variable __del__ in dict range store must run BEFORE iteration 0
+def test_f4_range_store():
+    d = {k: 9 for k in range(300)}
+    i = D(lambda: d.clear())
+    for i in range(300):
+        d[i] = 1
+    assert len(d) == 300 and d[0] == 1 and d[299] == 1
+
+test_f4_range_store()
+
+# F4b: pre-loop variable __del__ in dict range lookup must run BEFORE iteration 0
+def test_f4_range_lookup():
+    d = {k: 1 for k in range(300)}
+    i = D(lambda: d.clear())
+    s = 0
+    got_ke = False
+    try:
+        for i in range(300):
+            s += d[i]
+    except KeyError as e:
+        got_ke = (e.args == (0,))
+    assert got_ke and s == 0
+
+test_f4_range_lookup()
+
+# F4c: pre-loop variable __del__ in float-list JIT loop must run BEFORE iteration 0
+def test_f4_float_list():
+    xs = [1.5] * 300
+    def run_sum(lst, x):
+        s = 0.0
+        for x in lst:
+            s += x
+        return s
+    # Warm up JIT first
+    assert abs(run_sum([1.5] * 300, 0.0) - 450.0) < 1e-9
+    res = run_sum(xs, D(lambda: xs.clear()))
+    assert abs(res - 1.5) < 1e-9 and len(xs) == 0
+
+test_f4_float_list()
+
+# F4d: dict list store/lookup + multi-target zip with refcount==2 shared D
+def test_f4_extra():
+    ks = [f"k{j}" for j in range(300)]
+    d = {k: 1 for k in ks}
+    k = D(lambda: d.clear())
+    for k in ks:
+        d[k] = 2
+    assert len(d) == 300 and d["k0"] == 2
+
+    d2 = {k: 1 for k in ks}
+    k2 = D(lambda: d2.clear())
+    s2 = 0
+    got_ke = False
+    try:
+        for k2 in ks:
+            s2 += d2[k2]
+    except KeyError:
+        got_ke = True
+    assert got_ke and s2 == 0
+
+    def run_zip_fresh(a_lst, b_lst):
+        obj = D(lambda: a_lst.clear())
+        a = obj
+        b = obj
+        del obj
+        s = 0.0
+        for a, b in zip(a_lst, b_lst):
+            s += a + b
+        return s
+    xs2 = [1.5] * 300
+    ys2 = [2.5] * 300
+    assert abs(run_zip_fresh(xs2, ys2) - 4.0) < 1e-9 and len(xs2) == 0
+
+test_f4_extra()
+ok = 1
+"#
+        let owner = WorldOwner.new_with_env(1 << 22, std.sys.EnvMap.empty())
+        defer WorldOwner.release(move owner)
+        let ok_val: i64 = std.sync.Shared.with(owner.inner, { w =>
+            let t = Thread.new_with_owner(1, WorldOwner.share(owner))
+            defer Thread.release(move t)
+            defer jit_flush_thread(mut t)
+            runtime_init(w, mut t, 1 << 22, 7)
+            builtins_init(w, mut t)
+            try {
+                let co = compile_str(w, mut t, src, "<r5-test>", PARSE_EXEC, 0, 0)?
+                defer decref(w, mut t, co)
+                let g = dict_new(w, mut t)
+                defer decref(w, mut t, g)
+                let nm_v = str_new(w, mut t, "__main__")
+                dict_put_text(w, mut t, g.bits, "__name__", nm_v)
+                let r = eval_code(w, mut t, co, g, g)?
+                decref(w, mut t, r)
+                let k = str_new(w, mut t, "ok")
+                defer decref(w, mut t, k)
+                let v = dict_get(w, mut t, g.bits, k)?
+                if v.bits != 0 && v.is_int() { v.int() } else { -2 }
+            } catch {
+                PyErr { .. } => -1,
+            }
+        })
+        assert ok_val == 1
+    }
+}

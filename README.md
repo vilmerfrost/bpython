@@ -88,7 +88,7 @@ and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
-| Blood unit tests (`blood test`) | 488 tests, including six probe and discovery checks |
+| Blood unit tests (`blood test`) | 489 tests, including six probe and discovery checks |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,320 / 1,408** passed (93.8%, 0 regressions) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
