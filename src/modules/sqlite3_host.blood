@@ -605,6 +605,10 @@ pub fn sql_register_adapter_f(w: World, mut t: Thread, slf: Val, args: Args)
     let kv = ptr(key)
     defer decref(w, mut t, kv)
     dict_set(w, mut t, ad, kv, adapter)?
+    if tp.bits == ptr(T_INT).bits || tp.bits == ptr(T_FLOAT).bits
+        || tp.bits == ptr(T_STR).bits || tp.bits == ptr(T_BYTEARRAY).bits {
+        st_rel(w, G_SQL_BASE_TYPE_ADAPTED, 1)
+    }
     NONE
 }
 

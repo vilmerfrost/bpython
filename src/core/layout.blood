@@ -214,6 +214,7 @@ pub const G_GC_SEEN: u64 = 248               // reusable GC finalized-seen ring 
 pub const G_STANDALONE_FROZEN: u64 = 249     // 1 when no on-disk stdlib dir was found (standalone binary)
 pub const G_IMP_WAITERS: u64 = 250           // threads waiting on _imp lock
 pub const G_IMP_BOOT_WAITERS: u64 = 251      // threads waiting on lazy importlib bootstrap
+pub const G_SQL_BASE_TYPE_ADAPTED: u64 = 252 // 1 once register_adapter registered int/float/str/bytearray
 
 pub const CLIF_NO_SITE: u64 = 1 << 0
 pub const CLIF_NO_USER_SITE: u64 = 1 << 1

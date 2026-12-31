@@ -465,34 +465,35 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
     needs { Sys } fails { PyErr } {
     let v = newref(w, t, val)
     defer decref(w, mut t, v)
-    let native = v.bits == NONE.bits || is_int(w, v) || is_float(w, v)
-        || is_str(w, v) || buffer_check(w, v)
-    let exact_native = v.bits == NONE.bits
-        || is_exact(w, v, T_INT) || is_exact(w, v, T_FLOAT)
-        || is_exact(w, v, T_STR) || is_exact(w, v, T_BYTES)
-    if exact_native {
-        let ad = ld_acq(w, G_SQL_ADAPTERS)
-        if ad != 0 && dict_len(w, ad) > 0 {
-            let key = tuple_alloc(w, mut t, 2)
-            tuple_put(w, key, 0, newref(w, t, ptr(type_of(w, v))))
-            tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
-            let kv = ptr(key)
-            let found = try { dict_get(w, mut t, ad, kv)? } catch {
-                PyErr { .. } => { err_clear(w, mut t); NULL }
-            }
-            decref(w, mut t, kv)
-            if found.bits != 0 {
-                let adapted = try { call1(w, mut t, found, v)? } catch {
-                    PyErr { .. } => { decref(w, mut t, found); fail PyErr {} }
+    let exact_base = v.is_int() || is_exact(w, v, T_INT)
+        || v.is_float() || is_exact(w, v, T_FLOAT)
+        || is_exact(w, v, T_STR) || is_exact(w, v, T_BYTEARRAY)
+    let exact_direct = v.bits == NONE.bits || is_exact(w, v, T_BYTES)
+    if exact_base || exact_direct {
+        if !exact_base || ld_acq(w, G_SQL_BASE_TYPE_ADAPTED) != 0 {
+            let ad = ld_acq(w, G_SQL_ADAPTERS)
+            if ad != 0 && dict_len(w, ad) > 0 {
+                let key = tuple_alloc(w, mut t, 2)
+                tuple_put(w, key, 0, newref(w, t, ptr(type_of(w, v))))
+                tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
+                let kv = ptr(key)
+                let found = try { dict_get(w, mut t, ad, kv)? } catch {
+                    PyErr { .. } => { err_clear(w, mut t); NULL }
                 }
-                decref(w, mut t, found)
-                decref(w, mut t, v)
-                v = adapted
+                decref(w, mut t, kv)
+                if found.bits != 0 {
+                    let adapted = try { call1(w, mut t, found, v)? } catch {
+                        PyErr { .. } => { decref(w, mut t, found); fail PyErr {} }
+                    }
+                    decref(w, mut t, found)
+                    decref(w, mut t, v)
+                    v = adapted
+                }
             }
         }
     } else {
         let adapted = sql_adapt_value(w, mut t, v, ptr(T_SQLITE_PREPARE_PROTO),
-            native, v)?
+            true, v)?
         decref(w, mut t, v)
         v = adapted
     }
@@ -514,7 +515,7 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
         let bs = buf_to_bytes_simple(w, mut t, v)?
         SqlHost.bind_blob(stmt_h, idx, bs.view_of())
     } else {
-        fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
             "Error binding parameter $idx: type '${tname(w, v)}' is not supported")
     }
     if rc != SQL_OK {
@@ -523,13 +524,31 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
     }
 }
 
-/// Returns true if `sqlite3.adapters` currently holds an adapter for any
-/// exact SQLite-native Python type (`int`, `float`, `str`, `bytes`, `NoneType`).
+/// Returns true if `sqlite3.adapters` currently holds an active adapter for
+/// any exact SQLite-native fast-path Python type (`bytes`, `NoneType`, and
+/// `int`/`float`/`str` once `register_adapter` has enabled base-type
+/// adaptation per CPython's `BaseTypeAdapted`).
 fn sql_has_native_adapters(w: World, mut t: Thread, ad: u64) -> bool
     needs { Sys } {
     if ad == 0 || dict_len(w, ad) == 0 { return false }
-    let native_tps: [u64; 5] = [T_INT, T_FLOAT, T_STR, T_BYTES, T_NONE]
-    for tp in native_tps {
+    let always_tps: [u64; 2] = [T_BYTES, T_NONE]
+    for tp in always_tps {
+        let key = tuple_alloc(w, mut t, 2)
+        tuple_put(w, key, 0, newref(w, t, ptr(tp)))
+        tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
+        let kv = ptr(key)
+        let found = try { dict_get(w, mut t, ad, kv)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, kv)
+        if found.bits != 0 {
+            decref(w, mut t, found)
+            return true
+        }
+    }
+    if ld_acq(w, G_SQL_BASE_TYPE_ADAPTED) == 0 { return false }
+    let base_tps: [u64; 3] = [T_INT, T_FLOAT, T_STR]
+    for tp in base_tps {
         let key = tuple_alloc(w, mut t, 2)
         tuple_put(w, key, 0, newref(w, t, ptr(tp)))
         tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
@@ -546,13 +565,13 @@ fn sql_has_native_adapters(w: World, mut t: Thread, ad: u64) -> bool
     false
 }
 
-/// Zero-allocation fast-path parameter binding when no custom SQLite
-/// adapters are registered for exact native types (`int`, `float`, `str`,
+/// Zero-allocation fast-path parameter binding when no active SQLite
+/// adapters exist for exact native fast-path types (`int`, `float`, `str`,
 /// `bytes`, `NoneType`). Falls back to `sql_bind_one` otherwise, refreshing
-/// the cached adapter version in case `__conform__` or a custom adapter
-/// mutated `sqlite3.adapters` mid-row.
+/// the cached adapter state in case `__conform__` or a custom adapter
+/// called `register_adapter` or mutated `sqlite3.adapters` mid-row.
 fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
-    ad: u64, mut ad_ver: u64, mut has_adapters: bool,
+    ad: u64, mut ad_ver: u64, mut base_adapted: u64, mut has_adapters: bool,
     mut scratch: std.bytes.Bytes)
     needs { Sys } fails { PyErr } {
     if !has_adapters {
@@ -570,7 +589,7 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
             }
             return
         }
-        if is_exact(w, val, T_FLOAT) {
+        if val.is_float() || is_exact(w, val, T_FLOAT) {
             if SqlHost.bind_f64(stmt_h, idx, float_val(w, val)) != SQL_OK {
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
@@ -603,15 +622,17 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
         }
     }
     sql_bind_one(w, mut t, stmt_h, idx, val)?
-    if ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver {
-        ad_ver = ld(w, ad + DICT_VERSION)
+    let cur_ba = ld_acq(w, G_SQL_BASE_TYPE_ADAPTED)
+    if (ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver) || cur_ba != base_adapted {
+        if ad != 0 { ad_ver = ld(w, ad + DICT_VERSION) }
+        base_adapted = cur_ba
         has_adapters = sql_has_native_adapters(w, mut t, ad)
     }
 }
 
 fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
-    nparam: i32, ad: u64, mut ad_ver: u64, mut has_adapters: bool,
-    mut scratch: std.bytes.Bytes)
+    nparam: i32, ad: u64, mut ad_ver: u64, mut base_adapted: u64,
+    mut has_adapters: bool, mut scratch: std.bytes.Bytes)
     needs { Sys } fails { PyErr } {
     if params.bits == 0 || params.bits == NONE.bits {
         if nparam > 0 {
@@ -629,7 +650,7 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
         for i in 0..got {
             let pv = tuple_get(w, params.bits, i.to_u64())
             sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
-                ad, mut ad_ver, mut has_adapters, mut scratch)?
+                ad, mut ad_ver, mut base_adapted, mut has_adapters, mut scratch)?
         }
         return
     }
@@ -642,7 +663,7 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
         for i in 0..got {
             let pv = list_get(w, params.bits, i.to_u64())
             sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
-                ad, mut ad_ver, mut has_adapters, mut scratch)?
+                ad, mut ad_ver, mut base_adapted, mut has_adapters, mut scratch)?
         }
         return
     }
@@ -667,12 +688,12 @@ fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
             let nlen = SqlHost.bind_name(stmt_h, idx, mut nbb.slice_mut(0, 256))
             if nlen <= 1 {
                 fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "Binding $idx has no name, but you supplied a dictionary")
+                    "Binding $idx has no name, but you supplied a dictionary (which has only names).")
             }
             let nv: [u8] = nbb.view_of()
-            if nv[0] != 58u8 {
+            if nv[0] != 58u8 && nv[0] != 64u8 && nv[0] != 36u8 && nv[0] != 63u8 {
                 fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "Binding $idx has no name, but you supplied a dictionary")
+                    "Binding $idx has no name, but you supplied a dictionary (which has only names).")
             }
             let kname = std.text.from_utf8_lossy(nv[1..nlen.to_u64()])
             let kv = str_new(w, mut t, kname)
@@ -1852,11 +1873,13 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let sql_s = str_text(w, sql_v.bits)
     let seq_v = arg(w, args, 1)
-    let it = obj_iter(w, mut t, seq_v)?
-    defer decref(w, mut t, it)
 
     sql_cur_finalize_stmt(w, a)
     set_slot(w, mut t, a + SQLCUR_DESC, NONE)
+    sti(w, a + SQLCUR_ROWCOUNT, -1)
+
+    let it = obj_iter(w, mut t, seq_v)?
+    defer decref(w, mut t, it)
 
     let sql_bs = std.bytes.of_str(sql_s)
     let (st_h, prc, tail) = sql_prepare_with_cbs(w, mut t, ca, h,
@@ -1883,6 +1906,7 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let scratch = std.bytes.Bytes.with_capacity(64)
     let ad = ld_acq(w, G_SQL_ADAPTERS)
     let ad_ver: u64 = if ad != 0 { dict_ensure_version(w, ad) } else { 0 }
+    let base_adapted: u64 = ld_acq(w, G_SQL_BASE_TYPE_ADAPTED)
     let has_native_ad = sql_has_native_adapters(w, mut t, ad)
     let row_idx: u64 = 0
     loop {
@@ -1891,8 +1915,10 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         defer decref(w, mut t, p)
         row_idx += 1
         if (row_idx & 1023) == 0 { eval_breaker(w, mut t)? }
-        if ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver {
-            ad_ver = ld(w, ad + DICT_VERSION)
+        let cur_ba = ld_acq(w, G_SQL_BASE_TYPE_ADAPTED)
+        if (ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver) || cur_ba != base_adapted {
+            if ad != 0 { ad_ver = ld(w, ad + DICT_VERSION) }
+            base_adapted = cur_ba
             has_native_ad = sql_has_native_adapters(w, mut t, ad)
         }
         let threaded = ld_acq(w, G_THREADED) != 0
@@ -1922,7 +1948,7 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             }
         }
         sql_bind_params_fast(w, mut t, st_h, p, nparam, ad, mut ad_ver,
-            mut has_native_ad, mut scratch)?
+            mut base_adapted, mut has_native_ad, mut scratch)?
         if !threaded {
             let frc = SqlHost.stmt_step_fast(st_h, is_dml_i32, mut changes_acc)
             if frc == SQL_DONE { continue }

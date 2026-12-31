@@ -1033,3 +1033,143 @@ ok = 1
         assert perf_eval_int(src, "ok")? == 1
     }
 }
+
+test "sqlite3 parity: direct adapters vs register_adapter, rowcount reset, ProgrammingError, and @/$ named params" {
+    provide { Sys } {
+        // Fresh isolated World: direct adapters[int/float, proto] = ... without
+        // register_adapter must NOT adapt exact int/float (CPython 3.12
+        // BaseTypeAdapted == 0), while direct bytes/NoneType do.
+        let src_direct = r#"
+import _sqlite3
+c = _sqlite3.connect(":memory:")
+c.execute("create table t(a, b)")
+class DirectInt:
+    def __conform__(self, proto):
+        _sqlite3.adapters[int, proto] = lambda n: n + 100
+        _sqlite3.adapters[float, proto] = lambda x: x + 100.0
+        return "ok"
+c.executemany("insert into t values(?, ?)", [(DirectInt(), 7), (DirectInt(), 1.5)])
+assert c.execute("select a, b from t order by rowid").fetchall() == [("ok", 7), ("ok", 1.5)]
+c.execute("insert into t values(?, ?)", (DirectInt(), 8))
+c.execute("insert into t values(?, ?)", (DirectInt(), 2.5))
+assert c.execute("select a, b from t order by rowid").fetchall() == [("ok", 7), ("ok", 1.5), ("ok", 8), ("ok", 2.5)]
+
+# Direct adapters[bytes, proto] works even before register_adapter (CPython 3.12 parity)
+class DirectBytes:
+    def __conform__(self, proto):
+        _sqlite3.adapters[bytes, proto] = lambda b: b + b"!"
+        return "b"
+c.execute("delete from t")
+c.executemany("insert into t values(?, ?)", [(DirectBytes(), b"hi")])
+assert c.execute("select a, b from t").fetchall() == [("b", b"hi!")]
+
+# Once register_adapter(int, ...) runs, BaseTypeAdapted flips and adapters[int] applies mid-row
+class RegInt:
+    def __conform__(self, proto):
+        _sqlite3.register_adapter(int, lambda n: n + 100)
+        return "r"
+c.execute("delete from t")
+c.executemany("insert into t values(?, ?)", [(RegInt(), 7)])
+assert c.execute("select a, b from t").fetchall() == [("r", 107)]
+ok = 1
+"#
+        let owner = WorldOwner.new_with_env(1 << 22, std.sys.EnvMap.empty())
+        defer WorldOwner.release(move owner)
+        let direct_ok: i64 = std.sync.Shared.with(owner.inner, { w =>
+            let t = Thread.new_with_owner(1, WorldOwner.share(owner))
+            defer Thread.release(move t)
+            defer jit_flush_thread(mut t)
+            runtime_init(w, mut t, 1 << 22, 7)
+            builtins_init(w, mut t)
+            try {
+                let co = compile_str(w, mut t, src_direct, "<sqlite-direct>", PARSE_EXEC, 0, 0)?
+                defer decref(w, mut t, co)
+                let g = dict_new(w, mut t)
+                defer decref(w, mut t, g)
+                let nm_v = str_new(w, mut t, "__main__")
+                dict_put_text(w, mut t, g.bits, "__name__", nm_v)
+                let r = eval_code(w, mut t, co, g, g)?
+                decref(w, mut t, r)
+                let k = str_new(w, mut t, "ok")
+                defer decref(w, mut t, k)
+                let v = dict_get(w, mut t, g.bits, k)?
+                if v.bits != 0 && v.is_int() { v.int() } else { -2 }
+            } catch {
+                PyErr { .. } => -1,
+            }
+        })
+        assert direct_ok == 1
+
+        // Rowcount reset on executemany exception, ProgrammingError on unsupported adapter
+        // return / __conform__->None / raw object(), and : / @ / $ named parameters.
+        let src_parity = r#"
+import _sqlite3
+c = _sqlite3.connect(":memory:")
+c.execute("create table r(x)")
+cur = c.cursor()
+cur.execute("insert into r values (1)")
+assert cur.rowcount == 1
+class Boom:
+    def __conform__(self, proto):
+        return 1 / 0
+try:
+    cur.executemany("insert into r values (?)", [(2,), (Boom(),)])
+    assert False, "expected ZeroDivisionError"
+except ZeroDivisionError:
+    assert cur.rowcount == -1, f"expected rowcount -1, got {cur.rowcount}"
+
+# Non-iterable in executemany also resets rowcount to -1
+cur.execute("insert into r values (3)")
+assert cur.rowcount == 1
+try:
+    cur.executemany("insert into r values (?)", 123)
+    assert False, "expected TypeError"
+except TypeError:
+    assert cur.rowcount == -1
+
+# Unsupported adapter return type -> ProgrammingError (not InterfaceError)
+class BadAd:
+    pass
+_sqlite3.register_adapter(BadAd, lambda x: object())
+for use_many in (False, True):
+    try:
+        if use_many:
+            c.executemany("insert into r values (?)", [(BadAd(),)])
+        else:
+            c.execute("insert into r values (?)", (BadAd(),))
+        assert False, "expected ProgrammingError"
+    except _sqlite3.ProgrammingError as e:
+        assert "Error binding parameter 1: type 'object' is not supported" in str(e), str(e)
+
+# __conform__ returning None on custom class -> ProgrammingError with class name
+class RetNone:
+    def __conform__(self, proto):
+        return None
+for use_many in (False, True):
+    try:
+        if use_many:
+            c.executemany("insert into r values (?)", [(RetNone(),)])
+        else:
+            c.execute("insert into r values (?)", (RetNone(),))
+        assert False, "expected ProgrammingError"
+    except _sqlite3.ProgrammingError as e:
+        assert "Error binding parameter 1: type 'RetNone' is not supported" in str(e), str(e)
+
+# Named parameter prefixes :name, @name, $name in execute and executemany
+c.execute("create table np(a, b, c)")
+c.execute("insert into np values (:a, @b, $c)", {"a": 1, "b": 2, "c": 3})
+cur_np = c.executemany("insert into np values (:a, @b, $c)",
+    [{"a": 4, "b": 5, "c": 6}, {"a": 7, "b": 8, "c": 9}])
+assert cur_np.rowcount == 2
+assert c.execute("select a, b, c from np order by rowid").fetchall() == [(1, 2, 3), (4, 5, 6), (7, 8, 9)]
+for sql in ("select @missing", "select $missing"):
+    try:
+        c.execute(sql, {"other": 1})
+        assert False, "expected ProgrammingError"
+    except _sqlite3.ProgrammingError as e:
+        assert str(e) == "You did not supply a value for binding parameter :missing.", str(e)
+ok = 1
+"#
+        assert perf_eval_int(src_parity, "ok")? == 1
+    }
+}
