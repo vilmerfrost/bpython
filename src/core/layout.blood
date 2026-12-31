@@ -211,6 +211,9 @@ pub const G_GC_PAUSED_DEPTH: u64 = 245       // bulk-construction GC pause depth
 pub const G_FROZEN_OFF: u64 = 246            // 1 when BPYTHON_NO_FROZEN=1 or -X frozen_modules=off
 pub const G_GC_UNREACH: u64 = 247            // reusable GC unreachable ring head
 pub const G_GC_SEEN: u64 = 248               // reusable GC finalized-seen ring head
+pub const G_STANDALONE_FROZEN: u64 = 249     // 1 when no on-disk stdlib dir was found (standalone binary)
+pub const G_IMP_WAITERS: u64 = 250           // threads waiting on _imp lock
+pub const G_IMP_BOOT_WAITERS: u64 = 251      // threads waiting on lazy importlib bootstrap
 
 pub const CLIF_NO_SITE: u64 = 1 << 0
 pub const CLIF_NO_USER_SITE: u64 = 1 << 1

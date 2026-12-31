@@ -756,11 +756,17 @@ class D:
         self.cb()
 
 # F2a: __del__ replaces L[-1] while jit_run_dict_list_store holds last_k
+# Use a separate equal string key so L[-1] has refcount 1 in L and actually frees if not retained.
 def test_f2_replace_last():
     L = [f"key-number-{i}-long-enough" for i in range(600)]
-    d = {L[-1]: D(lambda: (L.__setitem__(-1, "REPLACED"), [f"junk-{j}-filler-bytes" for j in range(60)]))}
-    for k in L:
-        d[k] = 1
+    k_last = "".join(["key-number-", "599", "-long-enough"])
+    assert k_last == L[-1] and k_last is not L[-1]
+    d = {k_last: D(lambda: (L.__setitem__(-1, "REPLACED"), [f"junk-{j}-filler-bytes" for j in range(60)]))}
+    def run_store(dct, lst):
+        for k in lst:
+            dct[k] = 1
+        return k
+    k = run_store(d, L)
     _spray = [f"XXXX-{j}-reuse-memory-block" for j in range(300)]
     assert k == "key-number-599-long-enough", f"got {k!r}"
     assert len(d) == 600
@@ -769,51 +775,60 @@ test_f2_replace_last()
 
 # F2b: __del__ replaces L[:] in place (same length) and with different length
 def test_f2_slice_replace():
+    def run_store(dct, lst, val):
+        for k in lst:
+            dct[k] = val
+        return k
     L1 = [f"same-len-{i}-payload" for i in range(350)]
-    d1 = {L1[100]: D(lambda: L1.__setitem__(slice(None), [f"new-item-{i}-payload" for i in range(350)]))}
-    for k in L1:
-        d1[k] = 2
+    k1 = "".join(["same-len-", "100", "-payload"])
+    assert k1 == L1[100] and k1 is not L1[100]
+    d1 = {k1: D(lambda: L1.__setitem__(slice(None), [f"new-item-{i}-payload" for i in range(350)]))}
+    k = run_store(d1, L1, 2)
     assert k == "new-item-349-payload"
     assert d1["new-item-349-payload"] == 2
     L2 = [f"shrink-{i}-payload" for i in range(350)]
-    d2 = {L2[100]: D(lambda: L2.__setitem__(slice(None), [f"short-{i}" for i in range(50)]))}
-    for k in L2:
-        d2[k] = 3
+    k2 = "".join(["shrink-", "100", "-payload"])
+    assert k2 == L2[100] and k2 is not L2[100]
+    d2 = {k2: D(lambda: L2.__setitem__(slice(None), [f"short-{i}" for i in range(50)]))}
+    k = run_store(d2, L2, 3)
     assert k == "shrink-100-payload"
     assert len(d2) == 101
 
 test_f2_slice_replace()
 
 # F3: __del__ spawns a thread mutating d during dict list store and range store
+# Pass d/L as plain LOAD_FAST parameters (no closure cells) so the JIT fast paths fire.
 import _thread
 def test_f3_threaded():
-    lock = _thread.allocate_lock()
+    def run_list_store(dct, lst):
+        for k in lst:
+            dct[k] = 1
+    def run_range_store(dct):
+        for i in range(2000):
+            dct[i] = 1
+
     done = _thread.allocate_lock()
     done.acquire()
     d = {}
     L = [f"q{i}" for i in range(2000)]
-    def worker():
+    def worker(target, sig):
         for j in range(200):
-            d[f"t{j}"] = j
-        done.release()
-    def go():
-        _thread.start_new_thread(worker, ())
-    d["q100"] = D(go)
-    for k in L:
-        d[k] = 1
+            target[f"t{j}"] = j
+        sig.release()
+    d["q100"] = D(lambda: _thread.start_new_thread(worker, (d, done)))
+    run_list_store(d, L)
     done.acquire()
     assert len(d) == 2200 and len(list(d)) == 2200
 
     done2 = _thread.allocate_lock()
     done2.acquire()
     dr = {}
-    def worker2():
+    def worker2(target, sig):
         for j in range(200):
-            dr[f"r{j}"] = j
-        done2.release()
-    dr[100] = D(lambda: _thread.start_new_thread(worker2, ()))
-    for i in range(2000):
-        dr[i] = 1
+            target[f"r{j}"] = j
+        sig.release()
+    dr[100] = D(lambda: _thread.start_new_thread(worker2, (dr, done2)))
+    run_range_store(dr)
     done2.acquire()
     assert len(dr) == 2200 and len(list(dr)) == 2200
 
@@ -821,26 +836,29 @@ test_f3_threaded()
 
 # F4a: pre-loop variable __del__ in dict range store must run BEFORE iteration 0
 def test_f4_range_store():
+    def run_range_store(dct, i):
+        for i in range(300):
+            dct[i] = 1
     d = {k: 9 for k in range(300)}
-    i = D(lambda: d.clear())
-    for i in range(300):
-        d[i] = 1
+    run_range_store(d, D(lambda: d.clear()))
     assert len(d) == 300 and d[0] == 1 and d[299] == 1
 
 test_f4_range_store()
 
 # F4b: pre-loop variable __del__ in dict range lookup must run BEFORE iteration 0
 def test_f4_range_lookup():
+    def run_range_lookup(dct, i):
+        s = 0
+        for i in range(300):
+            s += dct[i]
+        return s
     d = {k: 1 for k in range(300)}
-    i = D(lambda: d.clear())
-    s = 0
     got_ke = False
     try:
-        for i in range(300):
-            s += d[i]
+        run_range_lookup(d, D(lambda: d.clear()))
     except KeyError as e:
         got_ke = (e.args == (0,))
-    assert got_ke and s == 0
+    assert got_ke and len(d) == 0
 
 test_f4_range_lookup()
 
@@ -861,23 +879,26 @@ test_f4_float_list()
 
 # F4d: dict list store/lookup + multi-target zip with refcount==2 shared D
 def test_f4_extra():
+    def run_list_store(dct, lst, k):
+        for k in lst:
+            dct[k] = 2
+    def run_list_lookup(dct, lst, k2):
+        s2 = 0
+        for k2 in lst:
+            s2 += dct[k2]
+        return s2
     ks = [f"k{j}" for j in range(300)]
     d = {k: 1 for k in ks}
-    k = D(lambda: d.clear())
-    for k in ks:
-        d[k] = 2
+    run_list_store(d, ks, D(lambda: d.clear()))
     assert len(d) == 300 and d["k0"] == 2
 
     d2 = {k: 1 for k in ks}
-    k2 = D(lambda: d2.clear())
-    s2 = 0
     got_ke = False
     try:
-        for k2 in ks:
-            s2 += d2[k2]
+        run_list_lookup(d2, ks, D(lambda: d2.clear()))
     except KeyError:
         got_ke = True
-    assert got_ke and s2 == 0
+    assert got_ke and len(d2) == 0
 
     def run_zip_fresh(a_lst, b_lst):
         obj = D(lambda: a_lst.clear())
@@ -921,5 +942,65 @@ ok = 1
             }
         })
         assert ok_val == 1
+    }
+}
+
+test "round6 stress-polish: standalone frozen lookup and sqlite3 executemany fast-path edge cases" {
+    provide { Sys } {
+        // Standalone frozen lookup resolves core packages, submodules, and bootstrap aliases
+        let (j_rel, j_pkg) = frozen_mod_to_rel("json")
+        assert j_rel == "json/__init__.py" && j_pkg
+        let (jd_rel, jd_pkg) = frozen_mod_to_rel("json.decoder")
+        assert jd_rel == "json/decoder.py" && !jd_pkg
+        let (et_rel, et_pkg) = frozen_mod_to_rel("xml.etree.ElementTree")
+        assert et_rel == "xml/etree/ElementTree.py" && !et_pkg
+        let (sq_rel, sq_pkg) = frozen_mod_to_rel("sqlite3")
+        assert sq_rel == "sqlite3/__init__.py" && sq_pkg
+        let (fb_rel, fb_pkg) = frozen_mod_to_rel("_frozen_importlib")
+        assert fb_rel == "importlib/_bootstrap.py" && !fb_pkg
+        let (bad_rel, _) = frozen_mod_to_rel("../os")
+        assert bad_rel.len() == 0
+
+        // sqlite3.executemany fast path: generator, list, 3-col mixed types,
+        // mid-generator adapter registration, and SELECT ProgrammingError.
+        let src = r#"
+import _sqlite3
+c = _sqlite3.connect(":memory:")
+c.execute("create table t(x)")
+cur = c.executemany("insert into t values(?)", ((i,) for i in range(1000)))
+assert cur.rowcount == 1000
+assert c.execute("select sum(x) from t").fetchone() == (499500,)
+
+c.execute("create table m(a, b, s, bl, n)")
+rows = [(i, i * 0.5, f"s{i}" if i % 2 == 0 else f"é{i}", b"xy", None) for i in range(200)]
+cur2 = c.executemany("insert into m values(?,?,?,?,?)", rows)
+assert cur2.rowcount == 200
+assert c.execute("select count(*), sum(a) from m").fetchone() == (200, 19900)
+assert c.execute("select s, bl, n from m where a=1").fetchone() == ("é1", b"xy", None)
+
+# SELECT in executemany must still raise ProgrammingError
+got_pe = False
+try:
+    c.executemany("select ?", [(1,)])
+except _sqlite3.ProgrammingError:
+    got_pe = True
+assert got_pe
+
+# Mid-generator register_adapter(int, ...) invalidates fast path via DICT_VERSION
+c.execute("create table ad(x)")
+def gen_with_adapter():
+    for i in range(6):
+        if i == 3:
+            _sqlite3.register_adapter(int, lambda v: v * 10)
+        yield (i,)
+try:
+    c.executemany("insert into ad values(?)", gen_with_adapter())
+finally:
+    _sqlite3.adapters.pop((int, _sqlite3.PrepareProtocol), None)
+got_ad = [r[0] for r in c.execute("select x from ad order by rowid").fetchall()]
+assert got_ad == [0, 1, 2, 30, 40, 50], f"got {got_ad!r}"
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
     }
 }

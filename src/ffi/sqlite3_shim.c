@@ -1040,6 +1040,44 @@ int32_t bp_sql_stmt_reset(uint64_t stmt_h) {
     return (int32_t)sqlite3_reset(s->stmt);
 }
 
+int32_t bp_sql_stmt_step_fast(uint64_t stmt_h, int32_t is_dml,
+                              int64_t *out_changes, size_t out_changes_n) {
+    if (!stmt_h) return SQLITE_MISUSE;
+    bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
+    bp_sql_conn_t *c = s->conn;
+    if (!c->db || c->in_op) return SQLITE_MISUSE;
+    if (c->has_callbacks) return -2;
+    int rc = sqlite3_step(s->stmt);
+    if (rc == SQLITE_DONE) {
+        if (is_dml && out_changes && out_changes_n >= 1) {
+            out_changes[0] += (int64_t)sqlite3_changes64(c->db);
+        }
+        sqlite3_reset(s->stmt);
+        return SQLITE_DONE;
+    }
+    return (int32_t)rc;
+}
+
+int32_t bp_sql_stmt_bind1_i64_step(uint64_t stmt_h, int64_t v, int32_t is_dml,
+                                   int64_t *out_changes, size_t out_changes_n) {
+    if (!stmt_h) return SQLITE_MISUSE;
+    bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
+    bp_sql_conn_t *c = s->conn;
+    if (!c->db || c->in_op) return SQLITE_MISUSE;
+    if (c->has_callbacks) return -2;
+    int brc = sqlite3_bind_int64(s->stmt, 1, (sqlite3_int64)v);
+    if (brc != SQLITE_OK) return -3;
+    int rc = sqlite3_step(s->stmt);
+    if (rc == SQLITE_DONE) {
+        if (is_dml && out_changes && out_changes_n >= 1) {
+            out_changes[0] += (int64_t)sqlite3_changes64(c->db);
+        }
+        sqlite3_reset(s->stmt);
+        return SQLITE_DONE;
+    }
+    return (int32_t)rc;
+}
+
 int32_t bp_sql_stmt_readonly(uint64_t stmt_h) {
     if (!stmt_h) return 1;
     bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;

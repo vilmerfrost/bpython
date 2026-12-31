@@ -42,9 +42,11 @@ pub fn imp_acquire_lock(w: World, mut t: Thread, slf: Val) -> Val
         }
         spin_unlock(w, G_IMP_LOCK)
         eval_breaker(w, mut t)?
+        let _ = mem_add(w, G_IMP_WAITERS, 1)
         thread_detach(w, mut t)
-        world_yield_wait(w, 50_000)
+        world_imp_wait(w, 50_000)
         thread_attach(w, mut t)
+        let _ = mem_add(w, G_IMP_WAITERS, 0xFFFF_FFFF_FFFF_FFFF)
     }
 }
 
@@ -61,7 +63,13 @@ pub fn imp_release_lock(w: World, mut t: Thread, slf: Val) -> Val
     }
     let next = depth - 1
     st(w, G_IMP_DEPTH, next)
-    if next == 0 { st(w, G_IMP_OWNER, 0) }
+    if next == 0 {
+        st(w, G_IMP_OWNER, 0)
+        spin_unlock(w, G_IMP_LOCK)
+        let wn = ld_acq(w, G_IMP_WAITERS)
+        if wn > 0 { world_imp_wake(w, 1) }
+        return NONE
+    }
     spin_unlock(w, G_IMP_LOCK)
     NONE
 }
@@ -124,12 +132,20 @@ pub fn imp_extension_suffixes(w: World, mut t: Thread, slf: Val) -> Val
     l
 }
 
+fn imp_standalone_frozen_active(w: World) -> bool {
+    ld(w, G_STANDALONE_FROZEN) != 0 && ld(w, G_FROZEN_OFF) == 0
+}
+
 // @func1 _imp.is_frozen
 pub fn imp_is_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     if !is_str(w, name_v) {
         fail type_error(w, mut t,
             "is_frozen() argument must be str, not ${tname(w, name_v)}")
+    }
+    if imp_standalone_frozen_active(w) {
+        let (rel, _) = frozen_mod_to_rel(str_text(w, name_v.bits))
+        return bool_val(rel.len() > 0)
     }
     FALSE
 }
@@ -140,6 +156,10 @@ pub fn imp_is_frozen_package(w: World, mut t: Thread, slf: Val, name_v: Val)
     if !is_str(w, name_v) {
         fail type_error(w, mut t,
             "is_frozen_package() argument must be str, not ${tname(w, name_v)}")
+    }
+    if imp_standalone_frozen_active(w) {
+        let (rel, is_pkg) = frozen_mod_to_rel(str_text(w, name_v.bits))
+        if rel.len() > 0 { return bool_val(is_pkg) }
     }
     fail raise_msg(w, mut t, T_IMPORT_ERROR,
         "No such frozen object named '${str_text(w, name_v.bits)}'")
@@ -155,6 +175,24 @@ pub fn imp_find_frozen(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         fail type_error(w, mut t,
             "find_frozen() argument 1 must be str, not ${tname(w, got[0])}")
     }
+    if imp_standalone_frozen_active(w) {
+        let name = str_text(w, got[0].bits)
+        let (rel, is_pkg) = frozen_mod_to_rel(name)
+        if rel.len() > 0 {
+            let withdata = if got[1].bits != 0 {
+                obj_truth(w, mut t, got[1])?
+            } else { false }
+            let data_v = if withdata {
+                let raw = frozen_copy_bytes_standalone(rel)
+                bytes_new(w, mut t, raw.view_of())
+            } else { NONE }
+            let orig_v = str_new(w, mut t, name)
+            let res = tuple3(w, mut t, data_v, bool_val(is_pkg), orig_v)
+            decref(w, mut t, data_v)
+            decref(w, mut t, orig_v)
+            return res
+        }
+    }
     NONE
 }
 
@@ -168,13 +206,42 @@ pub fn imp_get_frozen_object(w: World, mut t: Thread, slf: Val, args: Args)
         fail type_error(w, mut t,
             "get_frozen_object() argument 1 must be str, not ${tname(w, name_v)}")
     }
+    if args.n == 2 && arg(w, args, 1).bits != NONE.bits {
+        let raw = bytes_like_vec(w, mut t, arg(w, args, 1))?
+        let code = marshal_loads(w, mut t, raw.view_of())?
+        if !is_exact(w, code, T_CODE) {
+            decref(w, mut t, code)
+            fail type_error(w, mut t, "frozen object is not a code object")
+        }
+        return code
+    }
+    if imp_standalone_frozen_active(w) {
+        let name = str_text(w, name_v.bits)
+        let (rel, _) = frozen_mod_to_rel(name)
+        if rel.len() > 0 {
+            let code = frozen_load_rel_standalone(w, mut t, rel, "<frozen $name>")
+            if code.bits != 0 { return code }
+        }
+    }
     fail raise_msg(w, mut t, T_IMPORT_ERROR,
         "No such frozen object named '${str_text(w, name_v.bits)}'")
 }
 
 // @func1 _imp.init_frozen
 pub fn imp_init_frozen(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
-    needs { Sys } {
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, name_v) {
+        fail type_error(w, mut t,
+            "init_frozen() argument must be str, not ${tname(w, name_v)}")
+    }
+    if imp_standalone_frozen_active(w) {
+        let name = str_text(w, name_v.bits)
+        let (rel, is_pkg) = frozen_mod_to_rel(name)
+        if rel.len() > 0 {
+            return import_exec_frozen_standalone(w, mut t, name_v, name,
+                rel, is_pkg)?
+        }
+    }
     NONE
 }
 

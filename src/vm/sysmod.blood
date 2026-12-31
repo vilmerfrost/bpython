@@ -737,7 +737,10 @@ pub fn sys_init_opts(w: World, mut t: Thread, argv: [str], warnopts: [str],
         if !overridden {
             st(w, G_STDLIB_PREFIX, sd.bits)
         }
+        st(w, G_STANDALONE_FROZEN, 0)
         dict_put_text(w, mut t, d, "_stdlib_dir", sd)
+    } else {
+        st(w, G_STANDALONE_FROZEN, 1)
     }
 }
 

@@ -37,6 +37,10 @@ shareable extern service SqlRaw {
 
     fn stmt_finalize(stmt_h: u64) = "bp_sql_stmt_finalize"
     fn stmt_reset(stmt_h: u64) -> i32 = "bp_sql_stmt_reset"
+    fn stmt_step_fast(stmt_h: u64, is_dml: i32,
+        mut out_changes: [i64]) -> i32 = "bp_sql_stmt_step_fast"
+    fn stmt_bind1_i64_step(stmt_h: u64, v: i64, is_dml: i32,
+        mut out_changes: [i64]) -> i32 = "bp_sql_stmt_bind1_i64_step"
     fn stmt_readonly(stmt_h: u64) -> i32 = "bp_sql_stmt_readonly"
     fn bind_count(stmt_h: u64) -> i32 = "bp_sql_bind_count"
     fn bind_name(stmt_h: u64, idx: i32, mut buf: [u8]) -> i32
@@ -116,6 +120,9 @@ pub shareable service SqlHost default SqlHost.Live {
     fn set_reply(conn_h: u64, tag: i32, i64v: i64, f64v: f64, bytes: [u8])
     fn stmt_finalize(stmt_h: u64)
     fn stmt_reset(stmt_h: u64) -> i32
+    fn stmt_step_fast(stmt_h: u64, is_dml: i32, mut out_changes: [i64]) -> i32
+    fn stmt_bind1_i64_step(stmt_h: u64, v: i64, is_dml: i32,
+        mut out_changes: [i64]) -> i32
     fn stmt_readonly(stmt_h: u64) -> i32
     fn bind_count(stmt_h: u64) -> i32
     fn bind_name(stmt_h: u64, idx: i32, mut buf: [u8]) -> i32
@@ -201,6 +208,14 @@ pub layer SqlHost.Live: SqlHost needs { SqlRaw } {
     }
     fn stmt_finalize(stmt_h: u64) { SqlRaw.stmt_finalize(stmt_h) }
     fn stmt_reset(stmt_h: u64) -> i32 { SqlRaw.stmt_reset(stmt_h) }
+    fn stmt_step_fast(stmt_h: u64, is_dml: i32,
+        mut out_changes: [i64]) -> i32 {
+        SqlRaw.stmt_step_fast(stmt_h, is_dml, mut out_changes)
+    }
+    fn stmt_bind1_i64_step(stmt_h: u64, v: i64, is_dml: i32,
+        mut out_changes: [i64]) -> i32 {
+        SqlRaw.stmt_bind1_i64_step(stmt_h, v, is_dml, mut out_changes)
+    }
     fn stmt_readonly(stmt_h: u64) -> i32 { SqlRaw.stmt_readonly(stmt_h) }
     fn bind_count(stmt_h: u64) -> i32 { SqlRaw.bind_count(stmt_h) }
     fn bind_name(stmt_h: u64, idx: i32, mut buf: [u8]) -> i32 {

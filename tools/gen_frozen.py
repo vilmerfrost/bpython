@@ -138,7 +138,142 @@ FROZEN_MODULES = [
     "subprocess.py",
     "ssl.py",
     "queue.py",
+    # Round 6 standalone -I core stdlib expansion:
+    # sqlite3, xml, urllib, http, html, email, importlib, logging, collections,
+    # unittest.mock, json.tool, compression, crypto, datetime, decimal, pickle, etc.
+    "__future__.py",
+    "_compat_pickle.py",
+    "_compression.py",
+    "_markupbase.py",
+    "_osx_support.py",
+    "_py_abc.py",
+    "_pylong.py",
+    "_strptime.py",
+    "_threading_local.py",
+    "base64.py",
+    "bdb.py",
+    "bisect.py",
+    "bz2.py",
+    "calendar.py",
+    "cmd.py",
+    "code.py",
+    "codeop.py",
+    "collections/abc.py",
+    "colorsys.py",
+    "compileall.py",
+    "concurrent/futures/process.py",
+    "configparser.py",
+    "contextvars.py",
+    "csv.py",
+    "datetime.py",
+    "decimal.py",
+    "doctest.py",
+    "filecmp.py",
+    "fileinput.py",
+    "fractions.py",
+    "getopt.py",
+    "getpass.py",
+    "glob.py",
+    "graphlib.py",
+    "gzip.py",
+    "hashlib.py",
+    "heapq.py",
+    "hmac.py",
+    "ipaddress.py",
+    "json/tool.py",
+    "locale.py",
+    "logging/config.py",
+    "logging/handlers.py",
+    "lzma.py",
+    "mimetypes.py",
+    "netrc.py",
+    "ntpath.py",
+    "numbers.py",
+    "optparse.py",
+    "pdb.py",
+    "pickle.py",
+    "pkgutil.py",
+    "platform.py",
+    "plistlib.py",
+    "py_compile.py",
+    "quopri.py",
+    "random.py",
+    "runpy.py",
+    "sched.py",
+    "secrets.py",
+    "shelve.py",
+    "shlex.py",
+    "socketserver.py",
+    "sqlite3/__init__.py",
+    "sqlite3/__main__.py",
+    "sqlite3/dbapi2.py",
+    "sqlite3/dump.py",
+    "statistics.py",
+    "stringprep.py",
+    "struct.py",
+    "sysconfig.py",
+    "tarfile.py",
+    "tempfile.py",
+    "timeit.py",
+    "trace.py",
+    "tracemalloc.py",
+    "unittest/__main__.py",
+    "unittest/mock.py",
+    "uuid.py",
+    "zipapp.py",
+    # Common encodings
+    "encodings/base64_codec.py",
+    "encodings/bz2_codec.py",
+    "encodings/charmap.py",
+    "encodings/cp1252.py",
+    "encodings/cp437.py",
+    "encodings/hex_codec.py",
+    "encodings/idna.py",
+    "encodings/iso8859_1.py",
+    "encodings/mbcs.py",
+    "encodings/oem.py",
+    "encodings/punycode.py",
+    "encodings/quopri_codec.py",
+    "encodings/raw_unicode_escape.py",
+    "encodings/rot_13.py",
+    "encodings/undefined.py",
+    "encodings/unicode_escape.py",
+    "encodings/utf_16.py",
+    "encodings/utf_16_be.py",
+    "encodings/utf_16_le.py",
+    "encodings/utf_32.py",
+    "encodings/utf_32_be.py",
+    "encodings/utf_32_le.py",
+    "encodings/utf_8_sig.py",
+    "encodings/uu_codec.py",
+    "encodings/zlib_codec.py",
 ]
+
+# Core stdlib package trees embedded recursively (excluding test subtrees).
+FROZEN_PACKAGES = [
+    "email",
+    "html",
+    "http",
+    "importlib",
+    "tomllib",
+    "urllib",
+    "xml",
+    "zipfile",
+    "zoneinfo",
+]
+
+
+def collect_frozen_modules() -> list[str]:
+    mods = set(FROZEN_MODULES)
+    for pkg in FROZEN_PACKAGES:
+        pkg_dir = STDLIB / pkg
+        if not pkg_dir.is_dir():
+            continue
+        for p in sorted(pkg_dir.rglob("*.py")):
+            rel = p.relative_to(STDLIB).as_posix()
+            if "/test/" not in rel:
+                mods.add(rel)
+    return sorted(mods)
 
 
 def compile_with_bpython(bpython_exe: Path, rel_paths: list[str]) -> dict[str, tuple[int, bytes, bytes]]:
@@ -192,17 +327,25 @@ def render_c(compiled: dict[str, tuple[int, bytes, bytes]]) -> tuple[str, int, i
         "",
     ]
 
+    # Encode blobs as C string literals (1 AST node per module instead of 1 per byte)
+    # so clang/gcc compile 7 MiB of frozen stdlib in < 0.2 s and < 100 MiB RSS.
+    esc = [f"\\{b:03o}" for b in range(256)]
+    for b in range(32, 127):
+        ch = chr(b)
+        if ch not in ("\\", '"', "?"):
+            esc[b] = ch
+
     total_bytes = 0
     for idx, rel in enumerate(sorted(compiled.keys())):
         raw_len, sha, data = compiled[rel]
         data_len = len(data)
         total_bytes += data_len
         sym = f"bp_frozen_blob_{idx}"
-        lines.append(f"static const uint8_t {sym}[{data_len}] = {{")
-        for off in range(0, data_len, 16):
-            chunk = data[off : off + 16]
-            lines.append("    " + ",".join(f"0x{b:02x}" for b in chunk) + ",")
-        lines.append("};")
+        lines.append(f"static const uint8_t {sym}[{data_len + 1}] =")
+        for off in range(0, data_len, 120):
+            chunk = data[off : off + 120]
+            lines.append('    "' + "".join(esc[b] for b in chunk) + '"')
+        lines.append(";")
         entries.append((rel, len(rel), raw_len, sha, sym, data_len))
 
     lines.append("")
@@ -338,7 +481,7 @@ def main():
     if not bpython_exe.is_file():
         sys.exit(f"gen_frozen.py: missing bpython binary at {bpython_exe}")
 
-    unique_mods = sorted(set(FROZEN_MODULES))
+    unique_mods = collect_frozen_modules()
     compiled = compile_with_bpython(bpython_exe, unique_mods)
     rendered, count, total_bytes = render_c(compiled)
     if args.check:

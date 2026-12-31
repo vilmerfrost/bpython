@@ -523,6 +523,124 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
     }
 }
 
+/// Returns true if `sqlite3.adapters` currently holds an adapter for any
+/// exact SQLite-native Python type (`int`, `float`, `str`, `bytes`, `NoneType`).
+fn sql_has_native_adapters(w: World, mut t: Thread, ad: u64) -> bool
+    needs { Sys } {
+    if ad == 0 || dict_len(w, ad) == 0 { return false }
+    let native_tps: [u64; 5] = [T_INT, T_FLOAT, T_STR, T_BYTES, T_NONE]
+    for tp in native_tps {
+        let key = tuple_alloc(w, mut t, 2)
+        tuple_put(w, key, 0, newref(w, t, ptr(tp)))
+        tuple_put(w, key, 1, newref(w, t, ptr(T_SQLITE_PREPARE_PROTO)))
+        let kv = ptr(key)
+        let found = try { dict_get(w, mut t, ad, kv)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        decref(w, mut t, kv)
+        if found.bits != 0 {
+            decref(w, mut t, found)
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-allocation fast-path parameter binding when no custom SQLite
+/// adapters are registered for exact native types (`int`, `float`, `str`,
+/// `bytes`, `NoneType`). Falls back to `sql_bind_one` otherwise.
+fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
+    has_adapters: bool, mut scratch: std.bytes.Bytes)
+    needs { Sys } fails { PyErr } {
+    if !has_adapters {
+        if val.is_int() {
+            if SqlHost.bind_i64(stmt_h, idx, val.int()) != SQL_OK {
+                fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                    "Error binding parameter $idx")
+            }
+            return
+        }
+        if val.bits == NONE.bits {
+            if SqlHost.bind_null(stmt_h, idx) != SQL_OK {
+                fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                    "Error binding parameter $idx")
+            }
+            return
+        }
+        if is_exact(w, val, T_FLOAT) {
+            if SqlHost.bind_f64(stmt_h, idx, float_val(w, val)) != SQL_OK {
+                fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                    "Error binding parameter $idx")
+            }
+            return
+        }
+        if is_exact(w, val, T_STR) {
+            scratch.clear()
+            if str_is_ascii(w, val.bits) {
+                let n = str_len(w, val.bits)
+                if n > 0 { wbytes_out(w, val.bits + STR_DATA, 0, n, mut scratch) }
+            } else {
+                codec_check_text(w, mut t, val.bits)?
+                str_utf8(w, val.bits, mut scratch)
+            }
+            if SqlHost.bind_text(stmt_h, idx, scratch.view_of()) != SQL_OK {
+                fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                    "Error binding parameter $idx")
+            }
+            return
+        }
+        if is_exact(w, val, T_BYTES) {
+            scratch.clear()
+            bytes_out_all(w, val.bits, mut scratch)
+            if SqlHost.bind_blob(stmt_h, idx, scratch.view_of()) != SQL_OK {
+                fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                    "Error binding parameter $idx")
+            }
+            return
+        }
+    }
+    sql_bind_one(w, mut t, stmt_h, idx, val)?
+}
+
+fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
+    nparam: i32, has_adapters: bool, mut scratch: std.bytes.Bytes)
+    needs { Sys } fails { PyErr } {
+    if params.bits == 0 || params.bits == NONE.bits {
+        if nparam > 0 {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Incorrect number of bindings supplied. The current statement uses $nparam, and there are 0 supplied.")
+        }
+        return
+    }
+    if is_exact(w, params, T_TUPLE) {
+        let got = tuple_len(w, params.bits).to_i64()
+        if got != nparam.to_i64() {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Incorrect number of bindings supplied. The current statement uses $nparam, and there are $got supplied.")
+        }
+        for i in 0..got {
+            let pv = tuple_get(w, params.bits, i.to_u64())
+            sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
+                has_adapters, mut scratch)?
+        }
+        return
+    }
+    if is_exact(w, params, T_LIST) {
+        let got = list_len(w, params.bits).to_i64()
+        if got != nparam.to_i64() {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Incorrect number of bindings supplied. The current statement uses $nparam, and there are $got supplied.")
+        }
+        for i in 0..got {
+            let pv = list_get(w, params.bits, i.to_u64())
+            sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
+                has_adapters, mut scratch)?
+        }
+        return
+    }
+    sql_bind_params(w, mut t, stmt_h, params)?
+}
+
 fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
     needs { Sys } fails { PyErr } {
     let nparam = SqlHost.bind_count(stmt_h)
@@ -1750,14 +1868,64 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
 
     sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?
-    let total_rc: i64 = 0
+    let changes_acc: [i64; 1] = [0i64]
     let is_dml = SqlHost.stmt_readonly(st_h) == 0 && SqlHost.col_count(st_h) == 0
+    let is_dml_i32 = if is_dml { 1i32 } else { 0i32 }
+    let nparam = SqlHost.bind_count(st_h)
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    let ad = ld_acq(w, G_SQL_ADAPTERS)
+    let ad_ver: u64 = if ad != 0 { dict_ensure_version(w, ad) } else { 0 }
+    let has_native_ad = sql_has_native_adapters(w, mut t, ad)
+    let row_idx: u64 = 0
     loop {
         let p = iter_next(w, mut t, it)?
         if p.bits == 0 { break }
         defer decref(w, mut t, p)
-        let _ = SqlHost.stmt_reset(st_h)
-        sql_bind_params(w, mut t, st_h, p)?
+        row_idx += 1
+        if (row_idx & 1023) == 0 { eval_breaker(w, mut t)? }
+        if ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver {
+            ad_ver = ld(w, ad + DICT_VERSION)
+            has_native_ad = sql_has_native_adapters(w, mut t, ad)
+        }
+        let threaded = ld_acq(w, G_THREADED) != 0
+        // Ultra-fast 1-integer-param path: single C FFI call for bind+step+changes+reset.
+        if nparam == 1 && !has_native_ad && !threaded {
+            let fast_v = NULL
+            if is_exact(w, p, T_TUPLE) && tuple_len(w, p.bits) == 1 {
+                fast_v = tuple_get(w, p.bits, 0)
+            } else if is_exact(w, p, T_LIST) && list_len(w, p.bits) == 1 {
+                fast_v = list_get(w, p.bits, 0)
+            }
+            if fast_v.bits != 0 && fast_v.is_int() {
+                let frc = SqlHost.stmt_bind1_i64_step(st_h, fast_v.int(),
+                    is_dml_i32, mut changes_acc)
+                if frc == SQL_DONE { continue }
+                if frc == -3 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "Error binding parameter 1")
+                }
+                if frc == SQL_ROW {
+                    fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                        "executemany() can only execute DML statements.")
+                }
+                if frc != -2 {
+                    fail sql_raise_conn_err(w, mut t, h, frc)
+                }
+            }
+        }
+        sql_bind_params_fast(w, mut t, st_h, p, nparam, has_native_ad,
+            mut scratch)?
+        if !threaded {
+            let frc = SqlHost.stmt_step_fast(st_h, is_dml_i32, mut changes_acc)
+            if frc == SQL_DONE { continue }
+            if frc == SQL_ROW {
+                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                    "executemany() can only execute DML statements.")
+            }
+            if frc != -2 {
+                fail sql_raise_conn_err(w, mut t, h, frc)
+            }
+        }
         let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
         if rc == SQL_ROW {
             fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
@@ -1767,10 +1935,11 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             fail sql_raise_conn_err(w, mut t, h, rc)
         }
         if is_dml {
-            total_rc += SqlHost.changes(h)
+            changes_acc[0] += SqlHost.changes(h)
         }
+        let _ = SqlHost.stmt_reset(st_h)
     }
-    sti(w, a + SQLCUR_ROWCOUNT, if is_dml { total_rc } else { -1 })
+    sti(w, a + SQLCUR_ROWCOUNT, if is_dml { changes_acc[0] } else { -1 })
     newref(w, t, slf)
 }
 
