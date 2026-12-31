@@ -166,7 +166,7 @@ pub fn math_isfinite(w: World, mut t: Thread, slf: Val, a: Val) -> Val
 // @func math.isclose
 pub fn math_isclose(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    if args.n > 2 {
+    if args.n > 2 && args.n + args_nkw(w, args) <= 4 {
         fail type_error2(w, mut t, "isclose() takes exactly 2 ",
             "positional arguments (${args.n} given)")
     }

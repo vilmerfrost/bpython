@@ -289,6 +289,29 @@ class Runtime(unittest.TestCase):
         self.assertEqual([(r["passed"], r["failed"], r["errors"]) for r in rows],
                          [(0,0,1), (1,0,0), (0,1,0), (0,0,1), (1,1,0), (0,0,1)])
 
+        # Baseline module attribute isolation across exec requests (normal + error).
+        mut_ok = self.root / "mut_ok.py"
+        mut_ok.write_text("import builtins, os, sys\n"
+                          "os.name = 'patched'\n"
+                          "builtins.abs = lambda x: 999\n"
+                          "sys.path.insert(0, '/evil')\n")
+        mut_err = self.root / "mut_err.py"
+        mut_err.write_text("import os; os.name = 'patched'; raise RuntimeError('boom')\n")
+        probe = self.root / "probe.py"
+        probe.write_text("import os, sys\n"
+                         "print(os.name, abs(-5), '/evil' in sys.path)\n")
+        iso_reqs = [
+            {"mode": "exec", "file": str(mut_ok)},
+            {"mode": "exec", "file": str(probe)},
+            {"mode": "exec", "file": str(mut_err)},
+            {"mode": "exec", "file": str(probe)},
+        ]
+        iso_data = "".join(json.dumps(r) + "\n" for r in iso_reqs)
+        iso_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=iso_data).splitlines()]
+        self.assertTrue(iso_rows[0]["ok"] and iso_rows[1]["ok"] and not iso_rows[2]["ok"] and iso_rows[3]["ok"])
+        self.assertEqual(iso_rows[1]["stdout"].strip(), "posix 5 False")
+        self.assertEqual(iso_rows[3]["stdout"].strip(), "posix 5 False")
+
 
 if __name__ == "__main__":
     unittest.main()

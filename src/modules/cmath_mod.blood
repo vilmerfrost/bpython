@@ -999,7 +999,7 @@ pub fn cmath_isinf(w: World, mut t: Thread, slf: Val, z: Val) -> Val
 // @func cmath.isclose
 pub fn cmath_isclose(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    if args.n > 2 {
+    if args.n > 2 && args.n + args_nkw(w, args) <= 4 {
         fail type_error(w, mut t,
             "isclose() takes exactly 2 positional arguments (${args.n} given)")
     }

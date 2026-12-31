@@ -37,10 +37,35 @@ if os.environ.get("BTEST_WORKER_DEDICATED_FD") == "1":
     os.close(_dn_fd)
 _runner_cache = {}
 
+_b_dict = dict
+_b_list = list
+_b_tuple = tuple
+_b_len = len
+_b_isinstance = isinstance
+_b_getattr = getattr
+_b_callable = callable
+_b_str = str
+_b_sys_modules = sys.modules
+_b_builtins = builtins
+_b_sys = sys
+_b_os = os
+_b_warnings = warnings
+_b_linecache = linecache
+_b_SystemExit = SystemExit
+_b_BaseException = BaseException
+_b_Exception = Exception
+_b_OSError = OSError
+_b_SENTINEL = object()
+_perf_counter = time.perf_counter
+_format_exc = traceback.format_exc
+_json_loads = json.loads
+_json_dumps = json.dumps
+
 _stdlib_dir = os.path.dirname(os.path.abspath(os.__file__))
 _stdlib_prefix = _stdlib_dir + os.sep
-_stdlib_test_prefix = os.path.join(_stdlib_dir, "test") + os.sep
-_base_modules = set(sys.modules.keys())
+_boot_modules = {}
+_boot_mod_dicts = {}
+_boot_mod_items = {}
 
 
 class _BtestResult(unittest.TestResult):
@@ -70,59 +95,78 @@ class _BtestResult(unittest.TestResult):
         })
 
 
-def _is_warm_stdlib(mod):
-    if mod is None:
-        return False
-    mf = getattr(mod, "__file__", None)
-    if not isinstance(mf, str) or not mf:
-        return False
-    if mf.startswith(_stdlib_prefix) and not mf.startswith(_stdlib_test_prefix):
-        return True
-    return False
+def _restore_mod_dict(md, saved, saved_items):
+    changed = _b_len(md) != _b_len(saved)
+    if not changed:
+        for k, v in saved_items:
+            if md.get(k, _b_SENTINEL) is not v:
+                changed = True
+                break
+    if not changed:
+        return
+    for k in _b_list(md.keys()):
+        if k not in saved:
+            del md[k]
+    for k, v in saved_items:
+        if k not in md or md[k] is not v:
+            md[k] = v
 
 
-def _cleanup_modules(mod_name, pre_modules):
-    mods = sys.modules
+def _cleanup_modules(mod_name, pre_modules, extra_mod_dicts):
+    b_snap = _boot_mod_dicts.get("builtins")
+    if b_snap is not None:
+        _restore_mod_dict(_b_builtins.__dict__, b_snap, _boot_mod_items["builtins"])
+    mods = _b_sys_modules
     if mod_name not in pre_modules:
         mods.pop(mod_name, None)
-    for name in list(mods.keys()):
+    for name in _b_list(mods.keys()):
         if name in pre_modules:
             if mods.get(name) is not pre_modules[name]:
                 mods[name] = pre_modules[name]
             continue
-        if name in _base_modules:
-            continue
         mod = mods.get(name)
-        if not _is_warm_stdlib(mod):
-            mf = getattr(mod, "__file__", None)
-            if isinstance(mf, str) and mf:
-                linecache.cache.pop(mf, None)
-            mods.pop(name, None)
+        mf = _b_getattr(mod, "__file__", None)
+        if _b_isinstance(mf, _b_str) and mf:
+            _b_linecache.cache.pop(mf, None)
+        mods.pop(name, None)
     for name, orig_mod in pre_modules.items():
         if name not in mods:
             mods[name] = orig_mod
+    for name, orig_mod in pre_modules.items():
+        if name == "builtins" or orig_mod is None:
+            continue
+        extra = extra_mod_dicts.get(name)
+        if extra is not None:
+            saved, saved_items = extra
+        else:
+            saved = _boot_mod_dicts.get(name)
+            if saved is None:
+                continue
+            saved_items = _boot_mod_items[name]
+        md = _b_getattr(orig_mod, "__dict__", None)
+        if _b_isinstance(md, _b_dict):
+            _restore_mod_dict(md, saved, saved_items)
 
 
 def _restore_importer_cache(orig_pic):
-    pic = sys.path_importer_cache
-    for k in list(pic.keys()):
+    pic = _b_sys.path_importer_cache
+    for k in _b_list(pic.keys()):
         if k not in orig_pic:
-            if not (isinstance(k, str) and k.startswith(_stdlib_prefix)):
-                pic.pop(k, None)
+            pic.pop(k, None)
         elif pic.get(k) is not orig_pic[k]:
             pic[k] = orig_pic[k]
     for k, v in orig_pic.items():
         if k not in pic:
             pic[k] = v
-        elif not (isinstance(k, str) and k.startswith(_stdlib_prefix)):
-            inv = getattr(v, "invalidate_caches", None)
-            if callable(inv):
+        elif not (_b_isinstance(k, _b_str) and k.startswith(_stdlib_prefix)):
+            inv = _b_getattr(v, "invalidate_caches", None)
+            if _b_callable(inv):
                 inv()
 
 
 def _restore_env(orig_env):
-    env = os.environ
-    for k in list(env.keys()):
+    env = _b_os.environ
+    for k in _b_list(env.keys()):
         if k not in orig_env:
             del env[k]
     for k, v in orig_env.items():
@@ -292,6 +336,29 @@ def _run_pytest_module(mod, mod_name):
     return passed, failed, errors, skipped, failures
 
 
+def _init_boot_snapshot():
+    mods = _b_dict(_b_sys_modules)
+    _boot_modules.clear()
+    _boot_modules.update(mods)
+    _boot_mod_dicts.clear()
+    _boot_mod_items.clear()
+    for name, m in mods.items():
+        if m is None:
+            continue
+        md = _b_getattr(m, "__dict__", None)
+        if _b_isinstance(md, _b_dict):
+            snap = _b_dict(md)
+            _boot_mod_dicts[name] = snap
+            _boot_mod_items[name] = _b_tuple(snap.items())
+
+
+def _safe_format_exc():
+    try:
+        return _format_exc()
+    except _b_BaseException:
+        return "BaseException\n"
+
+
 def _handle_request(req, seq):
     req_id = req.get("id", seq)
     mode = req.get("mode", "unittest")
@@ -302,15 +369,25 @@ def _handle_request(req, seq):
     env_overrides = req.get("env")
     req_cwd = req.get("cwd")
 
-    orig_path = sys.path[:]
-    orig_meta_path = sys.meta_path[:]
-    orig_path_hooks = sys.path_hooks[:]
-    orig_pic = dict(sys.path_importer_cache)
-    orig_env = dict(os.environ)
-    orig_cwd = os.getcwd()
-    orig_argv = sys.argv[:]
-    orig_filters = warnings.filters[:]
-    pre_modules = dict(sys.modules)
+    orig_path = _b_sys.path[:]
+    orig_meta_path = _b_sys.meta_path[:]
+    orig_path_hooks = _b_sys.path_hooks[:]
+    orig_pic = _b_dict(_b_sys.path_importer_cache)
+    orig_env = _b_dict(_b_os.environ)
+    orig_cwd = _b_os.getcwd()
+    orig_argv = _b_sys.argv[:]
+    orig_filters = _b_warnings.filters[:]
+    pre_modules = _b_dict(_b_sys_modules)
+    extra_mod_dicts = {}
+    for name, m in pre_modules.items():
+        if m is None:
+            continue
+        if name in _boot_mod_dicts and m is _boot_modules.get(name):
+            continue
+        md = _b_getattr(m, "__dict__", None)
+        if _b_isinstance(md, _b_dict):
+            snap = _b_dict(md)
+            extra_mod_dicts[name] = (snap, _b_tuple(snap.items()))
 
     cap_out = io.StringIO()
     cap_err = io.StringIO()
@@ -327,14 +404,14 @@ def _handle_request(req, seq):
         stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else "test"
         mod_name = f"_btest_mod_{seq}_{stem}"
 
-    t0 = time.perf_counter()
+    t0 = _perf_counter()
     try:
         new_paths = []
-        if isinstance(extra_paths, list):
+        if _b_isinstance(extra_paths, _b_list):
             for p in extra_paths:
-                if isinstance(p, str) and p and p not in new_paths:
+                if _b_isinstance(p, _b_str) and p and p not in new_paths:
                     new_paths.append(p)
-        if isinstance(repo, str) and repo and repo not in new_paths:
+        if _b_isinstance(repo, _b_str) and repo and repo not in new_paths:
             new_paths.append(repo)
         if filepath:
             fdir = os.path.dirname(os.path.abspath(filepath))
@@ -343,21 +420,21 @@ def _handle_request(req, seq):
         for p in orig_path:
             if p not in new_paths:
                 new_paths.append(p)
-        sys.path[:] = new_paths
+        _b_sys.path[:] = new_paths
 
-        if isinstance(env_overrides, dict):
+        if _b_isinstance(env_overrides, _b_dict):
             for k, v in env_overrides.items():
                 if v is None:
-                    os.environ.pop(str(k), None)
+                    _b_os.environ.pop(_b_str(k), None)
                 else:
-                    os.environ[str(k)] = str(v)
+                    _b_os.environ[_b_str(k)] = _b_str(v)
 
-        if isinstance(req_cwd, str) and req_cwd:
-            os.chdir(req_cwd)
+        if _b_isinstance(req_cwd, _b_str) and req_cwd:
+            _b_os.chdir(req_cwd)
 
-        sys.argv[:] = [filepath] if filepath else [""]
-        sys.stdout = cap_out
-        sys.stderr = cap_err
+        _b_sys.argv[:] = [filepath] if filepath else [""]
+        _b_sys.stdout = cap_out
+        _b_sys.stderr = cap_err
 
         if mode not in ("unittest", "pytest", "exec"):
             errors = 1
@@ -365,8 +442,8 @@ def _handle_request(req, seq):
                 "name": "<request>",
                 "traceback": f"ValueError: unknown mode {mode!r}, expected unittest, pytest or exec\n",
             })
-        elif "tests" in req and (mode != "unittest" or not isinstance(tests, list)
-                                 or not all(isinstance(s, str) and s for s in tests)):
+        elif "tests" in req and (mode != "unittest" or not _b_isinstance(tests, _b_list)
+                                 or not all(_b_isinstance(s, _b_str) and s for s in tests)):
             errors = 1
             failures.append({
                 "name": "<request>",
@@ -382,7 +459,7 @@ def _handle_request(req, seq):
             try:
                 _load_isolated_module(filepath, "__main__")
                 passed = 1
-            except SystemExit as se:
+            except _b_SystemExit as se:
                 if se.code is None or se.code == 0:
                     passed = 1
                 else:
@@ -391,59 +468,61 @@ def _handle_request(req, seq):
                         "name": filepath,
                         "traceback": f"SystemExit: {se.code}\n",
                     })
-            except BaseException:
+            except _b_BaseException:
                 errors = 1
                 failures.append({
                     "name": filepath,
-                    "traceback": traceback.format_exc(),
+                    "traceback": _safe_format_exc(),
                 })
         elif mode == "pytest":
             try:
                 mod = _load_isolated_module(filepath, mod_name)
                 passed, failed, errors, skipped, failures = _run_pytest_module(mod, mod_name)
-            except BaseException:
+            except _b_BaseException:
                 errors = 1
                 failures.append({
                     "name": filepath,
-                    "traceback": traceback.format_exc(),
+                    "traceback": _safe_format_exc(),
                 })
         else:
             try:
                 mod = _load_isolated_module(filepath, mod_name)
                 passed, failed, errors, skipped, failures = _run_unittest_module(mod, tests)
-            except BaseException:
+            except _b_BaseException:
                 errors = 1
                 failures.append({
                     "name": filepath,
-                    "traceback": traceback.format_exc(),
+                    "traceback": _safe_format_exc(),
                 })
     finally:
-        sys.stdout = cap_out
-        sys.stderr = cap_err
+        _b_sys.stdout = cap_out
+        _b_sys.stderr = cap_err
         mod = None
         try:
-            _cleanup_modules(mod_name, pre_modules)
+            _cleanup_modules(mod_name, pre_modules, extra_mod_dicts)
+            _b_sys.stdout = cap_out
+            _b_sys.stderr = cap_err
             if filepath:
-                linecache.cache.pop(filepath, None)
+                _b_linecache.cache.pop(filepath, None)
             if (seq & 7) == 0:
                 _collect()
         finally:
-            sys.stdout = _proto_err
-            sys.stderr = _proto_err
+            _b_sys.stdout = _proto_err
+            _b_sys.stderr = _proto_err
         try:
-            if os.getcwd() != orig_cwd:
-                os.chdir(orig_cwd)
-        except OSError:
+            if _b_os.getcwd() != orig_cwd:
+                _b_os.chdir(orig_cwd)
+        except _b_OSError:
             pass
-        sys.path[:] = orig_path
-        sys.meta_path[:] = orig_meta_path
-        sys.path_hooks[:] = orig_path_hooks
+        _b_sys.path[:] = orig_path
+        _b_sys.meta_path[:] = orig_meta_path
+        _b_sys.path_hooks[:] = orig_path_hooks
         _restore_importer_cache(orig_pic)
-        sys.argv[:] = orig_argv
-        warnings.filters[:] = orig_filters
+        _b_sys.argv[:] = orig_argv
+        _b_warnings.filters[:] = orig_filters
         _restore_env(orig_env)
 
-    duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    duration_ms = round((_perf_counter() - t0) * 1000.0, 3)
     ok = (failed == 0 and errors == 0)
     return {
         "id": req_id,
@@ -467,8 +546,8 @@ def _worker_main():
             continue
         seq += 1
         try:
-            req = json.loads(line)
-        except Exception:
+            req = _json_loads(line)
+        except _b_Exception:
             resp = {
                 "id": None,
                 "ok": False,
@@ -481,14 +560,14 @@ def _worker_main():
                 "stderr": "",
                 "failures": [{
                     "name": "<protocol>",
-                    "traceback": traceback.format_exc(),
+                    "traceback": _safe_format_exc(),
                 }],
             }
-            _proto_out.write(json.dumps(resp) + "\n")
+            _proto_out.write(_json_dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
-        if not isinstance(req, dict):
+        if not _b_isinstance(req, _b_dict):
             resp = {
                 "id": None,
                 "ok": False,
@@ -504,37 +583,37 @@ def _worker_main():
                     "traceback": "ValueError: request must be a JSON object\n",
                 }],
             }
-            _proto_out.write(json.dumps(resp) + "\n")
+            _proto_out.write(_json_dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
         cmd = req.get("cmd")
         if cmd == "quit":
-            for _rmod in list(_runner_cache.values()):
-                _sd = getattr(_rmod, "shutdown", None)
-                if callable(_sd):
+            for _rmod in _b_list(_runner_cache.values()):
+                _sd = _b_getattr(_rmod, "shutdown", None)
+                if _b_callable(_sd):
                     try:
                         _sd()
-                    except BaseException:
+                    except _b_BaseException:
                         pass
             break
         if cmd == "ping":
-            _proto_out.write(json.dumps({"id": req.get("id", seq), "ok": True, "pong": True, "runner_hook": True}) + "\n")
+            _proto_out.write(_json_dumps({"id": req.get("id", seq), "ok": True, "pong": True, "runner_hook": True}) + "\n")
             _proto_out.flush()
             continue
 
         runner_name = req.get("runner")
-        if isinstance(runner_name, str) and runner_name:
+        if _b_isinstance(runner_name, _b_str) and runner_name:
             try:
                 rmod = _runner_cache.get(runner_name)
                 if rmod is None:
                     rpath = req.get("runner_path")
-                    if isinstance(rpath, str) and rpath and rpath not in sys.path:
-                        sys.path.insert(0, rpath)
+                    if _b_isinstance(rpath, _b_str) and rpath and rpath not in _b_sys.path:
+                        _b_sys.path.insert(0, rpath)
                     rmod = __import__(runner_name, fromlist=["handle_request"])
                     _runner_cache[runner_name] = rmod
                 resp = rmod.handle_request(req, seq)
-            except BaseException:
+            except _b_BaseException:
                 resp = {
                     "id": req.get("id", seq),
                     "ok": False,
@@ -547,21 +626,22 @@ def _worker_main():
                     "stderr": "",
                     "failures": [{
                         "name": "<runner>",
-                        "traceback": traceback.format_exc(),
+                        "traceback": _safe_format_exc(),
                     }],
                 }
             finally:
-                sys.stdout = _proto_err
-                sys.stderr = _proto_err
-            _proto_out.write(json.dumps(resp) + "\n")
+                _b_sys.stdout = _proto_err
+                _b_sys.stderr = _proto_err
+            _proto_out.write(_json_dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
         resp = _handle_request(req, seq)
-        _proto_out.write(json.dumps(resp) + "\n")
+        _proto_out.write(_json_dumps(resp) + "\n")
         _proto_out.flush()
 
 
+_init_boot_snapshot()
 _worker_main()
 "#
 

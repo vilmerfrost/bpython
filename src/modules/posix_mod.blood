@@ -2725,11 +2725,12 @@ pub fn posix_execve(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @func posix.fchown
 pub fn posix_fchown(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "fchown")?
-    check_args(w, mut t, args, "fchown", 3, 3)?
-    let fd = mod_as_i32(w, mut t, arg(w, args, 0))?
-    let uid = mod_as_ssize(w, mut t, arg(w, args, 1))?
-    let gid = mod_as_ssize(w, mut t, arg(w, args, 2))?
+    let names: Vec<u64> = [S_FD, S_UID, S_GID]
+    let out: Vec<Val> = [NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "fchown", names, 0, 3, 3, mut out)?
+    let fd = mod_as_i32(w, mut t, out[0])?
+    let uid = mod_as_ssize(w, mut t, out[1])?
+    let gid = mod_as_ssize(w, mut t, out[2])?
     if uid < -1 || uid > 0xFFFF_FFFF || gid < -1 || gid > 0xFFFF_FFFF {
         fail overflow_error(w, mut t,
             "uid/gid argument out of range")
