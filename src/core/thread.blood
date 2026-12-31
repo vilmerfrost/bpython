@@ -93,8 +93,16 @@ pub linear struct Thread {
     /// so spawning workers, starting `signal_pump`, and `os.fork` reset have
     /// zero overhead on the hot `World` borrow path).
     pub world_owner: Vec<WorldOwner>
-    /// Per-thread native JIT cache of compiled hot range loops.
+    /// Per-thread native JIT cache of compiled hot loops.
     pub jit_cache: Vec<JitEntry>
+    /// O(1) index from `(code_id, loop_pc, type_sig)` -> `0` (rejected) or `idx + 1`.
+    pub jit_index: Map<u64, u64>
+    /// Back-edge hotness counters for `while` loops (`(code_id << 20) | loop_pc`).
+    pub jit_hot: Map<u64, u64>
+    /// Reusable GC scratch buffers to avoid Vec reallocations on every collection.
+    pub gc_objs: Vec<u64>
+    pub gc_refs: Vec<i64>
+    pub gc_children: Vec<u64>
 }
 
 pub fn Thread.new(tid: u64) -> Thread {
@@ -146,6 +154,11 @@ pub fn Thread.new(tid: u64) -> Thread {
         state_node: 0,
         world_owner: [],
         jit_cache: [],
+        jit_index: Map.new(),
+        jit_hot: Map.new(),
+        gc_objs: [],
+        gc_refs: [],
+        gc_children: [],
     }
 }
 

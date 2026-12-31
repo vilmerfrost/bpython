@@ -8,7 +8,8 @@
 namespace bpython
 
 pub const PY_LOCK_POOL_SIZE: u64 = 64
-pub const MAIN_LOCK_SEM: u64 = PY_LOCK_POOL_SIZE
+pub const PY_LOCK_POOL_EXHAUSTED: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const MAIN_LOCK_SEM: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 pub linear struct ReaperHandle {
     pub sink: std.sync.Sink<std.sys.Thread<()>>
@@ -189,35 +190,51 @@ pub fn world_drain_sems(w: World) {
     while w.main_lock_sem.try_acquire(1) {}
 }
 
-pub fn world_py_lock_drain(w: World, idx: u64) {
+pub fn world_py_lock_drain(w: World, idx: u64) needs { Sys } {
     if idx == MAIN_LOCK_SEM {
         while w.main_lock_sem.try_acquire(1) {}
         return
     }
-    while w.py_locks[idx].try_acquire(1) {}
+    if idx < PY_LOCK_POOL_SIZE {
+        while w.py_locks[idx].try_acquire(1) {}
+        return
+    }
+    FcntlHost.psem_drain(idx - PY_LOCK_POOL_SIZE)
 }
 
-pub fn world_py_lock_acquire(w: World, idx: u64) {
+pub fn world_py_lock_acquire(w: World, idx: u64) needs { Sys } {
     if idx == MAIN_LOCK_SEM {
         w.main_lock_sem.acquire(1)
         return
     }
-    w.py_locks[idx].acquire(1)
+    if idx < PY_LOCK_POOL_SIZE {
+        w.py_locks[idx].acquire(1)
+        return
+    }
+    FcntlHost.psem_acquire(idx - PY_LOCK_POOL_SIZE)
 }
 
-pub fn world_py_lock_acquire_timeout(w: World, idx: u64, ns: i64) -> bool {
+pub fn world_py_lock_acquire_timeout(w: World, idx: u64, ns: i64) -> bool
+    needs { Sys } {
     if idx == MAIN_LOCK_SEM {
         return w.main_lock_sem.acquire_timeout(1, std.time.Duration { ns: ns })
     }
-    w.py_locks[idx].acquire_timeout(1, std.time.Duration { ns: ns })
+    if idx < PY_LOCK_POOL_SIZE {
+        return w.py_locks[idx].acquire_timeout(1, std.time.Duration { ns: ns })
+    }
+    FcntlHost.psem_acquire_timeout(idx - PY_LOCK_POOL_SIZE, ns) != 0
 }
 
-pub fn world_py_lock_release(w: World, idx: u64) {
+pub fn world_py_lock_release(w: World, idx: u64) needs { Sys } {
     if idx == MAIN_LOCK_SEM {
         w.main_lock_sem.release(1)
         return
     }
-    w.py_locks[idx].release(1)
+    if idx < PY_LOCK_POOL_SIZE {
+        w.py_locks[idx].release(1)
+        return
+    }
+    FcntlHost.psem_release(idx - PY_LOCK_POOL_SIZE)
 }
 
 /// The services a runtime function may reach. Every member is shareable, so

@@ -147,9 +147,9 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
             return true
         }
         let sem = if is_main { MAIN_LOCK_SEM } else { py_sem_alloc(w) }
-        if !is_main && sem >= PY_LOCK_POOL_SIZE {
-            // Pool saturated (>2048 concurrent blocked waiters): restore state
-            // if no other waiters are queued, then spin-yield fallback.
+        if !is_main && sem == PY_LOCK_POOL_EXHAUSTED {
+            // Dynamic semaphore pool saturated (>65,600 concurrent blocked waiters):
+            // restore state if no other waiters are queued, then sleep-yield fallback.
             if ld(w, wait_slot) == 0 {
                 let _ = mem_cas(w, held_slot, 2, 1)
             }
@@ -160,7 +160,7 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
                     return false
                 }
                 thread_detach(w, mut t)
-                std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
                 thread_attach(w, mut t)
             }
         }
@@ -288,7 +288,8 @@ priv fn word_lock_acquire(w: World, mut t: Thread, a: u64, wait_slot: u64,
     }
 }
 
-fn word_lock_release(w: World, a: u64, wait_slot: u64, held_slot: u64) -> bool {
+fn word_lock_release(w: World, a: u64, wait_slot: u64, held_slot: u64) -> bool
+    needs { Sys } {
     if mem_cas(w, held_slot, 1, 0) { return true }
     if ld_acq(w, held_slot) == 0 { return false }
     let lk = obj_lock_leaf(w, a)
@@ -353,7 +354,7 @@ pub fn lock_try_acquire_raw(w: World, mut t: Thread, a: u64) -> bool
     } catch { PyErr { .. } => false }
 }
 
-pub fn lock_release_raw(w: World, a: u64) -> bool {
+pub fn lock_release_raw(w: World, a: u64) -> bool needs { Sys } {
     word_lock_release(w, a, a + LOCK_SEM, a + LOCK_HELD)
 }
 

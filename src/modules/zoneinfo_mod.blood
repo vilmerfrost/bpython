@@ -143,7 +143,7 @@ fn zi_parse_abbr(raw: [u8], mut pos: u64) -> Option<(u64, u64)> {
             }
             pos += 1
         }
-        if pos >= n || pos - start < 3 { return .None }
+        if pos >= n { return .None }
         let end = pos
         pos += 1
         return .Some((start, end))
@@ -152,7 +152,7 @@ fn zi_parse_abbr(raw: [u8], mut pos: u64) -> Option<(u64, u64)> {
     while pos < n && zi_is_alpha(raw[pos]) {
         pos += 1
     }
-    if pos - start < 3 { return .None }
+    if pos == start { return .None }
     .Some((start, pos))
 }
 
@@ -255,29 +255,33 @@ fn zi_parse_rule(raw: [u8], mut pos: u64)
     .Some((kind, a, b, c, sec))
 }
 
+fn zi_bytes_repr(w: World, mut t: Thread, raw: [u8]) -> str needs { Sys } {
+    let bv = bytes_new(w, mut t, raw)
+    defer decref(w, mut t, bv)
+    repr_text(w, mut t, bv) ?? "b''"
+}
+
 fn zi_parse_tzstr(w: World, mut t: Thread, raw: [u8]) -> u64
     needs { Sys } fails { PyErr } {
     let n = raw.len()
     if n == 0 { return 0 }
+    let raw_repr = zi_bytes_repr(w, mut t, raw)
     if !raw.is_valid_utf8() {
-        fail value_error(w, mut t, "Invalid TZ string: invalid UTF-8")
+        fail value_error(w, mut t, "Invalid STD format in $raw_repr")
     }
-    let raw_v = str_from_utf8(w, mut t, raw)
-    defer decref(w, mut t, raw_v)
-    let raw_s = str_text(w, raw_v.bits)
     for b in raw {
         if b == 0u8 {
-            fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+            fail value_error(w, mut t, "Invalid STD format in $raw_repr")
         }
     }
     let pos: u64 = 0
     let (s0, s1) = match zi_parse_abbr(raw, mut pos) {
         .Some(p) => p,
-        .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+        .None => fail value_error(w, mut t, "Invalid STD format in $raw_repr"),
     }
     let std_raw_off = match zi_parse_hms(raw, mut pos, 24, false) {
         .Some(v) => v,
-        .None => fail value_error(w, mut t, "Invalid STD offset in $raw_s"),
+        .None => fail value_error(w, mut t, "Invalid STD offset in $raw_repr"),
     }
     // POSIX sign convention is inverted relative to UTC offset!
     let std_off = -std_raw_off
@@ -300,7 +304,7 @@ fn zi_parse_tzstr(w: World, mut t: Thread, raw: [u8]) -> u64
     if pos < n {
         let (d0, d1) = match zi_parse_abbr(raw, mut pos) {
             .Some(p) => p,
-            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+            .None => fail value_error(w, mut t, "Invalid DST format in $raw_repr"),
         }
         has_dst = 1
         dst_name = str_from_utf8(w, mut t, raw[d0..d1])
@@ -308,31 +312,31 @@ fn zi_parse_tzstr(w: World, mut t: Thread, raw: [u8]) -> u64
             let dro = match zi_parse_hms(raw, mut pos, 24, false) {
                 .Some(v) => v,
                 .None => fail value_error(w, mut t,
-                    "Invalid DST offset in $raw_s"),
+                    "Invalid DST offset in $raw_repr"),
             }
             dst_off = -dro
         }
         if pos >= n || raw[pos] != ',' {
-            fail value_error(w, mut t, "Missing transition rules: $raw_s")
+            fail value_error(w, mut t, "Invalid DST offset in $raw_repr")
         }
         pos += 1
         let sr = match zi_parse_rule(raw, mut pos) {
             .Some(r) => r,
-            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+            .None => fail value_error(w, mut t, "Malformed transition rule in TZ string: $raw_repr"),
         }
         sk = sr.0; sa = sr.1; sb = sr.2; sc = sr.3; ssec = sr.4
         if pos >= n || raw[pos] != ',' {
-            fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+            fail value_error(w, mut t, "Missing transition rules in TZ string: $raw_repr")
         }
         pos += 1
         let er = match zi_parse_rule(raw, mut pos) {
             .Some(r) => r,
-            .None => fail value_error(w, mut t, "Invalid TZ string: $raw_s"),
+            .None => fail value_error(w, mut t, "Malformed transition rule in TZ string: $raw_repr"),
         }
         ek = er.0; ea = er.1; eb = er.2; ec = er.3; esec = er.4
     }
     if pos != n {
-        fail value_error(w, mut t, "Invalid TZ string: $raw_s")
+        fail value_error(w, mut t, "Extraneous characters at end of TZ string: $raw_repr")
     }
     let blk = alloc_raw(w, mut t, TZS_WORDS)
     sti(w, blk + TZS_STD_OFF, std_off)
@@ -459,9 +463,10 @@ fn zi_load_tzif(w: World, mut t: Thread, a: u64, raw: [u8])
 
     // Validate transition indices
     for i in 0..n_time {
-        if raw[trans_idx_off + i].to_u64() >= n_type {
+        let ti = raw[trans_idx_off + i].to_u64()
+        if ti >= n_type {
             fail value_error(w, mut t,
-                "Invalid TZif file: transition index out of range")
+                "Invalid transition index found while reading TZif: $ti")
         }
     }
 
@@ -780,10 +785,21 @@ fn zi_check_dt(w: World, mut t: Thread, dt: Val, allow_none: bool,
     fname: str) -> bool needs { Sys } fails { PyErr } {
     if dt.bits == NONE.bits {
         if allow_none { return false }
-        fail type_error(w, mut t,
-            "$fname() argument must be a datetime instance, not NoneType")
+        fail type_error(w, mut t, "fromutc: argument must be a datetime")
     }
     if !is_instance_plain(w, dt, T_DATETIME) {
+        if !allow_none {
+            fail type_error(w, mut t, "fromutc: argument must be a datetime")
+        }
+        // Match CPython _zoneinfo: utcoffset/dst/tzname probe date/time attrs.
+        let k1 = str_new(w, mut t, "toordinal")
+        defer decref(w, mut t, k1)
+        let r1 = obj_getattr(w, mut t, dt, k1)?
+        decref(w, mut t, r1)
+        let k2 = str_new(w, mut t, "hour")
+        defer decref(w, mut t, k2)
+        let r2 = obj_getattr(w, mut t, dt, k2)?
+        decref(w, mut t, r2)
         fail type_error2(w, mut t,
             "$fname() argument must be a datetime instance, not ",
             tname(w, dt))
@@ -917,10 +933,19 @@ pub fn zi_new(w: World, mut t: Thread, cls: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let names: Vec<u64> = [S_KEY]
     let out: Vec<Val> = [NULL]
-    unpack_args(w, mut t, args, "ZoneInfo", names, 0, 1, 1, mut out)?
+    let nkw = args_nkw(w, args)
+    let total = args.n + nkw
+    if total > 1 {
+        fail type_error(w, mut t, "function takes at most 1 argument ($total given)")
+    }
+    if total == 0 {
+        fail type_error(w, mut t, "function missing required argument 'key' (pos 1)")
+    }
+    unpack_args(w, mut t, args, "function", names, 0, 1, 1, mut out)?
     let key_v = out[0]
     if !has_flag(w, key_v, TPF_STR) {
-        fail type_error2(w, mut t, "ZoneInfo() argument 'key' must be str, not ",
+        fail type_error2(w, mut t,
+            "expected str, bytes or os.PathLike object, not ",
             tname(w, key_v))
     }
     // Check weak cache first
@@ -1021,7 +1046,10 @@ pub fn zi_clear_cache(w: World, mut t: Thread, cls: Val, args: Args) -> Val
 pub fn zi_unpickle(w: World, mut t: Thread, cls: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "_unpickle")?
-    check_args(w, mut t, args, "_unpickle", 2, 2)?
+    if args.n != 2 {
+        fail type_error(w, mut t,
+            "_unpickle() takes exactly 2 positional arguments (${args.n} given)")
+    }
     let key_v = arg(w, args, 0)
     let from_c = mod_as_i32(w, mut t, arg(w, args, 1))?
     if from_c != 0i32 {
@@ -1084,12 +1112,22 @@ pub fn zi_repr(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
     str_new(w, mut t, "$cls_nm.from_file(...)")
 }
 
+fn zi_unpack_dt_arg(w: World, mut t: Thread, args: Args, fname: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let nkw = args_nkw(w, args)
+    if args.n + nkw > 1 {
+        fail type_error(w, mut t, "$fname() takes at most 1 argument (${args.n + nkw} given)")
+    }
+    if args.n != 1 || nkw != 0 {
+        fail type_error(w, mut t, "$fname() takes exactly 1 positional argument (${args.n} given)")
+    }
+    arg(w, args, 0)
+}
+
 // @meth T_ZONEINFO.utcoffset
 pub fn zi_utcoffset(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "utcoffset")?
-    check_args(w, mut t, args, "utcoffset", 1, 1)?
-    let dt = arg(w, args, 0)
+    let dt = zi_unpack_dt_arg(w, mut t, args, "utcoffset")?
     if !zi_check_dt(w, mut t, dt, true, "utcoffset")? {
         if zi_is_fixed_offset(w, slf.bits) {
             let (off, _, _) = zi_fixed_tt(w, slf.bits)
@@ -1105,9 +1143,7 @@ pub fn zi_utcoffset(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @meth T_ZONEINFO.dst
 pub fn zi_dst(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "dst")?
-    check_args(w, mut t, args, "dst", 1, 1)?
-    let dt = arg(w, args, 0)
+    let dt = zi_unpack_dt_arg(w, mut t, args, "dst")?
     if !zi_check_dt(w, mut t, dt, true, "dst")? {
         if zi_is_fixed_offset(w, slf.bits) {
             let (_, d, _) = zi_fixed_tt(w, slf.bits)
@@ -1123,9 +1159,7 @@ pub fn zi_dst(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // @meth T_ZONEINFO.tzname
 pub fn zi_tzname(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
-    no_kwargs(w, mut t, args, "tzname")?
-    check_args(w, mut t, args, "tzname", 1, 1)?
-    let dt = arg(w, args, 0)
+    let dt = zi_unpack_dt_arg(w, mut t, args, "tzname")?
     if !zi_check_dt(w, mut t, dt, true, "tzname")? {
         if zi_is_fixed_offset(w, slf.bits) {
             let (_, _, nm_v) = zi_fixed_tt(w, slf.bits)
@@ -1144,7 +1178,10 @@ pub fn zi_tzname(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 pub fn zi_fromutc(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "fromutc")?
-    check_args(w, mut t, args, "fromutc", 1, 1)?
+    if args.n != 1 {
+        fail type_error(w, mut t,
+            "ZoneInfo.fromutc() takes exactly one argument (${args.n} given)")
+    }
     let dt = arg(w, args, 0)
     let _ = zi_check_dt(w, mut t, dt, false, "fromutc")?
     if ldv(w, dt.bits + DT_TZ).bits != slf.bits {

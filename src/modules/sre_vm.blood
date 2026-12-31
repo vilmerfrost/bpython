@@ -451,8 +451,8 @@ fn sre_count(w: World, mut t: Thread, mut st: SreState, code: [u32],
                         while ptr < end {
                             let b = wldb(w, inp.data, ptr)
                             let ok = b == ' ' || (b >= 9 && b <= 13)
-                                || (b >= 128 && cat == SRE_CAT_UNI_SPACE
-                                    && uni_isspace(b.to_u32()))
+                                || (cat == SRE_CAT_UNI_SPACE
+                                    && ((b >= 28 && b <= 31) || b == 133 || b == 160))
                             if !ok { break }
                             ptr += 1
                         }
@@ -1957,6 +1957,138 @@ fn sre_try_fast_u8_match(w: World, mut st: SreState, code: [u32],
     }
 }
 
+/// Fast byte-level predicate for a single `SRE_OP_IN` element (`CATEGORY`, `RANGE`, `CHARSET`).
+/// Returns `0` = does not match, `1` = matches, `-1` = unsupported class.
+@inline
+fn sre_u8_class_match(code: [u32], in_body: u64, b: u8) -> i64 {
+    let c0 = code[in_body]
+    if c0 == SRE_OP_CATEGORY && code[in_body + 2] == SRE_OP_FAILURE {
+        let cat = code[in_body + 1]
+        if cat == SRE_CAT_DIGIT || cat == SRE_CAT_UNI_DIGIT {
+            return if b >= '0' && b <= '9' { 1 } else { 0 }
+        }
+        if cat == SRE_CAT_WORD || cat == SRE_CAT_UNI_WORD {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9') || b == '_'
+                || (b >= 128 && cat == SRE_CAT_UNI_WORD && sre_uni_is_word(b.to_u32()))
+            return if ok { 1 } else { 0 }
+        }
+        return -1
+    }
+    if c0 == SRE_OP_RANGE && code[in_body + 3] == SRE_OP_FAILURE {
+        let lo = code[in_body + 1]
+        let hi = code[in_body + 2]
+        if hi >= 256 { return -1 }
+        return if b >= lo.to_u8() && b <= hi.to_u8() { 1 } else { 0 }
+    }
+    if c0 == SRE_OP_CHARSET && code[in_body + 9] == SRE_OP_FAILURE {
+        let u = b.to_u32()
+        return if ((code[in_body + 1 + (u >> 5).to_u64()] >> (u & 31)) & 1) != 0 {
+            1
+        } else { 0 }
+    }
+    -1
+}
+
+/// SWAR pivot search for prefix-less patterns starting with
+/// `[MARK?] REPEAT_ONE(class, minc>=1, MAXREPEAT) [MARK?] LITERAL(pivot)`
+/// (such as `(\w+)@(\w+)\.com`) where `pivot` is disjoint from `class`.
+/// Jumps straight to `pivot` with `str_find_byte`, scans backward for `class`,
+/// and finishes the tail with `sre_try_fast_u8_match`.
+/// Returns `1` (matched), `0` (no match), or `-1` (pattern shape not applicable).
+fn sre_try_pivot_u8_search(w: World, mut st: SreState, code: [u32], pat0: u64)
+    -> i64 {
+    let p = pat0
+    let m0: i64 = -1
+    if code[p] == SRE_OP_MARK {
+        m0 = code[p + 1].to_i64()
+        p += 2
+    }
+    if code[p] != SRE_OP_REPEAT_ONE { return -1 }
+    let skip = code[p + 1].to_u64()
+    let minc = code[p + 2].to_u64()
+    let maxc = code[p + 3].to_u64()
+    if minc == 0 || maxc != SRE_MAXREPEAT || code[p + 4] != SRE_OP_IN {
+        return -1
+    }
+    let in_body = p + 6
+    let after_rep = p + 1 + skip
+    let m1: i64 = -1
+    let tp = after_rep
+    if code[tp] == SRE_OP_MARK {
+        m1 = code[tp + 1].to_i64()
+        tp += 2
+    }
+    if code[tp] != SRE_OP_LITERAL { return -1 }
+    let pivot = code[tp + 1]
+    if pivot >= 256 { return -1 }
+    // Verify class is supported and strictly disjoint from pivot byte.
+    let dis = sre_u8_class_match(code, in_body, pivot.to_u8())
+    if dis != 0 { return -1 }
+    let tail_pat = tp + 2
+
+    let data = st.inp.data
+    let start_bound = st.start
+    let end = st.end
+    let scan = start_bound + minc
+    let is_word_cat = code[in_body] == SRE_OP_CATEGORY
+        && code[in_body + 2] == SRE_OP_FAILURE
+        && (code[in_body + 1] == SRE_CAT_WORD
+            || code[in_body + 1] == SRE_CAT_UNI_WORD)
+    let is_uni_word = is_word_cat && code[in_body + 1] == SRE_CAT_UNI_WORD
+    while scan < end {
+        let hit = str_find_byte(w, data, pivot, scan, end)
+        if hit < 0 { return 0 }
+        let ppos = hit.to_u64()
+        // Walk backwards over the maximal class run preceding `pivot`.
+        let run_start = ppos
+        if is_word_cat {
+            while run_start > start_bound {
+                let b = wldb(w, data, run_start - 1)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '_'
+                    || (is_uni_word && b >= 128 && sre_uni_is_word(b.to_u32()))) {
+                    break
+                }
+                run_start -= 1
+            }
+        } else {
+            while run_start > start_bound {
+                let b = wldb(w, data, run_start - 1)
+                if sre_u8_class_match(code, in_body, b) != 1 { break }
+                run_start -= 1
+            }
+        }
+        if ppos - run_start >= minc {
+            st.start = run_start
+            st.ptr = ppos + 1
+            st.lastmark = -1
+            st.lastindex = -1
+            if m0 >= 0 {
+                st.marks[m0.to_u64()] = run_start.to_i64()
+                st.lastmark = m0
+            }
+            if m1 >= 0 {
+                st.marks[m1.to_u64()] = ppos.to_i64()
+                if m1 > st.lastmark { st.lastmark = m1 }
+                if (m1 & 1) != 0 { st.lastindex = (m1 >> 1) + 1 }
+            }
+            let fr = sre_try_fast_u8_match(w, mut st, code, tail_pat)
+            if fr < 0 {
+                st.start = start_bound
+                st.lastmark = -1
+                st.lastindex = -1
+                return -1
+            }
+            if fr == 1 { return 1 }
+            st.lastmark = -1
+            st.lastindex = -1
+        }
+        scan = ppos + 1
+    }
+    0
+}
+
 pub fn sre_match(w: World, mut t: Thread, mut st: SreState, code: [u32])
     -> i64 needs { Sys } fails { PyErr } {
     sre_match_inner(w, mut t, mut st, code, 0, true)?
@@ -2016,8 +2148,17 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
             st.start = ptr
             st.ptr = ptr + prefix_skip
             if (flags & SRE_INFO_LITERAL) != 0 { return 1 }
-            let status = sre_match_inner(w, mut t, mut st, code,
-                pat + 2 * prefix_skip, false)?
+            let tail_pat = pat + 2 * prefix_skip
+            let status = if fast_u8 {
+                let fr = sre_try_fast_u8_match(w, mut st, code, tail_pat)
+                if fr >= 0 { fr } else {
+                    st.lastmark = -1
+                    st.lastindex = -1
+                    sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
+                }
+            } else {
+                sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
+            }
             if status != 0 { return status }
             ptr += 1
             st.lastmark = -1
@@ -2089,6 +2230,10 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
 
     if has_charset {
         st.must_advance = false
+        if fast_u8 {
+            let pr = sre_try_pivot_u8_search(w, mut st, code, pat)
+            if pr >= 0 { return pr }
+        }
         let fast_bitmap = fast_u8 && code[charset_pos] == SRE_OP_CHARSET
             && code[charset_pos + 9] == SRE_OP_FAILURE
         loop {
@@ -2110,7 +2255,16 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
             if ptr >= end { return 0 }
             st.start = ptr
             st.ptr = ptr
-            let status = sre_match_inner(w, mut t, mut st, code, pat, false)?
+            let status = if fast_u8 {
+                let fr = sre_try_fast_u8_match(w, mut st, code, pat)
+                if fr >= 0 { fr } else {
+                    st.lastmark = -1
+                    st.lastindex = -1
+                    sre_match_inner(w, mut t, mut st, code, pat, false)?
+                }
+            } else {
+                sre_match_inner(w, mut t, mut st, code, pat, false)?
+            }
             if status != 0 { return status }
             ptr += 1
             st.lastmark = -1

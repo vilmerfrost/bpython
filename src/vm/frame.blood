@@ -55,6 +55,7 @@ pub const FS_DONE: u64 = 3
 pub const FF_ENTRY: u64 = 1
 pub const FF_BACK_OWNED: u64 = 2
 pub const FF_EXEC_NONE: u64 = 4
+pub const FF_INIT_RETURN: u64 = 8
 
 // @setup
 pub fn frame_setup(w: World) {
@@ -64,7 +65,7 @@ pub fn frame_setup(w: World) {
 @inline(always)
 pub fn frame_code(w: World, f: u64) -> u64 { ld(w, f + F_CODE) }
 
-const FRAME_POOL_MAX: u64 = 16
+const FRAME_POOL_MAX: u64 = 64
 const FRAME_POOL_MAX_WORDS: u64 = 128
 
 /// Pops a recycled frame block of at least `size` words from this thread's
@@ -194,6 +195,78 @@ pub fn frame_enter_fast(w: World, mut t: Thread, mut ev: Eval, func: Val,
         if (ld(w, code + CODE_FLAGS) & CO_ANY_GENERATOR) == 0 {
             trace_call(w, mut t, f)?
         }
+    }
+}
+
+/// Fast non-recursive frame entry for `cls(*args)` calling a Python `__init__`.
+/// Keeps `inst` on the caller's stack at `slot` and marks the callee frame
+/// `FF_INIT_RETURN` so returning `None` leaves `inst` as the call result
+/// without entering a recursive native `eval_frame`.
+pub fn frame_enter_init_fast(w: World, mut t: Thread, mut ev: Eval,
+    init_fn: Val, code: u64, slot: u64, inst: Val, args_base: u64, argc: u64)
+    needs { Sys } fails { PyErr } {
+    if t.depth >= ld(w, G_RECURSION_LIMIT) {
+        decref(w, mut t, init_fn)
+        decref(w, mut t, inst)
+        fail recursion_error(w, mut t, "")
+    }
+    // Caller's stack at `slot` holds the return value `inst`; save caller sp = slot + 1.
+    stv(w, slot, newref(w, t, inst))
+    ev.sp = slot + 1
+    save_frame(w, ev)
+    let nlp = ld(w, code + CODE_NLOCALSPLUS)
+    let size = F_LOCALSPLUS + nlp + ld(w, code + CODE_STACKSIZE) + 4
+    let stack: u64 = 0
+    let f: u64 = 0
+    let n = t.frame_pool.len()
+    if n > 0 && block_capacity(w, t.frame_pool[n - 1]) >= size {
+        f = t.frame_pool[n - 1]
+        t.frame_pool.truncate(n - 1)
+        t.alloc_blocks += 1
+        stack = f + F_LOCALSPLUS + nlp
+        st(w, f + OB_REF, 1)
+        st(w, f + F_BACK, t.frame)
+        stv(w, f + F_FUNC, init_fn)
+        stv(w, f + F_CODE, newref(w, t, ptr(code)))
+        st(w, f + F_GLOBALS, ld(w, init_fn.bits + FN_GLOBALS))
+        st(w, f + F_BUILTINS, ld(w, init_fn.bits + FN_BUILTINS))
+        st(w, f + F_PC, 0)
+        st(w, f + F_SP, stack)
+        st(w, f + F_STATE, FS_RUNNING)
+        st(w, f + F_FLAGS, FF_INIT_RETURN)
+        st(w, f + F_STACK, stack)
+    } else {
+        f = frame_take_block(w, mut t, size)
+        frame_init_header(w, t, f, init_fn, code, NULL, nlp)
+        st(w, f + F_BACK, t.frame)
+        st(w, f + F_STATE, FS_RUNNING)
+        st(w, f + F_FLAGS, FF_INIT_RETURN)
+        stack = f + F_LOCALSPLUS + nlp
+    }
+    let lp = f + F_LOCALSPLUS
+    stv(w, lp, inst)
+    for i in 0..argc {
+        st(w, lp + 1 + i, ld(w, args_base + i))
+    }
+    let bound = argc + 1
+    if nlp > bound {
+        mem_fill(w, lp + bound, nlp - bound, 0)
+    }
+    t.depth += 1
+    t.frame = f
+    if t.state_node != 0 { st(w, t.state_node + 1, f) }
+    ev.f = f
+    ev.instr = ld(w, code + CODE_INSTR)
+    ev.pc = 0
+    ev.ipc = 0
+    ev.sp = stack
+    ev.lp = lp
+    ev.consts = ld(w, code + CODE_CONSTS) + TUPLE_ITEMS
+    ev.names = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+    ev.kwnames = NULL
+    if t.tracing != 0 {
+        st(w, f + F_LASTI, 0)
+        trace_call(w, mut t, f)?
     }
 }
 

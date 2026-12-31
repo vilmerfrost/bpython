@@ -109,8 +109,17 @@ shareable extern service FcntlRaw {
     fn pidfd_open(pid: i32, flags: u32) -> i32
         fails { std.os.Errno } = "bp_pidfd_open"
     fn getuid() -> u32 = "bp_getuid"
+    fn geteuid() -> u32 = "bp_geteuid"
     fn getgid() -> u32 = "bp_getgid"
+    fn getegid() -> u32 = "bp_getegid"
     fn getppid() -> i32 = "bp_getppid"
+    fn psem_fork_reset() = "bp_psem_fork_reset"
+    fn psem_alloc() -> i64 = "bp_psem_alloc"
+    fn psem_free(id: u64) = "bp_psem_free"
+    fn psem_drain(id: u64) = "bp_psem_drain"
+    fn psem_acquire(id: u64) = "bp_psem_acquire"
+    fn psem_acquire_timeout(id: u64, ns: i64) -> i32 = "bp_psem_acquire_timeout"
+    fn psem_release(id: u64) = "bp_psem_release"
     fn pthread_getcpuclockid(tid: u64, mut out_cid: [i64]) -> i32
         fails { std.os.Errno } = "bp_pthread_getcpuclockid"
     fn libm_cos(x: f64) -> f64 = "bp_cos"
@@ -131,11 +140,18 @@ shareable extern service FcntlRaw {
     fn libm_tanh(x: f64) -> f64 = "bp_tanh"
     fn libm_hypot(x: f64, y: f64) -> f64 = "bp_hypot"
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64 = "bp_frozen_len"
+    fn frozen_len_checked(name: [u8], raw: [u8]) -> i64 = "bp_frozen_len_checked"
     fn frozen_copy(name: [u8], mut out: [u8]) -> i64 = "bp_frozen_copy"
     fn jit_arch() -> i32 = "bp_jit_arch"
     fn jit_alloc(code: [u8]) -> u64 = "bp_jit_alloc"
     fn jit_free(addr: u64, len: u64) = "bp_jit_free"
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 = "bp_jit_call"
+    fn jit_live_allocs() -> i64 = "bp_jit_live_allocs"
+    fn jit_live_bytes() -> i64 = "bp_jit_live_bytes"
+    fn kqueue() -> i32 fails { std.os.Errno } = "bp_kqueue"
+    fn kevent(kq: i32, ch: [i64], mut out: [i64], timeout_ns: i64) -> i32
+        fails { std.os.Errno } = "bp_kevent"
+    fn uuid_generate_time(mut out16: [u8]) -> i32 = "bp_uuid_generate_time"
 }
 
 pub shareable service FcntlHost default FcntlHost.Live {
@@ -220,8 +236,17 @@ pub shareable service FcntlHost default FcntlHost.Live {
         fails { std.os.Errno }
     fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno }
     fn getuid() -> u32
+    fn geteuid() -> u32
     fn getgid() -> u32
+    fn getegid() -> u32
     fn getppid() -> i32
+    fn psem_fork_reset()
+    fn psem_alloc() -> i64
+    fn psem_free(id: u64)
+    fn psem_drain(id: u64)
+    fn psem_acquire(id: u64)
+    fn psem_acquire_timeout(id: u64, ns: i64) -> i32
+    fn psem_release(id: u64)
     fn pthread_getcpuclockid(tid: u64, mut out_cid: [i64]) -> i32
         fails { std.os.Errno }
     fn libm_cos(x: f64) -> f64
@@ -242,11 +267,18 @@ pub shareable service FcntlHost default FcntlHost.Live {
     fn libm_tanh(x: f64) -> f64
     fn libm_hypot(x: f64, y: f64) -> f64
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64
+    fn frozen_len_checked(name: [u8], raw: [u8]) -> i64
     fn frozen_copy(name: [u8], mut out: [u8]) -> i64
     fn jit_arch() -> i32
     fn jit_alloc(code: [u8]) -> u64
     fn jit_free(addr: u64, len: u64)
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64
+    fn jit_live_allocs() -> i64
+    fn jit_live_bytes() -> i64
+    fn kqueue() -> i32 fails { std.os.Errno }
+    fn kevent(kq: i32, ch: [i64], mut out: [i64], timeout_ns: i64) -> i32
+        fails { std.os.Errno }
+    fn uuid_generate_time(mut out16: [u8]) -> i32
 }
 
 pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
@@ -467,8 +499,19 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
         FcntlRaw.pidfd_open(pid, flags)?
     }
     fn getuid() -> u32 { FcntlRaw.getuid() }
+    fn geteuid() -> u32 { FcntlRaw.geteuid() }
     fn getgid() -> u32 { FcntlRaw.getgid() }
+    fn getegid() -> u32 { FcntlRaw.getegid() }
     fn getppid() -> i32 { FcntlRaw.getppid() }
+    fn psem_fork_reset() { FcntlRaw.psem_fork_reset() }
+    fn psem_alloc() -> i64 { FcntlRaw.psem_alloc() }
+    fn psem_free(id: u64) { FcntlRaw.psem_free(id) }
+    fn psem_drain(id: u64) { FcntlRaw.psem_drain(id) }
+    fn psem_acquire(id: u64) { FcntlRaw.psem_acquire(id) }
+    fn psem_acquire_timeout(id: u64, ns: i64) -> i32 {
+        FcntlRaw.psem_acquire_timeout(id, ns)
+    }
+    fn psem_release(id: u64) { FcntlRaw.psem_release(id) }
     fn pthread_getcpuclockid(tid: u64, mut out_cid: [i64]) -> i32
         fails { std.os.Errno } {
         FcntlRaw.pthread_getcpuclockid(tid, mut out_cid)?
@@ -493,6 +536,9 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64 {
         FcntlRaw.frozen_len(name, expect_src_len)
     }
+    fn frozen_len_checked(name: [u8], raw: [u8]) -> i64 {
+        FcntlRaw.frozen_len_checked(name, raw)
+    }
     fn frozen_copy(name: [u8], mut out: [u8]) -> i64 {
         FcntlRaw.frozen_copy(name, mut out)
     }
@@ -501,6 +547,16 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     fn jit_free(addr: u64, len: u64) { FcntlRaw.jit_free(addr, len) }
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 {
         FcntlRaw.jit_call(fn_addr, mut regs, mut aux)
+    }
+    fn jit_live_allocs() -> i64 { FcntlRaw.jit_live_allocs() }
+    fn jit_live_bytes() -> i64 { FcntlRaw.jit_live_bytes() }
+    fn kqueue() -> i32 fails { std.os.Errno } { FcntlRaw.kqueue()? }
+    fn kevent(kq: i32, ch: [i64], mut out: [i64], timeout_ns: i64) -> i32
+        fails { std.os.Errno } {
+        FcntlRaw.kevent(kq, ch, mut out, timeout_ns)?
+    }
+    fn uuid_generate_time(mut out16: [u8]) -> i32 {
+        FcntlRaw.uuid_generate_time(mut out16)
     }
 }
 

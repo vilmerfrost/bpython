@@ -268,7 +268,7 @@ pub fn compile_bytes(w: World, mut t: Thread, raw: [u8], filename: str,
     needs { Sys } fails { PyErr } {
     if mode == PARSE_EXEC && flags == 0 && optimize == 0
         && filename.ends_with(".py") && ld(w, G_STDLIB_PREFIX) != 0 {
-        let fz = frozen_try_stdlib_path(w, mut t, filename, filename, raw.len())
+        let fz = frozen_try_stdlib_bytes(w, mut t, filename, filename, raw)
         if fz.bits != 0 { return fz }
     }
     let cacheable = mode == PARSE_EXEC && flags == 0

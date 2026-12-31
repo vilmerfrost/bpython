@@ -573,9 +573,20 @@ pub fn enter_call(w: World, mut t: Thread, mut ev: Eval, f: u64)
 
 /// Returns `v` from the running frame. True when it was the entry frame.
 fn do_return(w: World, mut t: Thread, mut ev: Eval, v: Val) -> bool
-    needs { Sys } {
-    let exec_none = (ld(w, ev.f + F_FLAGS) & FF_EXEC_NONE) != 0
+    needs { Sys } fails { PyErr } {
+    let flags = ld(w, ev.f + F_FLAGS)
+    let exec_none = (flags & FF_EXEC_NONE) != 0
+    let init_ret = (flags & FF_INIT_RETURN) != 0
+    if init_ret && v.bits != NONE.bits {
+        let tn = tname(w, v)
+        decref(w, mut t, v)
+        fail type_error(w, mut t, "__init__() should return None, not '$tn'")
+    }
     if leave_frame(w, mut t, mut ev) { return true }
+    if init_ret {
+        // `inst` is already on top of the caller's stack.
+        return false
+    }
     if exec_none {
         decref(w, mut t, v)
         push(w, mut ev, NONE)
@@ -756,6 +767,42 @@ fn eval_set_update(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     set_update(w, mut t, peek(w, ev, arg).bits, v)?
 }
 
+fn eval_binary_wide2(w: World, mut t: Thread, mut ev: Eval, a: Val, b: Val,
+    arg: u64) -> bool needs { Sys } {
+    if (a.is_ptr() && obj_type(w, a.bits) == T_INT)
+        || (b.is_ptr() && obj_type(w, b.bits) == T_INT) {
+        if int_try_inplace_wide2(w, t, ev, a, b, arg) {
+            push(w, mut ev, a)
+            decref(w, mut t, b)
+            return true
+        }
+        let r = int_binop_wide2_fast(w, mut t, a, b, arg)
+        if r.bits != 0 {
+            decref(w, mut t, a)
+            decref(w, mut t, b)
+            push(w, mut ev, r)
+            return true
+        }
+    }
+    false
+}
+
+fn eval_unpack_fast(w: World, mut t: Thread, mut ev: Eval, arg: u64)
+    needs { Sys } fails { PyErr } {
+    let seq = peek(w, ev, 1)
+    if is_exact(w, seq, T_TUPLE) && tuple_len(w, seq.bits) == arg {
+        let _ = pop(w, mut ev)
+        let i = arg
+        while i > 0 {
+            i -= 1
+            push(w, mut ev, newref(w, t, tuple_get(w, seq.bits, i)))
+        }
+        decref(w, mut t, seq)
+    } else {
+        op_unpack_sequence(w, mut t, mut ev, arg)?
+    }
+}
+
 fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
     needs { Sys } fails { PyErr } {
     loop {
@@ -837,6 +884,10 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     }
                 }
                 eval_breaker(w, mut t)?
+                if (t.tracing | ld(w, G_MON_ACTIVE)) == 0
+                    && ev.sp == ld(w, ev.f + F_STACK) {
+                    let _ = jit_try_run_while_loop(w, mut t, mut ev, dst, ev.ipc)?
+                }
             },
             OP_JUMP_BACKWARD_NO_INTERRUPT => {
                 let dst = ev.pc - arg
@@ -907,6 +958,8 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                         push(w, mut ev, r)
                         continue
                     }
+                } else if eval_binary_wide2(w, mut t, mut ev, a, b, arg) {
+                    continue
                 }
                 op_binary_slow(w, mut t, mut ev, a, b, arg)?
             },
@@ -1086,7 +1139,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             OP_DICT_MERGE => op_dict_merge(w, mut t, mut ev, arg)?,
             OP_UNPACK_SEQUENCE => {
                 ev.pc += 1
-                op_unpack_sequence(w, mut t, mut ev, arg)?
+                eval_unpack_fast(w, mut t, mut ev, arg)?
             },
             OP_UNPACK_EX => op_unpack_ex(w, mut t, mut ev, arg)?,
             OP_FORMAT_VALUE => op_format_value(w, mut t, mut ev, arg)?,
@@ -1106,14 +1159,14 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 if (t.tracing | ld(w, G_MON_ACTIVE)) != 0 {
                     eval_hook_return(w, mut t, ev, v)?
                 }
-                if do_return(w, mut t, mut ev, v) { return v }
+                if do_return(w, mut t, mut ev, v)? { return v }
             },
             OP_RETURN_CONST => {
                 let v = newref(w, t, const_at(w, ev, arg))
                 if (t.tracing | ld(w, G_MON_ACTIVE)) != 0 {
                     eval_hook_return(w, mut t, ev, v)?
                 }
-                if do_return(w, mut t, mut ev, v) { return v }
+                if do_return(w, mut t, mut ev, v)? { return v }
             },
             OP_RETURN_GENERATOR => {
                 let flags = ld(w, ev.f + F_FLAGS)

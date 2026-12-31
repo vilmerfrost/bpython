@@ -309,6 +309,9 @@ pub fn fork_reset_child_world(w: World, mut t: Thread) needs { Sys } {
     st(w, G_THREAD_REG_LOCK, 0)
     st(w, G_MON_LOCK, 0)
     st(w, G_TM_LOCK, 0)
+    st(w, G_IMP_BOOT_LOCK, 0)
+    st(w, G_IMP_BOOT_OWNER, 0)
+    FcntlHost.psem_fork_reset()
     // Drain inter-thread semaphores so fresh tasks in the child start clean.
     world_drain_sems(w)
     // Reset lock semaphore pool free list; word_lock_acquire drains on reuse.
@@ -345,9 +348,10 @@ pub fn sync_init(w: World) needs { Sys } {
     st(w, G_MAIN_TID, 1)
 }
 
-/// Allocates a semaphore slot index (`0..PY_LOCK_POOL_SIZE`) initialized
-/// with 1 permit, or returns `PY_LOCK_POOL_SIZE` if the pool is exhausted.
-pub fn py_sem_alloc(w: World) -> u64 {
+/// Allocates a semaphore slot index: fast inline slots `0..PY_LOCK_POOL_SIZE`
+/// first, then dynamically allocated OS-blocking overflow slots `>= PY_LOCK_POOL_SIZE`,
+/// or `PY_LOCK_POOL_EXHAUSTED` only if >65,536 concurrent waiters exist.
+pub fn py_sem_alloc(w: World) -> u64 needs { Sys } {
     spin_lock(w, G_LOCK_POOL_LOCK)
     let head = ld(w, G_LOCK_POOL_HEAD)
     if head != 0 {
@@ -358,18 +362,24 @@ pub fn py_sem_alloc(w: World) -> u64 {
         return idx
     }
     let next = ld(w, G_LOCK_POOL_NEXT)
-    if next >= PY_LOCK_POOL_SIZE {
+    if next < PY_LOCK_POOL_SIZE {
+        st(w, G_LOCK_POOL_NEXT, next + 1)
         spin_unlock(w, G_LOCK_POOL_LOCK)
-        return PY_LOCK_POOL_SIZE
+        return next
     }
-    st(w, G_LOCK_POOL_NEXT, next + 1)
     spin_unlock(w, G_LOCK_POOL_LOCK)
-    next
+    let ov = FcntlHost.psem_alloc()
+    if ov < 0 { return PY_LOCK_POOL_EXHAUSTED }
+    PY_LOCK_POOL_SIZE + ov.to_u64()
 }
 
-/// Resets `w.py_locks[idx]` to 1 permit and returns `idx` to the pool.
-pub fn py_sem_free(w: World, idx: u64) {
-    if idx >= PY_LOCK_POOL_SIZE { return }
+/// Resets semaphore slot `idx` to 1 permit and returns it to its pool.
+pub fn py_sem_free(w: World, idx: u64) needs { Sys } {
+    if idx == MAIN_LOCK_SEM || idx == PY_LOCK_POOL_EXHAUSTED { return }
+    if idx >= PY_LOCK_POOL_SIZE {
+        FcntlHost.psem_free(idx - PY_LOCK_POOL_SIZE)
+        return
+    }
     world_py_lock_drain(w, idx)
     world_py_lock_release(w, idx)
     spin_lock(w, G_LOCK_POOL_LOCK)

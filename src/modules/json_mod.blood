@@ -663,7 +663,7 @@ fn json_scan_array(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
     let n = str_len(w, doc.bits)
     let kind = str_kind(w, doc.bits)
     let data = doc.bits + STR_DATA
-    let lst = list_new(w, mut t)
+    let lst = list_new_untracked(w, mut t)
     errdefer decref(w, mut t, lst)
     let hint = json_hint_empty()
     defer json_hint_clear(w, mut t, mut hint)
@@ -736,6 +736,7 @@ fn json_scan_object(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
     let rec_hashes: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let rec_ok = record_hint
     let dummy_hint = json_hint_empty()
+    defer json_hint_clear(w, mut t, mut dummy_hint)
     loop {
         if pos >= n || (if kind == 1 { wldb(w, data, pos).to_u32() } else { str_unit(w, data, kind, pos) }) != '"' {
             fail json_decode_err(w, mut t,
@@ -884,6 +885,30 @@ pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let top_hint = json_hint_empty()
     defer json_hint_clear(w, mut t, mut top_hint)
+    let oh = ldv(w, slf.bits + JS_OBJECT_HOOK)
+    let oph = ldv(w, slf.bits + JS_OBJECT_PAIRS_HOOK)
+    let pf = ldv(w, slf.bits + JS_PARSE_FLOAT)
+    let pi = ldv(w, slf.bits + JS_PARSE_INT)
+    let pc = ldv(w, slf.bits + JS_PARSE_CONSTANT)
+    let pause_gc = ld(w, G_THREADED) == 0
+        && (oh.bits == 0 || oh.bits == NONE.bits)
+        && (oph.bits == 0 || oph.bits == NONE.bits)
+        && (pf.bits == 0 || pf.bits == NONE.bits || pf.bits == T_FLOAT)
+        && (pi.bits == 0 || pi.bits == NONE.bits || pi.bits == T_INT)
+        && (pc.bits == 0 || pc.bits == NONE.bits)
+    if pause_gc { st(w, G_GC_PAUSED_DEPTH, ld(w, G_GC_PAUSED_DEPTH) + 1) }
+    defer {
+        if pause_gc {
+            let pd = ld(w, G_GC_PAUSED_DEPTH)
+            if pd > 0 { st(w, G_GC_PAUSED_DEPTH, pd - 1) }
+            if pd <= 1 && ld(w, G_GC_ENABLED) != 0 && ld(w, G_GC_COLLECTING) == 0 {
+                let t0 = ld(w, G_GC_THRESH0)
+                if t0 > 0 && ld(w, G_GC_COUNT0) > t0 {
+                    let _ = mem_or(w, G_EVAL_BREAKER, EB_GC)
+                }
+            }
+        }
+    }
     let (val, next_pos) = json_scan_once(w, mut t, slf.bits, doc,
         idx.to_u64(), 0, mut top_hint)?
     errdefer decref(w, mut t, val)

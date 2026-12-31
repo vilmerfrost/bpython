@@ -149,6 +149,100 @@ pub fn int_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
     bool_val(int_cmp_holds(int_compare(w, a, b), op))
 }
 
+/// 128-bit magnitude addition/subtraction helper (`(hi, lo)` with sign `neg`).
+/// Returns `(ok, neg, hi, lo)`; `ok == false` only on 128-bit overflow.
+@overflow(wrap)
+priv fn int_wide2_addsub(na: bool, ah: u64, al: u64, nb: bool, bh: u64, bl: u64)
+    -> (bool, bool, u64, u64) {
+    if na == nb {
+        let lo = al + bl
+        let c: u64 = if lo < al { 1 } else { 0 }
+        let hi = ah + bh + c
+        if hi < ah || (c != 0 && hi == ah) { return (false, false, 0, 0) }
+        return (true, na, hi, lo)
+    }
+    if ah > bh || (ah == bh && al >= bl) {
+        let borrow: u64 = if al < bl { 1 } else { 0 }
+        let lo = al - bl
+        let hi = ah - bh - borrow
+        return (true, na && (hi != 0 || lo != 0), hi, lo)
+    }
+    let borrow: u64 = if bl < al { 1 } else { 0 }
+    let lo = bl - al
+    let hi = bh - ah - borrow
+    (true, nb && (hi != 0 || lo != 0), hi, lo)
+}
+
+@inline
+fn int_read_wide2(w: World, v: Val) -> (bool, bool, u64, u64) {
+    if v.is_int() {
+        let x = v.int()
+        return (true, x < 0, 0u64, x.unsigned_abs())
+    }
+    if !is_exact(w, v, T_INT) { return (false, false, 0, 0) }
+    let info = ld(w, v.bits + INT_INFO)
+    let n = info >> 1
+    if n > 2 { return (false, false, 0, 0) }
+    let neg = (info & 1) != 0
+    if n == 0 { return (true, false, 0, 0) }
+    let lo = ld(w, v.bits + INT_LIMBS)
+    let hi = if n == 2 { ld(w, v.bits + INT_LIMBS + 1) } else { 0u64 }
+    (true, neg, hi, lo)
+}
+
+/// Fast 2-word (128-bit) exact-int addition/subtraction avoiding `Big` Vecs.
+/// Returns NULL when inputs are not <= 2-limb exact ints or result > 128 bits.
+pub fn int_binop_wide2_fast(w: World, mut t: Thread, a: Val, b: Val, op: u64)
+    -> Val needs { Sys } {
+    let is_add = op == BNB_ADD || op == BNB_INPLACE_ADD
+    let is_sub = op == BNB_SUBTRACT || op == BNB_INPLACE_SUBTRACT
+    if !is_add && !is_sub { return NULL }
+    let (oka, na, ah, al) = int_read_wide2(w, a)
+    if !oka { return NULL }
+    let (okb, nb0, bh, bl) = int_read_wide2(w, b)
+    if !okb { return NULL }
+    let nb = if is_sub { !nb0 } else { nb0 }
+    let (ok, rn, rh, rl) = int_wide2_addsub(na, ah, al, nb, bh, bl)
+    if !ok { return NULL }
+    int_from_wide(w, mut t, rn, rh, rl)
+}
+
+/// In-place 128-bit `s += x` / `s -= x` when `s` is a uniquely-owned local
+/// heap `T_INT` (refcount == 2: stack + same local slot overwritten by next
+/// `STORE_FAST`), avoiding all allocation & GC/allocator traffic.
+pub fn int_try_inplace_wide2(w: World, t: Thread, ev: Eval, a: Val, b: Val,
+    op: u64) -> bool {
+    if ld(w, G_THREADED) != 0 || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0 {
+        return false
+    }
+    let is_add = op == BNB_ADD || op == BNB_INPLACE_ADD
+    let is_sub = op == BNB_SUBTRACT || op == BNB_INPLACE_SUBTRACT
+    if !is_add && !is_sub { return false }
+    if !a.is_ptr() || !is_exact(w, a, T_INT) || is_immortal(w, a.bits)
+        || refcount(w, a.bits) != 2 {
+        return false
+    }
+    let next = ld(w, ev.instr + ev.pc)
+    if (next & 255) != OP_STORE_FAST || ld(w, ev.lp + (next >> 8)) != a.bits {
+        return false
+    }
+    let (oka, na, ah, al) = int_read_wide2(w, a)
+    let (okb, nb0, bh, bl) = int_read_wide2(w, b)
+    if !oka || !okb { return false }
+    let nb = if is_sub { !nb0 } else { nb0 }
+    let (ok, rn, rh, rl) = int_wide2_addsub(na, ah, al, nb, bh, bl)
+    if !ok { return false }
+    // Keep immediate-int invariant: values fitting [-2^50, 2^50) must be `imm`.
+    let edge = IMM_MAX.to_u64() + 1
+    if rh == 0 && (rl < edge || (rn && rl == edge)) { return false }
+    let new_n: u64 = if rh == 0 { 1 } else { 2 }
+    if INT_LIMBS + new_n > block_capacity(w, a.bits) { return false }
+    st(w, a.bits + INT_INFO, (new_n << 1) | (if rn { 1 } else { 0 }))
+    st(w, a.bits + INT_LIMBS, rl)
+    if new_n == 2 { st(w, a.bits + INT_LIMBS + 1, rh) }
+    true
+}
+
 // ---- addition, subtraction, multiplication -----------------------------
 
 @overflow(wrap)
@@ -160,6 +254,8 @@ fn int_add_any(w: World, mut t: Thread, a: Val, b: Val) -> Val
         let s = x + y
         if ((x ^ s) & (y ^ s)) >= 0 { return int_from_i64(w, mut t, s) }
     }
+    let fast = int_binop_wide2_fast(w, mut t, a, b, BNB_ADD)
+    if fast.bits != 0 { return fast }
     int_from_big(w, mut t, big_add(int_big(w, a), int_big(w, b)))
 }
 

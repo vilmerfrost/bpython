@@ -190,13 +190,82 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
                     total)?
                 return
             }
+        } else if tp == T_METHOD_DESCR && is_meth && t.profile_func.bits == 0 {
+            let slf = ldv(w, slot + 1)
+            let owner_tp = ld(w, callable.bits + MD_TYPE)
+            if slf.is_ptr() && obj_type(w, slf.bits) == owner_tp {
+                let nat = ld(w, callable.bits + MD_NATIVE)
+                if nat == N_LIST_APPEND_METHOD && argc == 1 && ld(w, G_THREADED) == 0 {
+                    let l = slf.bits
+                    let n = list_len(w, l)
+                    let a0 = ldv(w, slot + 2)
+                    if n < ld(w, l + LIST_CAP) {
+                        stv(w, ld(w, l + LIST_BUF) + n, a0)
+                        st(w, l + LIST_LEN, n + 1)
+                        list_maybe_track_val(w, l, a0)
+                        ev.sp = slot
+                        decref(w, mut t, callable)
+                        decref(w, mut t, slf)
+                        push(w, mut ev, NONE)
+                        return
+                    }
+                    // Grow via checked append (steals a0 ownership).
+                    ev.sp = slot
+                    let ok = try {
+                        list_push_checked(w, mut t, l, a0)?
+                        true
+                    } catch { PyErr { .. } => false }
+                    decref(w, mut t, callable)
+                    decref(w, mut t, slf)
+                    if !ok { fail PyErr {} }
+                    push(w, mut ev, NONE)
+                    return
+                }
+                let kind = ld(w, callable.bits + MD_KIND)
+                if kind == MK_ONE && argc == 1 {
+                    let a0 = ldv(w, slot + 2)
+                    let r = call_meth1(w, mut t, nat, slf, a0)?
+                    ev.sp = slot
+                    decref(w, mut t, callable)
+                    decref(w, mut t, slf)
+                    decref(w, mut t, a0)
+                    push(w, mut ev, r)
+                    return
+                }
+                if kind == MK_NOARGS && argc == 0 {
+                    let r = call_meth0(w, mut t, nat, slf)?
+                    ev.sp = slot
+                    decref(w, mut t, callable)
+                    decref(w, mut t, slf)
+                    push(w, mut ev, r)
+                    return
+                }
+            }
         } else if tp == T_BUILTIN && t.profile_func.bits == 0 {
             let total = if is_meth { argc + 1 } else { argc }
             let kind = ld(w, callable.bits + BF_KIND)
+            let nat = ld(w, callable.bits + BF_NATIVE)
             if kind == MK_ONE && total == 1 {
                 let base = if is_meth { slot + 1 } else { slot + 2 }
                 let a0 = ldv(w, base)
-                let r = call_meth1(w, mut t, ld(w, callable.bits + BF_NATIVE),
+                if nat == N_BI_LEN && a0.is_ptr() {
+                    let atp = obj_type(w, a0.bits)
+                    let fast_n: i64 = if atp == T_LIST { list_len(w, a0.bits).to_i64() }
+                        else if atp == T_STR { str_len(w, a0.bits).to_i64() }
+                        else if atp == T_TUPLE { tuple_len(w, a0.bits).to_i64() }
+                        else if atp == T_DICT { dict_len(w, a0.bits).to_i64() }
+                        else if atp == T_BYTES { bytes_len(w, a0.bits).to_i64() }
+                        else if atp == T_SET { set_len(w, a0.bits).to_i64() }
+                        else { -1 }
+                    if fast_n >= 0 {
+                        ev.sp = slot
+                        decref(w, mut t, callable)
+                        decref(w, mut t, a0)
+                        push(w, mut ev, imm(fast_n))
+                        return
+                    }
+                }
+                let r = call_meth1(w, mut t, nat,
                     ldv(w, callable.bits + BF_SELF), a0)?
                 ev.sp = slot
                 decref(w, mut t, callable)
@@ -205,12 +274,62 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
                 return
             }
             if kind == MK_NOARGS && total == 0 {
-                let r = call_meth0(w, mut t, ld(w, callable.bits + BF_NATIVE),
+                let r = call_meth0(w, mut t, nat,
                     ldv(w, callable.bits + BF_SELF))?
                 ev.sp = slot
                 decref(w, mut t, callable)
                 push(w, mut ev, r)
                 return
+            }
+            if nat == N_BI_ISINSTANCE && total == 2 {
+                let base = if is_meth { slot + 1 } else { slot + 2 }
+                let a0 = ldv(w, base)
+                let a1 = ldv(w, base + 1)
+                if a1.is_ptr() && obj_type(w, a1.bits) == T_TYPE {
+                    let hit = type_of(w, a0) == a1.bits || a1.bits == T_OBJECT
+                    if hit {
+                        ev.sp = slot
+                        decref(w, mut t, callable)
+                        decref(w, mut t, a0)
+                        decref(w, mut t, a1)
+                        push(w, mut ev, TRUE)
+                        return
+                    }
+                }
+            }
+        } else if tp == T_TYPE && !is_meth && t.profile_func.bits == 0 {
+            let cls = callable.bits
+            if ld(w, cls + TP_NEW) == N_OBJECT_NEW
+                && ld(w, cls + TP_CALL) == N_TYPE_CALL
+                && (type_flags(w, cls) & (TPF_HEAPTYPE | TPF_ABSTRACT))
+                    == TPF_HEAPTYPE {
+                let init_slot = ld(w, cls + TP_INIT)
+                if init_slot == N_OBJECT_INIT && argc == 0 {
+                    let inst = ptr(type_alloc(w, mut t, cls, 0))
+                    ev.sp = slot
+                    decref(w, mut t, callable)
+                    push(w, mut ev, inst)
+                    return
+                }
+                if init_slot == N_SLOT_TP_INIT {
+                    let init_fn = type_lookup(w, t, cls, nm(w, SD_INIT))
+                    if is_exact(w, init_fn, T_FUNCTION) {
+                        let code = ld(w, init_fn.bits + FN_CODE)
+                        if argc + 1 == ld(w, code + CODE_ARGCOUNT)
+                            && argc + 1 <= ld(w, code + CODE_NLOCALSPLUS)
+                            && ld(w, code + CODE_KWONLY) == 0
+                            && (ld(w, code + CODE_FLAGS)
+                                & (CO_VARARGS | CO_VARKEYWORDS | CO_OPTIMIZED | CO_ANY_GENERATOR))
+                                == CO_OPTIMIZED {
+                            let inst = ptr(type_alloc(w, mut t, cls, 0))
+                            decref(w, mut t, callable)
+                            frame_enter_init_fast(w, mut t, mut ev, init_fn, code,
+                                slot, inst, slot + 2, argc)?
+                            return
+                        }
+                    }
+                    decref(w, mut t, init_fn)
+                }
             }
         }
     }

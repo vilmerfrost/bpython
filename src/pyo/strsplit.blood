@@ -323,11 +323,13 @@ fn str_join_stream(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
     let buf = std.bytes.Bytes.with_capacity(256)
     let count: u64 = 0
     let first_single = NULL
+    errdefer decref(w, mut t, first_single)
     loop {
         let x = iter_next(w, mut t, it)?
         if x.bits == 0 { break }
         if !is_str(w, x) {
             decref(w, mut t, first_single)
+            first_single = NULL
             let tn = tname(w, x)
             decref(w, mut t, x)
             fail type_error2(w, mut t, "sequence item $count: expected str ",
@@ -374,6 +376,20 @@ fn str_join_stream(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
             count = 1
             continue
         }
+        let xlen = str_len(w, x.bits)
+        let pending_len = if count == 1 {
+            str_len(w, first_single.bits) + gap + xlen
+        } else {
+            buf.len() + gap + xlen
+        }
+        if pending_len > BUMP_MAX_BLOCK * 8 {
+            try { str_check_room(w, mut t, pending_len, 0x7F)? } catch {
+                PyErr { .. } => {
+                    decref(w, mut t, x)
+                    fail PyErr {}
+                }
+            }
+        }
         if count == 1 {
             let f_len = str_len(w, first_single.bits)
             if f_len > 0 { wbytes_out(w, first_single.bits + STR_DATA, 0, f_len, mut buf) }
@@ -381,7 +397,6 @@ fn str_join_stream(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
             first_single = NULL
         }
         if gap > 0 { wbytes_out(w, sep_data, 0, gap, mut buf) }
-        let xlen = str_len(w, x.bits)
         if xlen > 0 { wbytes_out(w, x.bits + STR_DATA, 0, xlen, mut buf) }
         decref(w, mut t, x)
         count += 1

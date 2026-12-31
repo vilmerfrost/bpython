@@ -1096,7 +1096,7 @@ pub fn sre_pat_findall(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         } else if groups == 1 {
             sre_state_group_slice(w, mut t, sst, string, 1, true)?
         } else {
-            let tup = tuple_alloc(w, mut t, groups)
+            let tup = tuple_alloc_untracked(w, mut t, groups)
             errdefer decref(w, mut t, ptr(tup))
             for i in 0..groups {
                 let g = sre_state_group_slice(w, mut t, sst, string,

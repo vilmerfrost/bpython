@@ -3,6 +3,7 @@
  * -std=c11 -Wall -Wextra -Wpedantic -Werror on macOS arm64 and Linux x86_64.
  */
 #define _GNU_SOURCE
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -19,6 +20,17 @@
 #endif
 
 #define BP_JIT_MAX_CODE_BYTES (65536u)
+
+static _Atomic int64_t g_jit_live_allocs = 0;
+static _Atomic int64_t g_jit_live_bytes = 0;
+
+int64_t bp_jit_live_allocs(void) {
+    return atomic_load_explicit(&g_jit_live_allocs, memory_order_relaxed);
+}
+
+int64_t bp_jit_live_bytes(void) {
+    return atomic_load_explicit(&g_jit_live_bytes, memory_order_relaxed);
+}
 
 int32_t bp_jit_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -57,6 +69,8 @@ uint64_t bp_jit_alloc(const uint8_t *code, uint64_t len) {
     pthread_jit_write_protect_np(1);
 #endif
     sys_icache_invalidate(p, (size_t)len);
+    atomic_fetch_add_explicit(&g_jit_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_jit_live_bytes, (int64_t)sz, memory_order_relaxed);
     return (uint64_t)(uintptr_t)p;
 #else
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE,
@@ -72,6 +86,8 @@ uint64_t bp_jit_alloc(const uint8_t *code, uint64_t len) {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin___clear_cache((char *)p, (char *)p + (size_t)len);
 #endif
+    atomic_fetch_add_explicit(&g_jit_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_jit_live_bytes, (int64_t)sz, memory_order_relaxed);
     return (uint64_t)(uintptr_t)p;
 #endif
 }
@@ -82,6 +98,8 @@ void bp_jit_free(uint64_t addr, uint64_t len) {
     }
     size_t sz = bp_jit_round_page(len);
     (void)munmap((void *)(uintptr_t)addr, sz);
+    atomic_fetch_sub_explicit(&g_jit_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_jit_live_bytes, (int64_t)sz, memory_order_relaxed);
 }
 
 typedef int64_t (*bp_jit_fn_t)(int64_t *regs, int64_t *aux);

@@ -36,11 +36,62 @@ const POLL_WORDS: u64 = 5
 const EP_FD: u64 = 3           // i64 kernel epoll fd (>= 0 while open, -1 closed)
 const EP_WORDS: u64 = 4
 
+// ---- kqueue & kevent layouts (Darwin) ----------------------------------
+
+const KQ_FD: u64 = 3
+const KQ_WORDS: u64 = 4
+
+const KEV_IDENT: u64 = 3       // u64
+const KEV_FILTER: u64 = 4      // i64 (i16)
+const KEV_FLAGS: u64 = 5       // u64 (u16)
+const KEV_FFLAGS: u64 = 6      // u64 (u32)
+const KEV_DATA: u64 = 7        // i64
+const KEV_UDATA: u64 = 8       // u64
+const KEV_WORDS: u64 = 9
+
+const SEL_KQ_FILTER_READ: i64 = -1
+const SEL_KQ_FILTER_WRITE: i64 = -2
+const SEL_KQ_FILTER_AIO: i64 = -3
+const SEL_KQ_FILTER_VNODE: i64 = -4
+const SEL_KQ_FILTER_PROC: i64 = -5
+const SEL_KQ_FILTER_SIGNAL: i64 = -6
+const SEL_KQ_FILTER_TIMER: i64 = -7
+
+const SEL_KQ_EV_ADD: i64 = 1
+const SEL_KQ_EV_DELETE: i64 = 2
+const SEL_KQ_EV_ENABLE: i64 = 4
+const SEL_KQ_EV_DISABLE: i64 = 8
+const SEL_KQ_EV_ONESHOT: i64 = 16
+const SEL_KQ_EV_CLEAR: i64 = 32
+const SEL_KQ_EV_SYSFLAGS: i64 = 61440
+const SEL_KQ_EV_FLAG1: i64 = 8192
+const SEL_KQ_EV_EOF: i64 = 32768
+const SEL_KQ_EV_ERROR: i64 = 16384
+
+const SEL_KQ_NOTE_LOWAT: i64 = 1
+const SEL_KQ_NOTE_DELETE: i64 = 1
+const SEL_KQ_NOTE_WRITE: i64 = 2
+const SEL_KQ_NOTE_EXTEND: i64 = 4
+const SEL_KQ_NOTE_ATTRIB: i64 = 8
+const SEL_KQ_NOTE_LINK: i64 = 16
+const SEL_KQ_NOTE_RENAME: i64 = 32
+const SEL_KQ_NOTE_REVOKE: i64 = 64
+const SEL_KQ_NOTE_EXIT: i64 = 2147483648
+const SEL_KQ_NOTE_FORK: i64 = 1073741824
+const SEL_KQ_NOTE_EXEC: i64 = 536870912
+const SEL_KQ_NOTE_PCTRLMASK: i64 = -1048576
+const SEL_KQ_NOTE_PDATAMASK: i64 = 1048575
+const SEL_KQ_NOTE_TRACK: i64 = 1
+const SEL_KQ_NOTE_CHILD: i64 = 4
+const SEL_KQ_NOTE_TRACKERR: i64 = 2
+
 // @setup
 pub fn select_mod_setup(w: World) {
     type_spec(w, T_SELECT_POLL, POLL_WORDS, PRE_GC,
         TPF_NO_INSTANCES | TPF_DOTTED)
     type_spec(w, T_SELECT_EPOLL, EP_WORDS, PRE_PLAIN, TPF_DOTTED)
+    type_spec(w, T_SELECT_KQUEUE, KQ_WORDS, PRE_PLAIN, TPF_DOTTED)
+    type_spec(w, T_SELECT_KEVENT, KEV_WORDS, PRE_PLAIN, TPF_DOTTED)
 }
 
 // @modinit select
@@ -79,6 +130,42 @@ pub fn select_mod_init(w: World, mut t: Thread, d: u64)
         dict_put_text(w, mut t, d, "EPOLLET", imm(SEL_EPOLLET))
         dict_put_text(w, mut t, d, "EPOLL_CLOEXEC", imm(SEL_EPOLL_CLOEXEC))
         dict_put_text(w, mut t, d, "epoll", ptr(T_SELECT_EPOLL))
+    } else {
+        dict_put_text(w, mut t, d, "KQ_FILTER_READ", imm(SEL_KQ_FILTER_READ))
+        dict_put_text(w, mut t, d, "KQ_FILTER_WRITE", imm(SEL_KQ_FILTER_WRITE))
+        dict_put_text(w, mut t, d, "KQ_FILTER_AIO", imm(SEL_KQ_FILTER_AIO))
+        dict_put_text(w, mut t, d, "KQ_FILTER_VNODE", imm(SEL_KQ_FILTER_VNODE))
+        dict_put_text(w, mut t, d, "KQ_FILTER_PROC", imm(SEL_KQ_FILTER_PROC))
+        dict_put_text(w, mut t, d, "KQ_FILTER_SIGNAL", imm(SEL_KQ_FILTER_SIGNAL))
+        dict_put_text(w, mut t, d, "KQ_FILTER_TIMER", imm(SEL_KQ_FILTER_TIMER))
+        dict_put_text(w, mut t, d, "KQ_EV_ADD", imm(SEL_KQ_EV_ADD))
+        dict_put_text(w, mut t, d, "KQ_EV_DELETE", imm(SEL_KQ_EV_DELETE))
+        dict_put_text(w, mut t, d, "KQ_EV_ENABLE", imm(SEL_KQ_EV_ENABLE))
+        dict_put_text(w, mut t, d, "KQ_EV_DISABLE", imm(SEL_KQ_EV_DISABLE))
+        dict_put_text(w, mut t, d, "KQ_EV_ONESHOT", imm(SEL_KQ_EV_ONESHOT))
+        dict_put_text(w, mut t, d, "KQ_EV_CLEAR", imm(SEL_KQ_EV_CLEAR))
+        dict_put_text(w, mut t, d, "KQ_EV_SYSFLAGS", imm(SEL_KQ_EV_SYSFLAGS))
+        dict_put_text(w, mut t, d, "KQ_EV_FLAG1", imm(SEL_KQ_EV_FLAG1))
+        dict_put_text(w, mut t, d, "KQ_EV_EOF", imm(SEL_KQ_EV_EOF))
+        dict_put_text(w, mut t, d, "KQ_EV_ERROR", imm(SEL_KQ_EV_ERROR))
+        dict_put_text(w, mut t, d, "KQ_NOTE_LOWAT", imm(SEL_KQ_NOTE_LOWAT))
+        dict_put_text(w, mut t, d, "KQ_NOTE_DELETE", imm(SEL_KQ_NOTE_DELETE))
+        dict_put_text(w, mut t, d, "KQ_NOTE_WRITE", imm(SEL_KQ_NOTE_WRITE))
+        dict_put_text(w, mut t, d, "KQ_NOTE_EXTEND", imm(SEL_KQ_NOTE_EXTEND))
+        dict_put_text(w, mut t, d, "KQ_NOTE_ATTRIB", imm(SEL_KQ_NOTE_ATTRIB))
+        dict_put_text(w, mut t, d, "KQ_NOTE_LINK", imm(SEL_KQ_NOTE_LINK))
+        dict_put_text(w, mut t, d, "KQ_NOTE_RENAME", imm(SEL_KQ_NOTE_RENAME))
+        dict_put_text(w, mut t, d, "KQ_NOTE_REVOKE", imm(SEL_KQ_NOTE_REVOKE))
+        dict_put_text(w, mut t, d, "KQ_NOTE_EXIT", imm(SEL_KQ_NOTE_EXIT))
+        dict_put_text(w, mut t, d, "KQ_NOTE_FORK", imm(SEL_KQ_NOTE_FORK))
+        dict_put_text(w, mut t, d, "KQ_NOTE_EXEC", imm(SEL_KQ_NOTE_EXEC))
+        dict_put_text(w, mut t, d, "KQ_NOTE_PCTRLMASK", imm(SEL_KQ_NOTE_PCTRLMASK))
+        dict_put_text(w, mut t, d, "KQ_NOTE_PDATAMASK", imm(SEL_KQ_NOTE_PDATAMASK))
+        dict_put_text(w, mut t, d, "KQ_NOTE_TRACK", imm(SEL_KQ_NOTE_TRACK))
+        dict_put_text(w, mut t, d, "KQ_NOTE_CHILD", imm(SEL_KQ_NOTE_CHILD))
+        dict_put_text(w, mut t, d, "KQ_NOTE_TRACKERR", imm(SEL_KQ_NOTE_TRACKERR))
+        dict_put_text(w, mut t, d, "kqueue", ptr(T_SELECT_KQUEUE))
+        dict_put_text(w, mut t, d, "kevent", ptr(T_SELECT_KEVENT))
     }
 }
 
@@ -1003,6 +1090,368 @@ pub fn epoll_poll_m(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         tuple_put(w, tup, 0, int_from_i64(w, mut t, out_fds[i].to_i64()))
         tuple_put(w, tup, 1, int_from_i64(w, mut t, out_evs[i].to_u64().to_i64()))
         list_push(w, mut t, out.bits, ptr(tup))
+    }
+    out
+}
+
+// ---- Darwin select.kevent ----------------------------------------------
+
+fn kev_ident_from_val(w: World, mut t: Thread, v: Val) -> u64
+    needs { Sys } fails { PyErr } {
+    if is_int(w, v) {
+        let (u, ok) = int_as_u64(w, v)
+        if !ok {
+            fail overflow_error(w, mut t, "Python int too large to convert to C uintptr_t")
+        }
+        return u
+    }
+    sel_obj_fd(w, mut t, v)?.to_i64().to_u64()
+}
+
+fn kev_alloc(w: World, mut t: Thread, ident: u64, filter: i64, flags: u64,
+    fflags: u64, data: i64, udata: u64) -> Val needs { Sys } {
+    let a = type_alloc(w, mut t, T_SELECT_KEVENT, 0)
+    st(w, a + KEV_IDENT, ident)
+    sti(w, a + KEV_FILTER, filter)
+    st(w, a + KEV_FLAGS, flags & 0xFFFF)
+    st(w, a + KEV_FFLAGS, fflags & 0xFFFF_FFFF)
+    sti(w, a + KEV_DATA, data)
+    st(w, a + KEV_UDATA, udata)
+    ptr(a)
+}
+
+// @slot T_SELECT_KEVENT.tp_new
+pub fn kev_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let names: Vec<u64> = [
+        S_IDENT, S_FILTER, S_FLAGS, S_FFLAGS, S_DATA, S_UDATA,
+    ]
+    let out: Vec<Val> = [NULL, NULL, NULL, NULL, NULL, NULL]
+    unpack_args(w, mut t, args, "kevent", names, 0, 6, 1, mut out)?
+    let ident = kev_ident_from_val(w, mut t, out[0])?
+    let filter: i64 = if out[1].bits != 0 {
+        as_ssize(w, mut t, out[1], T_OVERFLOW_ERROR)?
+    } else { SEL_KQ_FILTER_READ }
+    let flags: u64 = if out[2].bits != 0 {
+        as_ssize(w, mut t, out[2], T_OVERFLOW_ERROR)?.to_u64() & 0xFFFF
+    } else { SEL_KQ_EV_ADD.to_u64() }
+    let fflags: u64 = if out[3].bits != 0 {
+        let iv = number_index(w, mut t, out[3])?
+        defer decref(w, mut t, iv)
+        int_as_u64_mask(w, iv) & 0xFFFF_FFFF
+    } else { 0u64 }
+    let data: i64 = if out[4].bits != 0 {
+        as_ssize(w, mut t, out[4], T_OVERFLOW_ERROR)?
+    } else { 0i64 }
+    let udata: u64 = if out[5].bits != 0 {
+        let iv = number_index(w, mut t, out[5])?
+        defer decref(w, mut t, iv)
+        int_as_u64_mask(w, iv)
+    } else { 0u64 }
+    kev_alloc(w, mut t, ident, filter, flags, fflags, data, udata)
+}
+
+// @slot T_SELECT_KEVENT.tp_dealloc
+pub fn kev_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    obj_free(w, mut t, a)
+}
+
+// @slot T_SELECT_KEVENT.tp_repr
+pub fn kev_repr(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    let a = slf.bits
+    let ident = ld(w, a + KEV_IDENT)
+    let filter = ldi(w, a + KEV_FILTER)
+    let flags = ld(w, a + KEV_FLAGS)
+    let fflags = ld(w, a + KEV_FFLAGS)
+    let data = ldi(w, a + KEV_DATA)
+    let udata = ld(w, a + KEV_UDATA)
+    let fh = std.text.fmt_hex_u64(flags, 1)
+    let ffh = std.text.fmt_hex_u64(fflags, 1)
+    let uh = std.text.fmt_hex_u64(udata, 1)
+    str_new(w, mut t,
+        "<select.kevent ident=$ident filter=$filter flags=0x$fh fflags=0x$ffh data=$data udata=0x$uh>")
+}
+
+// @slot T_SELECT_KEVENT.tp_richcompare
+pub fn kev_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
+    needs { Sys } {
+    if !is_exact(w, b, T_SELECT_KEVENT) { return NOTIMPL }
+    let la = a.bits
+    let lb = b.bits
+    let eq = ld(w, la + KEV_IDENT) == ld(w, lb + KEV_IDENT)
+        && ldi(w, la + KEV_FILTER) == ldi(w, lb + KEV_FILTER)
+        && ld(w, la + KEV_FLAGS) == ld(w, lb + KEV_FLAGS)
+        && ld(w, la + KEV_FFLAGS) == ld(w, lb + KEV_FFLAGS)
+        && ldi(w, la + KEV_DATA) == ldi(w, lb + KEV_DATA)
+        && ld(w, la + KEV_UDATA) == ld(w, lb + KEV_UDATA)
+    if op == CMP_EQ { return bool_val(eq) }
+    if op == CMP_NE { return bool_val(!eq) }
+    NOTIMPL
+}
+
+// @getter T_SELECT_KEVENT.ident
+pub fn kev_get_ident(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    int_from_u64(w, mut t, ld(w, slf.bits + KEV_IDENT))
+}
+// @setter T_SELECT_KEVENT.ident
+pub fn kev_set_ident(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'ident'") }
+    st(w, slf.bits + KEV_IDENT, kev_ident_from_val(w, mut t, v)?)
+}
+// @getter T_SELECT_KEVENT.filter
+pub fn kev_get_filter(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    imm(ldi(w, slf.bits + KEV_FILTER))
+}
+// @setter T_SELECT_KEVENT.filter
+pub fn kev_set_filter(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'filter'") }
+    sti(w, slf.bits + KEV_FILTER, as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?)
+}
+// @getter T_SELECT_KEVENT.flags
+pub fn kev_get_flags(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    imm(ld(w, slf.bits + KEV_FLAGS).to_i64())
+}
+// @setter T_SELECT_KEVENT.flags
+pub fn kev_set_flags(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'flags'") }
+    st(w, slf.bits + KEV_FLAGS, as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?.to_u64() & 0xFFFF)
+}
+// @getter T_SELECT_KEVENT.fflags
+pub fn kev_get_fflags(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    int_from_u64(w, mut t, ld(w, slf.bits + KEV_FFLAGS))
+}
+// @setter T_SELECT_KEVENT.fflags
+pub fn kev_set_fflags(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'fflags'") }
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    st(w, slf.bits + KEV_FFLAGS, int_as_u64_mask(w, iv) & 0xFFFF_FFFF)
+}
+// @getter T_SELECT_KEVENT.data
+pub fn kev_get_data(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    int_from_i64(w, mut t, ldi(w, slf.bits + KEV_DATA))
+}
+// @setter T_SELECT_KEVENT.data
+pub fn kev_set_data(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'data'") }
+    sti(w, slf.bits + KEV_DATA, as_ssize(w, mut t, v, T_OVERFLOW_ERROR)?)
+}
+// @getter T_SELECT_KEVENT.udata
+pub fn kev_get_udata(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    int_from_u64(w, mut t, ld(w, slf.bits + KEV_UDATA))
+}
+// @setter T_SELECT_KEVENT.udata
+pub fn kev_set_udata(w: World, mut t: Thread, slf: Val, v: Val)
+    needs { Sys } fails { PyErr } {
+    if v.bits == 0 { fail type_error(w, mut t, "cannot delete attribute 'udata'") }
+    let iv = number_index(w, mut t, v)?
+    defer decref(w, mut t, iv)
+    st(w, slf.bits + KEV_UDATA, int_as_u64_mask(w, iv))
+}
+
+// ---- Darwin select.kqueue ----------------------------------------------
+
+fn kq_check_open(w: World, mut t: Thread, a: u64) -> i32
+    needs { Sys } fails { PyErr } {
+    let fd = ldi(w, a + KQ_FD)
+    if fd < 0 { fail value_error(w, mut t, "I/O operation on closed kqueue object") }
+    fd.to_i32()
+}
+
+// @slot T_SELECT_KQUEUE.tp_new
+pub fn kq_new(w: World, mut t: Thread, tp: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "kqueue")?
+    check_args(w, mut t, args, "kqueue", 0, 0)?
+    let fd: i32 = try { FcntlHost.kqueue()? } catch {
+        std.os.Errno { code } => fail sel_errno_error(w, mut t, code),
+    }
+    let a = type_alloc(w, mut t, tp.bits, 0)
+    sti(w, a + KQ_FD, fd.to_i64())
+    ptr(a)
+}
+
+fn kq_close_raw(w: World, a: u64) needs { Sys } {
+    loop {
+        let cur = ld_acq(w, a + KQ_FD)
+        let fd = cur.to_i64()
+        if fd < 0 { return }
+        if mem_cas(w, a + KQ_FD, cur, (-1i64).to_u64()) {
+            std.sys.Fs.close(move std.os.from_raw(fd.to_i32())) ?? ()
+            return
+        }
+    }
+}
+
+// @slot T_SELECT_KQUEUE.tp_dealloc
+pub fn kq_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
+    kq_close_raw(w, a)
+    obj_free(w, mut t, a)
+}
+
+// @meth0 T_SELECT_KQUEUE.fileno
+pub fn kq_fileno(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    imm(kq_check_open(w, mut t, slf.bits)?.to_i64())
+}
+
+// @meth0 T_SELECT_KQUEUE.close
+pub fn kq_close(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } {
+    kq_close_raw(w, slf.bits)
+    NONE
+}
+
+// @getter T_SELECT_KQUEUE.closed
+pub fn kq_get_closed(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
+    bool_val(ldi(w, slf.bits + KQ_FD) < 0)
+}
+
+// @meth1 T_SELECT_KQUEUE.fromfd class
+pub fn kq_fromfd(w: World, mut t: Thread, cls: Val, v: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let fd = sel_obj_fd(w, mut t, v)?
+    let a = type_alloc(w, mut t, cls.bits, 0)
+    sti(w, a + KQ_FD, fd.to_i64())
+    ptr(a)
+}
+
+// @meth0 T_SELECT_KQUEUE.__enter__
+pub fn kq_enter(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let _ = kq_check_open(w, mut t, slf.bits)?
+    newref(w, t, slf)
+}
+
+// @meth T_SELECT_KQUEUE.__exit__
+pub fn kq_exit(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } {
+    kq_close_raw(w, slf.bits)
+    NONE
+}
+
+// @meth T_SELECT_KQUEUE.control
+pub fn kq_control(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, "control")?
+    check_args(w, mut t, args, "control", 2, 3)?
+    let kqfd = kq_check_open(w, mut t, slf.bits)?
+    let ch_v = arg(w, args, 0)
+    let max_ev_i = as_ssize(w, mut t, arg(w, args, 1), T_OVERFLOW_ERROR)?
+    if max_ev_i < 0 {
+        fail value_error(w, mut t, "Length of eventlist must be 0 or positive, got $max_ev_i")
+    }
+    let timeout_ns: Option<u64> = if args.n >= 3 && arg(w, args, 2).bits != NONE.bits {
+        sel_parse_timeout_sec(w, mut t, arg(w, args, 2))?
+    } else { .None }
+
+    let ch_words: Vec<i64> = []
+    if ch_v.bits != NONE.bits {
+        let it = obj_iter(w, mut t, ch_v)?
+        defer decref(w, mut t, it)
+        loop {
+            let item = iter_next(w, mut t, it)?
+            if item.bits == 0 { break }
+            if !is_exact(w, item, T_SELECT_KEVENT) {
+                decref(w, mut t, item)
+                fail type_error(w, mut t, "changelist must be an iterable of select.kevent objects")
+            }
+            let ka = item.bits
+            ch_words.push(ld(w, ka + KEV_IDENT).to_i64())
+            ch_words.push(ldi(w, ka + KEV_FILTER))
+            ch_words.push(ld(w, ka + KEV_FLAGS).to_i64())
+            ch_words.push(ld(w, ka + KEV_FFLAGS).to_i64())
+            ch_words.push(ldi(w, ka + KEV_DATA))
+            ch_words.push(ld(w, ka + KEV_UDATA).to_i64())
+            decref(w, mut t, item)
+        }
+    }
+    let max_ev = max_ev_i.to_u64()
+    let out_words: Vec<i64> = Vec.with_capacity(max_ev * 6)
+    for _ in 0..(max_ev * 6) { out_words.push(0i64) }
+
+    let start = std.sys.Clock.now()
+    let nev: i32 = 0
+    let first_call = true
+    loop {
+        if is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0) {
+            signal_deliver_pending(w, mut t)?
+        }
+        let sliced = false
+        let eff_ns: i64 = match timeout_ns {
+            .None => {
+                if max_ev == 0 { 0i64 }
+                else if is_main_thread(w, t) { sliced = true; 50_000_000i64 }
+                else { -1i64 }
+            }
+            .Some(total) => {
+                let elapsed = std.sys.Clock.now().wrapping_sub(start)
+                if elapsed >= total { 0i64 }
+                else {
+                    let rem = total - elapsed
+                    if is_main_thread(w, t) && rem > 50_000_000u64 {
+                        sliced = true
+                        50_000_000i64
+                    } else if rem > 9_000_000_000_000_000_000u64 {
+                        9_000_000_000_000_000_000i64
+                    } else { rem.to_i64() }
+                }
+            }
+        }
+        let ch_slice: [i64] = if first_call { ch_words.view_of() } else { [] }
+        first_call = false
+        if is_main_thread(w, t) { FcntlHost.signal_update_main_tid() }
+        thread_detach(w, mut t)
+        let rc: Result<i32, std.os.Errno> = try {
+            Result.Ok(FcntlHost.kevent(kqfd, ch_slice, mut out_words, eff_ns)?)
+        } catch { e => Result.Err(e) }
+        thread_attach(w, mut t)
+        let interrupted = match rc {
+            Result.Ok(cnt) => { nev = cnt; false }
+            Result.Err(std.os.Errno { code }) => {
+                if code == 4 { true } else { fail sel_errno_error(w, mut t, code) }
+            }
+        }
+        if interrupted || (is_main_thread(w, t) && (ld_acq(w, G_SIG_PENDING) != 0
+            || FcntlHost.peek_shim_signals() != 0)) {
+            signal_deliver_pending(w, mut t)?
+            if !interrupted && nev > 0 { break }
+            match timeout_ns {
+                .None => { if max_ev == 0 { break }; continue }
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) >= total { nev = 0; break }
+                    continue
+                }
+            }
+        }
+        if sliced && nev == 0 {
+            match timeout_ns {
+                .None => continue,
+                .Some(total) => {
+                    if std.sys.Clock.now().wrapping_sub(start) < total { continue }
+                }
+            }
+        }
+        break
+    }
+    let out = list_new(w, mut t)
+    errdefer decref(w, mut t, out)
+    for i in 0..nev.to_u64() {
+        let base = i * 6
+        let kv = kev_alloc(w, mut t,
+            out_words[base + 0].to_u64(),
+            out_words[base + 1],
+            out_words[base + 2].to_u64(),
+            out_words[base + 3].to_u64(),
+            out_words[base + 4],
+            out_words[base + 5].to_u64())
+        list_push(w, mut t, out.bits, kv)
     }
     out
 }

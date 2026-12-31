@@ -1024,8 +1024,10 @@ pub fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
     st(w, G_SHUTTING_DOWN, 1)
     let cbs = ld(w, G_GC_CALLBACKS)
     let has_cbs = cbs != 0 && list_len(w, cbs) != 0
+    let garb = ld(w, G_GC_GARBAGE)
+    let has_garb = garb != 0 && list_len(w, garb) != 0
     if ld(w, G_FINALIZE_NEEDED) == 0 && ld(w, G_DEBUG_FLAGS) == 0
-        && !has_cbs {
+        && !has_cbs && !has_garb {
         return
     }
     let sys_d = ld(w, G_SYS_DICT)
@@ -1335,14 +1337,20 @@ fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
                 extra_dirs.push(sp_dir)
             }
         }
-        if !opts.no_user_site {
-            let home = world_env_get(w, "HOME")
-            if home.starts_with("/") {
-                let udir = if FcntlHost.is_darwin() != 0 {
-                    path_join(home, "Library/Python/3.12/lib/python/site-packages")
-                } else {
-                    path_join(home, ".local/lib/python3.12/site-packages")
+        if !opts.no_user_site
+            && FcntlHost.getuid() == FcntlHost.geteuid()
+            && FcntlHost.getgid() == FcntlHost.getegid() {
+            let ubase = if !opts.ignore_env {
+                world_env_get(w, "PYTHONUSERBASE")
+            } else { "" }
+            if ubase.len() == 0 {
+                let home = world_env_get(w, "HOME")
+                if home.starts_with("/") {
+                    ubase = path_join(home, ".local")
                 }
+            }
+            if ubase.len() > 0 {
+                let udir = path_join(ubase, "lib/python3.12/site-packages")
                 if path_exists(udir) {
                     if dir_has_site_hooks(udir) { return false }
                     extra_dirs.push(udir)
@@ -1393,13 +1401,7 @@ fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
         list_splice(w, mut t, sp.bits, 0, n, out_items)
     }
     decref(w, mut t, sp)
-    let bd = ld(w, G_BUILTINS)
-    let sys_exit_v = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_EXIT))
-    if sys_exit_v.bits != 0 {
-        dict_set_str(w, mut t, bd, nm(w, S_QUIT), sys_exit_v)
-        dict_set_str(w, mut t, bd, nm(w, S_EXIT), sys_exit_v)
-        decref(w, mut t, sys_exit_v)
-    }
+    site_install_lazy_builtins(w, mut t)
     true
 }
 
@@ -1657,6 +1659,11 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
         dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
     }
     sys_set_xoptions(w, mut t, opts.xoptions)
+    let frozen_off = !opts.ignore_env && world_env_get(w, "BPYTHON_NO_FROZEN") == "1"
+    for xo in opts.xoptions {
+        if xo == "frozen_modules=off" { frozen_off = true }
+    }
+    st(w, G_FROZEN_OFF, if frozen_off { 1 } else { 0 })
     sys_init_stdio(w, mut t, eff_unbuf)
     // Reset finalizer flag after core bootstrap/stdio; stdout & stderr are
     // flushed explicitly on exit.

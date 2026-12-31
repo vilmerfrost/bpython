@@ -251,6 +251,20 @@ fn op_for_iter_monitored(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     }
 }
 
+/// Fast inline next() for common single-threaded sub-iterators used by
+/// fused `FOR_ITER + UNPACK_SEQUENCE` (`enumerate`, `zip`).
+@inline
+fn fast_subiter_next(w: World, mut t: Thread, sub: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    if sub.is_ptr() {
+        let stp = obj_type(w, sub.bits)
+        if stp == T_LIST_ITER { return listiter_next(w, mut t, sub) }
+        if stp == T_RANGE_ITER { return rangeiter_next(w, mut t, sub) }
+        if stp == T_TUPLE_ITER { return tupleiter_next(w, mut t, sub) }
+    }
+    iter_next(w, mut t, sub)?
+}
+
 pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     if (ld(w, G_MON_ACTIVE) & (MON_STOP_ITERATION | MON_BRANCH)) != 0
@@ -259,10 +273,106 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
         return
     }
     let it = peek(w, ev, 1)
+    // Zero-alloc fused `FOR_ITER + UNPACK_SEQUENCE` for `enumerate`, `zip`, and tuple lists.
+    if ld(w, G_THREADED) == 0 && t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
+        && it.is_ptr() {
+        let nxt = ld(w, ev.instr + ev.pc + 1)
+        if (nxt & 0xFF) == OP_UNPACK_SEQUENCE {
+            let unp_n = nxt >> 8
+            let tp = obj_type(w, it.bits)
+            if tp == T_ENUMERATE && unp_n == 2 {
+                let a = it.bits
+                let sit = ldv(w, a + ENUM_IT)
+                let idx = ldi(w, a + ENUM_INDEX)
+                if sit.bits != 0 && idx < std.i64.MAX && ld(w, a + ENUM_LONG) == 0 {
+                    incref(w, t, sit)
+                    let item = try { fast_subiter_next(w, mut t, sit)? } catch {
+                        PyErr { .. } => { decref(w, mut t, sit); fail PyErr {} }
+                    }
+                    decref(w, mut t, sit)
+                    if item.bits == 0 {
+                        let _ = pop(w, mut ev)
+                        decref(w, mut t, it)
+                        ev.pc += arg + 2
+                        return
+                    }
+                    sti(w, a + ENUM_INDEX, idx + 1)
+                    let iv = int_from_i64(w, mut t, idx)
+                    push(w, mut ev, item)
+                    push(w, mut ev, iv)
+                    ev.pc += 3
+                    return
+                }
+            } else if tp == T_ZIP && ld(w, it.bits + ZIP_STRICT) == 0 {
+                let iters = ldv(w, it.bits + ZIP_ITERS)
+                if iters.bits != 0 && tuple_len(w, iters.bits) == unp_n
+                    && unp_n >= 2 && unp_n <= 4 {
+                    incref(w, t, iters)
+                    let vals: [Val; 4] = [NULL, NULL, NULL, NULL]
+                    let got: u64 = 0
+                    let exhausted = for i in 0..unp_n {
+                        let x = try {
+                            fast_subiter_next(w, mut t, tuple_get(w, iters.bits, i))?
+                        } catch {
+                            PyErr { .. } => {
+                                for k in 0..got { decref(w, mut t, vals[k]) }
+                                decref(w, mut t, iters)
+                                fail PyErr {}
+                            }
+                        }
+                        if x.bits == 0 { break true }
+                        vals[i] = x
+                        got += 1
+                    } else { false }
+                    decref(w, mut t, iters)
+                    if exhausted {
+                        for k in 0..got { decref(w, mut t, vals[k]) }
+                        let _ = pop(w, mut ev)
+                        decref(w, mut t, it)
+                        ev.pc += arg + 2
+                        return
+                    }
+                    let k = unp_n
+                    while k > 0 {
+                        k -= 1
+                        push(w, mut ev, vals[k])
+                    }
+                    ev.pc += 3
+                    return
+                }
+            } else if tp == T_LIST_ITER || tp == T_TUPLE_ITER {
+                let item = if tp == T_LIST_ITER {
+                    listiter_next(w, mut t, it)
+                } else {
+                    tupleiter_next(w, mut t, it)
+                }
+                if item.bits == 0 {
+                    let _ = pop(w, mut ev)
+                    decref(w, mut t, it)
+                    ev.pc += arg + 2
+                    return
+                }
+                if is_exact(w, item, T_TUPLE) && tuple_len(w, item.bits) == unp_n {
+                    let k = unp_n
+                    while k > 0 {
+                        k -= 1
+                        push(w, mut ev, newref(w, t, tuple_get(w, item.bits, k)))
+                    }
+                    decref(w, mut t, item)
+                    ev.pc += 3
+                    return
+                }
+                push(w, mut ev, item)
+                ev.pc += 1
+                return
+            }
+        }
+    }
     let v = if it.is_ptr() {
         let tp = obj_type(w, it.bits)
         if tp == T_RANGE_ITER {
             if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
+                && ld(w, ev.instr + ev.ipc + 1) == OP_CACHE
                 && ld(w, it.bits + RANGEITER_LEN) >= JIT_MIN_RANGE_LEN {
                 if jit_try_run_range_loop(w, mut t, mut ev, arg)? {
                     return
@@ -986,12 +1096,28 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                 let d = ld(w, owner.bits - PRE_DICT)
                 if d != 0 {
                     let dv = ld(w, d + DICT_VERSION)
+                    let keys = ld(w, d + DICT_KEYS)
+                    let eoff = ld(w, c + 3)
                     if dv != 0 && dv == ld(w, c + 2) {
-                        let v = ldv(w, ld(w, d + DICT_KEYS) + ld(w, c + 3))
+                        let v = ldv(w, keys + eoff)
                         incref(w, t, v)
                         decref(w, mut t, owner)
                         push(w, mut ev, v)
                         return
+                    }
+                    // Cross-instance hit: check cached slot offset directly by interned key ptr.
+                    if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
+                        let base = dk_entries(w, keys)
+                        let nent = ld(w, keys + DK_NENTRIES)
+                        let e_addr = keys + eoff - E_VALUE
+                        if e_addr >= base && e_addr < base + nent * E_WORDS
+                            && ld(w, e_addr + E_KEY) == name_at(w, ev, arg >> 1).bits {
+                            let v = ldv(w, e_addr + E_VALUE)
+                            incref(w, t, v)
+                            decref(w, mut t, owner)
+                            push(w, mut ev, v)
+                            return
+                        }
                     }
                 }
             }
@@ -1003,8 +1129,27 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                 } else {
                     0
                 }
-                if d == 0 || (ld(w, d + DICT_VERSION) != 0
-                    && ld(w, d + DICT_VERSION) == ld(w, c + 5)) {
+                let ok = d == 0 || ld(w, d + DICT_USED) == 0
+                    || (ld(w, d + DICT_VERSION) != 0
+                        && ld(w, d + DICT_VERSION) == ld(w, c + 5))
+                if !ok {
+                    // Cross-instance fast check: scan <= 6 interned str keys inline.
+                    let keys = ld(w, d + DICT_KEYS)
+                    if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
+                        let nent = ld(w, keys + DK_NENTRIES)
+                        if nent <= 6 {
+                            let nm_bits = name_at(w, ev, arg >> 1).bits
+                            let base = dk_entries(w, keys)
+                            let hit = for j in 0..nent {
+                                if ld(w, base + j * E_WORDS + E_KEY) == nm_bits {
+                                    break true
+                                }
+                            } else { false }
+                            if !hit { ok = true }
+                        }
+                    }
+                }
+                if ok {
                     let od = ld(w, c + 2)
                     if ld(w, od + DICT_VERSION) == ld(w, c + 3) {
                         let meth = ldv(w,
@@ -1056,7 +1201,7 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
         }
         if ld(w, tp + TP_SETATTRO) == N_GENERIC_SETATTR {
             let slot = dict_slot(w, owner)
-            if slot != 0 && ld(w, slot) != 0 {
+            if slot != 0 {
                 let descr = type_lookup(w, t, tp, name)
                 // A mutable heap-type class attribute could gain __set__
                 // later without bumping `tp`'s version, so only cache when
@@ -1073,25 +1218,32 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
                 decref(w, mut t, descr)
                 if cacheable {
                     let d = ld(w, slot)
-                    let keys = ld(w, d + DICT_KEYS)
-                    let dv = ld(w, d + DICT_VERSION)
-                    if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
-                        let e = dict_find_str(w, d, name.bits,
-                            str_hash(w, name.bits))
-                        if e != 0 {
-                            let ver = type_get_version(w, tp)
-                            if ver != 0 && dv != 0 {
-                                st(w, c + 1, dv)
-                                st(w, c + 2, (e + E_VALUE) - keys)
-                                st(w, c, ver)
-                            }
-                            let old = ldv(w, e + E_VALUE)
-                            stv(w, e + E_VALUE, v)
-                            dict_maybe_track_val(w, d, v)
-                            decref(w, mut t, old)
-                            decref(w, mut t, owner)
-                            return
+                    if d == 0 {
+                        let fresh = dict_new(w, mut t)
+                        if (type_flags(w, tp) & TPF_HEAPTYPE) != 0 {
+                            let _ = mem_or(w, fresh.bits + OB_SHARED, OBF_PRIVATE_DICT)
+                            gc_untrack(w, fresh.bits)
                         }
+                        st(w, slot, fresh.bits)
+                        d = fresh.bits
+                    }
+                    let ver = type_get_version(w, tp)
+                    if dict_set_str_exact(w, mut t, d, name, v) {
+                        let keys = ld(w, d + DICT_KEYS)
+                        let dv = ld(w, d + DICT_VERSION)
+                        if ver != 0 {
+                            st(w, c, ver)
+                            if keys != 0 && dv != 0 {
+                                let e = dict_find_str(w, d, name.bits, str_hash(w, name.bits))
+                                if e != 0 {
+                                    st(w, c + 1, dv)
+                                    st(w, c + 2, (e + E_VALUE) - keys)
+                                }
+                            }
+                        }
+                        decref(w, mut t, v)
+                        decref(w, mut t, owner)
+                        return
                     }
                 }
             }
@@ -1113,14 +1265,52 @@ pub fn op_store_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
         if cver != 0 && ld(w, tp + TP_VERSION) == cver
             && (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
             let d = ld(w, owner.bits - PRE_DICT)
-            if d != 0 {
+            if d == 0 {
+                // Fast __init__ path: allocate private dict and insert attribute directly.
+                let fresh = dict_new(w, mut t)
+                if (type_flags(w, tp) & TPF_HEAPTYPE) != 0 {
+                    st(w, fresh.bits + OB_SHARED, ld(w, fresh.bits + OB_SHARED) | OBF_PRIVATE_DICT)
+                    gc_untrack(w, fresh.bits)
+                }
+                st(w, owner.bits - PRE_DICT, fresh.bits)
+                d = fresh.bits
+                let nm_v = name_at(w, ev, arg)
+                if dict_set_str_exact(w, mut t, d, nm_v, v) {
+                    decref(w, mut t, v)
+                    decref(w, mut t, owner)
+                    return
+                }
+            } else {
                 let dv = ld(w, d + DICT_VERSION)
+                let keys = ld(w, d + DICT_KEYS)
+                let eoff = ld(w, c + 2)
                 if dv != 0 && dv == ld(w, c + 1) {
-                    let addr = ld(w, d + DICT_KEYS) + ld(w, c + 2)
+                    let addr = keys + eoff
                     let old = ldv(w, addr)
                     stv(w, addr, v)
                     dict_maybe_track_val(w, d, v)
                     decref(w, mut t, old)
+                    decref(w, mut t, owner)
+                    return
+                }
+                let nm_v = name_at(w, ev, arg)
+                if keys != 0 && ld(w, keys + DK_GENERAL) == 0 && eoff >= E_VALUE {
+                    let base = dk_entries(w, keys)
+                    let nent = ld(w, keys + DK_NENTRIES)
+                    let e_addr = keys + eoff - E_VALUE
+                    if e_addr >= base && e_addr < base + nent * E_WORDS
+                        && ld(w, e_addr + E_KEY) == nm_v.bits {
+                        let old = ldv(w, e_addr + E_VALUE)
+                        stv(w, e_addr + E_VALUE, v)
+                        dict_maybe_track_val(w, d, v)
+                        decref(w, mut t, old)
+                        decref(w, mut t, owner)
+                        return
+                    }
+                }
+                // Insert new attribute into existing instance dict (e.g. 2nd/3rd field in __init__).
+                if dict_set_str_exact(w, mut t, d, nm_v, v) {
+                    decref(w, mut t, v)
                     decref(w, mut t, owner)
                     return
                 }

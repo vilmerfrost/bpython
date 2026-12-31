@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#include <uuid/uuid.h>
+#endif
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -1131,8 +1135,179 @@ int32_t bp_pidfd_open(int32_t pid, uint32_t flags) {
 }
 
 uint32_t bp_getuid(void) { return (uint32_t)getuid(); }
+uint32_t bp_geteuid(void) { return (uint32_t)geteuid(); }
 uint32_t bp_getgid(void) { return (uint32_t)getgid(); }
+uint32_t bp_getegid(void) { return (uint32_t)getegid(); }
 int32_t bp_getppid(void) { return (int32_t)getppid(); }
+
+/* Dynamically growing OS-blocking overflow semaphore pool for >64 concurrent
+ * Python lock waiters. Starts with 0 bytes allocated; grows in 64-entry slabs
+ * up to 65,536 waiters so 400+ blocked threads sleep in the OS kernel at ~0%
+ * CPU while idle processes pay zero RAM overhead. */
+#define BP_PSEM_CHUNK_SHIFT 6u
+#define BP_PSEM_CHUNK_SIZE (1u << BP_PSEM_CHUNK_SHIFT)
+#define BP_PSEM_MAX_CHUNKS 1024u
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint64_t permits;
+    uint64_t next_free;
+} bp_psem_t;
+
+static pthread_mutex_t g_psem_mu = PTHREAD_MUTEX_INITIALIZER;
+static bp_psem_t *g_psem_chunks[BP_PSEM_MAX_CHUNKS];
+static uint32_t g_psem_nchunks = 0;
+static uint64_t g_psem_free_head = 0; /* 1-based slot index; 0 = empty */
+
+static bp_psem_t *bp_psem_get(uint64_t id) {
+    uint64_t ci = id >> BP_PSEM_CHUNK_SHIFT;
+    if (ci >= BP_PSEM_MAX_CHUNKS) { return NULL; }
+    bp_psem_t *chunk = g_psem_chunks[ci];
+    if (chunk == NULL) { return NULL; }
+    return &chunk[id & (BP_PSEM_CHUNK_SIZE - 1u)];
+}
+
+void bp_psem_fork_reset(void) {
+    pthread_mutex_init(&g_psem_mu, NULL);
+    memset(g_psem_chunks, 0, sizeof(g_psem_chunks));
+    g_psem_nchunks = 0;
+    g_psem_free_head = 0;
+}
+
+int64_t bp_psem_alloc(void) {
+    pthread_mutex_lock(&g_psem_mu);
+    if (g_psem_free_head == 0) {
+        if (g_psem_nchunks >= BP_PSEM_MAX_CHUNKS) {
+            pthread_mutex_unlock(&g_psem_mu);
+            return -1;
+        }
+        bp_psem_t *chunk = (bp_psem_t *)calloc(BP_PSEM_CHUNK_SIZE, sizeof(bp_psem_t));
+        if (chunk == NULL) {
+            pthread_mutex_unlock(&g_psem_mu);
+            return -1;
+        }
+        uint32_t ci = g_psem_nchunks;
+        uint64_t base = ((uint64_t)ci) << BP_PSEM_CHUNK_SHIFT;
+#if defined(__linux__)
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+        for (uint32_t i = 0; i < BP_PSEM_CHUNK_SIZE; i++) {
+            pthread_mutex_init(&chunk[i].mu, NULL);
+#if defined(__linux__)
+            pthread_cond_init(&chunk[i].cv, &attr);
+#else
+            pthread_cond_init(&chunk[i].cv, NULL);
+#endif
+            chunk[i].permits = 1u;
+            chunk[i].next_free = (i + 1u < BP_PSEM_CHUNK_SIZE)
+                ? (base + (uint64_t)(i + 1u) + 1u) : 0u;
+        }
+#if defined(__linux__)
+        pthread_condattr_destroy(&attr);
+#endif
+        g_psem_chunks[ci] = chunk;
+        g_psem_nchunks = ci + 1u;
+        g_psem_free_head = base + 1u;
+    }
+    uint64_t id = g_psem_free_head - 1u;
+    bp_psem_t *s = &g_psem_chunks[id >> BP_PSEM_CHUNK_SHIFT][id & (BP_PSEM_CHUNK_SIZE - 1u)];
+    g_psem_free_head = s->next_free;
+    s->next_free = 0u;
+    pthread_mutex_unlock(&g_psem_mu);
+    return (int64_t)id;
+}
+
+void bp_psem_free(uint64_t id) {
+    bp_psem_t *s = bp_psem_get(id);
+    if (s == NULL) { return; }
+    pthread_mutex_lock(&s->mu);
+    s->permits = 1u;
+    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_lock(&g_psem_mu);
+    s->next_free = g_psem_free_head;
+    g_psem_free_head = id + 1u;
+    pthread_mutex_unlock(&g_psem_mu);
+}
+
+void bp_psem_drain(uint64_t id) {
+    bp_psem_t *s = bp_psem_get(id);
+    if (s == NULL) { return; }
+    pthread_mutex_lock(&s->mu);
+    s->permits = 0u;
+    pthread_mutex_unlock(&s->mu);
+}
+
+void bp_psem_acquire(uint64_t id) {
+    bp_psem_t *s = bp_psem_get(id);
+    if (s == NULL) { return; }
+    pthread_mutex_lock(&s->mu);
+    while (s->permits == 0u) {
+        pthread_cond_wait(&s->cv, &s->mu);
+    }
+    s->permits -= 1u;
+    pthread_mutex_unlock(&s->mu);
+}
+
+int32_t bp_psem_acquire_timeout(uint64_t id, int64_t ns) {
+    bp_psem_t *s = bp_psem_get(id);
+    if (s == NULL) { return 0; }
+    pthread_mutex_lock(&s->mu);
+    if (s->permits > 0u) {
+        s->permits -= 1u;
+        pthread_mutex_unlock(&s->mu);
+        return 1;
+    }
+    if (ns <= 0) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    struct timespec ts;
+#if defined(__linux__)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    int64_t add_sec = ns / 1000000000LL;
+    int64_t add_nsec = ns % 1000000000LL;
+    if (add_sec > 3600LL * 24LL * 365LL) {
+        add_sec = 3600LL * 24LL * 365LL;
+    }
+    ts.tv_sec += (time_t)add_sec;
+    ts.tv_nsec += (long)add_nsec;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int got = 0;
+    while (s->permits == 0u) {
+        int rc = pthread_cond_timedwait(&s->cv, &s->mu, &ts);
+        if (s->permits > 0u) {
+            break;
+        }
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+    }
+    if (s->permits > 0u) {
+        s->permits -= 1u;
+        got = 1;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return got;
+}
+
+void bp_psem_release(uint64_t id) {
+    bp_psem_t *s = bp_psem_get(id);
+    if (s == NULL) { return; }
+    pthread_mutex_lock(&s->mu);
+    s->permits += 1u;
+    pthread_cond_signal(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
 
 int32_t bp_pthread_getcpuclockid(uint64_t tid, int64_t *out_cid, size_t len) {
 #ifdef __APPLE__
@@ -1170,3 +1345,125 @@ double bp_sinh(double x) { return sinh(x); }
 double bp_tan(double x) { return tan(x); }
 double bp_tanh(double x) { return tanh(x); }
 double bp_hypot(double x, double y) { return hypot(x, y); }
+
+/* Native Darwin kqueue/kevent bridge (ENOSYS on Linux). */
+int32_t bp_kqueue(void) {
+#ifdef __APPLE__
+    int fd = kqueue();
+    if (fd < 0) { return -1; }
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) { (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
+    return (int32_t)fd;
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+int32_t bp_kevent(int32_t kq, const int64_t *ch_words, size_t ch_len,
+                  int64_t *out_words, size_t out_len, int64_t timeout_ns) {
+#ifdef __APPLE__
+    size_t nch = ch_len / 6u;
+    size_t max_ev = out_len / 6u;
+    struct kevent *ch = NULL;
+    struct kevent *ev = NULL;
+    if (nch > 0) {
+        ch = (struct kevent *)calloc(nch, sizeof(struct kevent));
+        if (ch == NULL) { errno = ENOMEM; return -1; }
+        for (size_t i = 0; i < nch; i++) {
+            ch[i].ident = (uintptr_t)(uint64_t)ch_words[i * 6u + 0u];
+            ch[i].filter = (int16_t)ch_words[i * 6u + 1u];
+            ch[i].flags = (uint16_t)(uint64_t)ch_words[i * 6u + 2u];
+            ch[i].fflags = (uint32_t)(uint64_t)ch_words[i * 6u + 3u];
+            ch[i].data = (intptr_t)ch_words[i * 6u + 4u];
+            ch[i].udata = (void *)(uintptr_t)(uint64_t)ch_words[i * 6u + 5u];
+        }
+    }
+    if (max_ev > 0) {
+        ev = (struct kevent *)calloc(max_ev, sizeof(struct kevent));
+        if (ev == NULL) { free(ch); errno = ENOMEM; return -1; }
+    }
+    struct timespec ts;
+    struct timespec *tsp = NULL;
+    if (timeout_ns >= 0) {
+        ts.tv_sec = (time_t)(timeout_ns / 1000000000LL);
+        ts.tv_nsec = (long)(timeout_ns % 1000000000LL);
+        tsp = &ts;
+    }
+    int rc = kevent((int)kq, ch, (int)nch, ev, (int)max_ev, tsp);
+    int saved_err = errno;
+    if (rc > 0 && ev != NULL) {
+        size_t cnt = (size_t)rc;
+        if (cnt > max_ev) { cnt = max_ev; }
+        for (size_t i = 0; i < cnt; i++) {
+            out_words[i * 6u + 0u] = (int64_t)(uint64_t)(uintptr_t)ev[i].ident;
+            out_words[i * 6u + 1u] = (int64_t)ev[i].filter;
+            out_words[i * 6u + 2u] = (int64_t)(uint64_t)ev[i].flags;
+            out_words[i * 6u + 3u] = (int64_t)(uint64_t)ev[i].fflags;
+            out_words[i * 6u + 4u] = (int64_t)ev[i].data;
+            out_words[i * 6u + 5u] = (int64_t)(uint64_t)(uintptr_t)ev[i].udata;
+        }
+    }
+    free(ch);
+    free(ev);
+    errno = saved_err;
+    return (int32_t)rc;
+#else
+    (void)kq; (void)ch_words; (void)ch_len;
+    (void)out_words; (void)out_len; (void)timeout_ns;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+/* Native RFC 4122 time-based UUID generator for `_uuid.generate_time_safe`.
+ * Returns -1 when safe-generation status is unknown (matching macOS CPython). */
+int32_t bp_uuid_generate_time(uint8_t *out16, size_t len) {
+    if (out16 == NULL || len < 16u) { return -2; }
+#ifdef __APPLE__
+    uuid_t u;
+    uuid_generate_time(u);
+    memcpy(out16, u, 16u);
+    return -1;
+#else
+    static _Atomic uint64_t g_last_ts = 0;
+    static _Atomic uint32_t g_clock_seq = 0;
+    static uint8_t g_node[6];
+    static _Atomic int g_node_init = 0;
+    if (atomic_load_explicit(&g_node_init, memory_order_acquire) == 0) {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        uint8_t rnd[8];
+        memset(rnd, 0, sizeof(rnd));
+        if (fd >= 0) {
+            (void)read(fd, rnd, sizeof(rnd));
+            close(fd);
+        }
+        rnd[0] |= 0x01u; /* RFC 4122 multicast bit for random node */
+        memcpy(g_node, rnd, 6u);
+        uint32_t cs = (((uint32_t)rnd[6] << 8) | (uint32_t)rnd[7]) & 0x3FFFu;
+        atomic_store_explicit(&g_clock_seq, cs, memory_order_relaxed);
+        atomic_store_explicit(&g_node_init, 1, memory_order_release);
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    /* 100-ns intervals between 1582-10-15 and 1970-01-01 */
+    uint64_t t100 = (uint64_t)ts.tv_sec * 10000000ULL
+        + (uint64_t)ts.tv_nsec / 100ULL + 0x01B21DD213814000ULL;
+    uint64_t prev = atomic_load_explicit(&g_last_ts, memory_order_relaxed);
+    while (t100 <= prev) { t100 = prev + 1ULL; }
+    atomic_store_explicit(&g_last_ts, t100, memory_order_relaxed);
+    uint32_t cs = atomic_load_explicit(&g_clock_seq, memory_order_relaxed) & 0x3FFFu;
+    out16[0] = (uint8_t)((t100 >> 24) & 0xFFu);
+    out16[1] = (uint8_t)((t100 >> 16) & 0xFFu);
+    out16[2] = (uint8_t)((t100 >> 8) & 0xFFu);
+    out16[3] = (uint8_t)(t100 & 0xFFu);
+    out16[4] = (uint8_t)((t100 >> 40) & 0xFFu);
+    out16[5] = (uint8_t)((t100 >> 32) & 0xFFu);
+    out16[6] = (uint8_t)(((t100 >> 56) & 0x0Fu) | 0x10u); /* version 1 */
+    out16[7] = (uint8_t)((t100 >> 48) & 0xFFu);
+    out16[8] = (uint8_t)(((cs >> 8) & 0x3Fu) | 0x80u);     /* RFC 4122 variant */
+    out16[9] = (uint8_t)(cs & 0xFFu);
+    memcpy(out16 + 10, g_node, 6u);
+    return -1;
+#endif
+}

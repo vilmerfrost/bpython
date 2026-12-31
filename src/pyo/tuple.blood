@@ -49,6 +49,32 @@ pub fn tuple_alloc(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     a
 }
 
+/// An untracked tuple of `n` NULL items for callers guaranteed to fill it
+/// exclusively with non-cyclic atomic values (such as `str`/`bytes`/`int`).
+pub fn tuple_alloc_untracked(w: World, mut t: Thread, n: u64) -> u64
+    needs { Sys } {
+    if n == 0 { return ld(w, G_EMPTY_TUPLE) }
+    if n <= TUPLE_FL_MAXSIZE && ld(w, G_THREADED) == 0 {
+        let fl = ld(w, G_TUPLE_FREELIST)
+        if fl != 0 {
+            let head = ld(w, fl + n)
+            if head != 0 {
+                st(w, fl + n, ld(w, head + TUPLE_ITEMS))
+                st(w, head + TUPLE_ITEMS, 0)
+                st(w, fl + (TUPLE_FL_MAXSIZE + 1) + n,
+                    ld(w, fl + (TUPLE_FL_MAXSIZE + 1) + n) - 1)
+                obj_init(w, t, head, T_TUPLE)
+                st(w, head + OB_SIZE, n)
+                return head
+            }
+        }
+    }
+    let a = alloc_words(w, mut t, PRE_GC, TUPLE_ITEMS + n)
+    obj_init(w, t, a, T_TUPLE)
+    st(w, a + OB_SIZE, n)
+    a
+}
+
 pub fn tuple_empty(w: World) -> Val { ldv(w, G_EMPTY_TUPLE) }
 
 pub fn tuple_init(w: World, mut t: Thread) needs { Sys } {

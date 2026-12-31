@@ -65,6 +65,8 @@ pub fn gc_init(w: World, mut t: Thread) needs { Sys } {
         st(w, G_GC_GEN0 + g, head)
     }
     st(w, G_GC_PERM, gc_head_new(w, mut t))
+    st(w, G_GC_UNREACH, gc_head_new(w, mut t))
+    st(w, G_GC_SEEN, gc_head_new(w, mut t))
     st(w, G_GC_THRESH0, 700)
     st(w, G_GC_THRESH1, 10)
     st(w, G_GC_THRESH2, 10)
@@ -80,7 +82,8 @@ pub fn gc_track(w: World, a: u64) {
         gc_link_into(w, ld(w, G_GC_GEN0), a)
         let c0 = ld(w, G_GC_COUNT0) + 1
         st(w, G_GC_COUNT0, c0)
-        if ld(w, G_GC_ENABLED) != 0 && ld(w, G_GC_COLLECTING) == 0 {
+        if ld(w, G_GC_ENABLED) != 0 && ld(w, G_GC_COLLECTING) == 0
+            && ld(w, G_GC_PAUSED_DEPTH) == 0 {
             let t0 = ld(w, G_GC_THRESH0)
             if t0 > 0 && c0 > t0 {
                 let _ = mem_or(w, G_EVAL_BREAKER, EB_GC)

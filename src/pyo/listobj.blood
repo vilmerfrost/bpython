@@ -120,6 +120,7 @@ fn list_splice(w: World, mut t: Thread, l: u64, lo: u64, hi: u64,
     mem_move(w, buf + from + k, buf + to, n - to)
     for i in 0..k { stv(w, buf + from + i, items[i]) }
     st(w, l + LIST_LEN, total)
+    list_maybe_track_slice(w, l, items)
     list_shrink(w, mut t, l)
     obj_unlock(w, mut t, l, lk)
     seq_release(w, mut t, old)
@@ -208,6 +209,7 @@ fn list_extend_fast(w: World, mut t: Thread, l: u64, src: Val)
     let buf = list_buf(w, l)
     for i in 0..n { stv(w, buf + m + i, items[i]) }
     st(w, l + LIST_LEN, m + n)
+    list_maybe_track_slice(w, l, items)
     obj_unlock(w, mut t, l, lk)
 }
 
@@ -241,6 +243,7 @@ fn list_push_checked(w: World, mut t: Thread, l: u64, v: Val)
     }
     stv(w, ld(w, l + LIST_BUF) + n, v)
     st(w, l + LIST_LEN, n + 1)
+    list_maybe_track_val(w, l, v)
     obj_unlock(w, mut t, l, lk)
 }
 
@@ -318,6 +321,7 @@ pub fn list_extend(w: World, mut t: Thread, l: u64, iterable: Val)
         let buf = list_buf(w, l)
         for i in 0..n { stv(w, buf + m + i, ditems[i]) }
         st(w, l + LIST_LEN, m + n)
+        list_maybe_track_slice(w, l, ditems)
         obj_unlock(w, mut t, l, lk)
         return
     }
@@ -521,6 +525,7 @@ pub fn list_ass_item(w: World, mut t: Thread, a: Val, i: i64, v: Val)
         list_shrink(w, mut t, l)
     } else {
         stv(w, buf + at, newref(w, t, v))
+        list_maybe_track_val(w, l, v)
     }
     obj_unlock(w, mut t, l, lk)
     decref(w, mut t, old)
@@ -648,6 +653,7 @@ fn list_assign_stride(w: World, mut t: Thread, l: u64, from: i64, step: i64,
         let at = buf + idx
         old.push(ldv(w, at))
         stv(w, at, items[i])
+        list_maybe_track_val(w, l, items[i])
     }
     obj_unlock(w, mut t, l, lk)
     seq_release(w, mut t, old)

@@ -787,3 +787,142 @@ pub fn builtins_init(w: World, mut t: Thread) needs { Sys } {
     st(w, G_SYS_MODULES, modules.bits)
     dict_put_text(w, mut t, modules.bits, "builtins", m)
 }
+
+// ---- Lazy site builtins (`help`, `copyright`, `credits`, `license`, `quit`, `exit`) ----
+
+pub const SH_KIND: u64 = 3
+pub const SH_WORDS: u64 = 4
+
+pub const SHK_HELP: u64 = 0
+pub const SHK_COPYRIGHT: u64 = 1
+pub const SHK_CREDITS: u64 = 2
+pub const SHK_LICENSE: u64 = 3
+pub const SHK_QUIT: u64 = 4
+pub const SHK_EXIT: u64 = 5
+
+// @setup
+pub fn site_helper_setup(w: World) {
+    type_spec(w, T_SITE_HELPER, SH_WORDS, PRE_PLAIN, 0)
+}
+
+pub fn site_helper_new(w: World, mut t: Thread, kind: u64) -> Val
+    needs { Sys } {
+    let a = obj_new(w, mut t, T_SITE_HELPER)
+    st(w, a + SH_KIND, kind)
+    ptr(a)
+}
+
+fn site_helper_real(w: World, mut t: Thread, kind: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    let site_m = import_module(w, mut t, "site")?
+    defer decref(w, mut t, site_m)
+    let fn_name = if kind == SHK_HELP {
+        "sethelper"
+    } else if kind == SHK_QUIT || kind == SHK_EXIT {
+        "setquit"
+    } else {
+        "setcopyright"
+    }
+    let fn_k = str_new(w, mut t, fn_name)
+    defer decref(w, mut t, fn_k)
+    let fn_v = obj_getattr(w, mut t, site_m, fn_k)?
+    defer decref(w, mut t, fn_v)
+    let r = call0(w, mut t, fn_v)?
+    decref(w, mut t, r)
+    let attr = match kind {
+        SHK_HELP => "help",
+        SHK_COPYRIGHT => "copyright",
+        SHK_CREDITS => "credits",
+        SHK_LICENSE => "license",
+        SHK_QUIT => "quit",
+        _ => "exit",
+    }
+    let ak = str_new(w, mut t, attr)
+    defer decref(w, mut t, ak)
+    let v = dict_get_str(w, t, ld(w, G_BUILTINS), ak)
+    if v.bits != 0 { return v }
+    NONE
+}
+
+// @slot T_SITE_HELPER.tp_repr
+pub fn site_helper_repr(w: World, mut t: Thread, slf: Val) -> Val
+    needs { Sys } fails { PyErr } {
+    let kind = ld(w, slf.bits + SH_KIND)
+    if kind == SHK_HELP {
+        return str_new(w, mut t,
+            "Type help() for interactive help, or help(object) for help about object.")
+    }
+    if kind == SHK_QUIT {
+        return str_new(w, mut t, "Use quit() or Ctrl-D (i.e. EOF) to exit")
+    }
+    if kind == SHK_EXIT {
+        return str_new(w, mut t, "Use exit() or Ctrl-D (i.e. EOF) to exit")
+    }
+    if kind == SHK_CREDITS {
+        return str_new(w, mut t,
+            "    Thanks to CWI, CNRI, BeOpen, Zope Corporation, the Python Software\n    Foundation, and a cast of thousands for supporting Python\n    development.  See www.python.org for more information.")
+    }
+    if kind == SHK_COPYRIGHT {
+        let sc = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_COPYRIGHT))
+        if sc.bits != 0 && has_flag(w, sc, TPF_STR) { return sc }
+        decref(w, mut t, sc)
+    }
+    let real = site_helper_real(w, mut t, kind)?
+    defer decref(w, mut t, real)
+    if real.bits == slf.bits {
+        return str_new(w, mut t, "Type license() to see the full license text")
+    }
+    obj_repr(w, mut t, real)?
+}
+
+// @slot T_SITE_HELPER.tp_call
+pub fn site_helper_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
+    needs { Sys } fails { PyErr } {
+    let kind = ld(w, slf.bits + SH_KIND)
+    if kind == SHK_QUIT || kind == SHK_EXIT {
+        no_kwargs(w, mut t, args, if kind == SHK_QUIT { "quit" } else { "exit" })?
+        check_args(w, mut t, args, if kind == SHK_QUIT { "quit" } else { "exit" }, 0, 1)?
+        let code = if args.n == 1 { arg(w, args, 0) } else { NONE }
+        let stdin_v = sys_get(w, mut t, S_STDIN)
+        if stdin_v.bits != 0 && stdin_v.bits != NONE.bits {
+            let _ = try {
+                let r = call_method0(w, mut t, stdin_v, S_CLOSE)?
+                decref(w, mut t, r)
+                true
+            } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+        }
+        decref(w, mut t, stdin_v)
+        let tup = tuple1(w, mut t, newref(w, t, code))
+        let exc = exc_new(w, mut t, T_SYSTEM_EXIT, tup)
+        fail raise_obj(w, mut t, exc)
+    }
+    if kind == SHK_HELP {
+        let pydoc = import_module(w, mut t, "pydoc")?
+        defer decref(w, mut t, pydoc)
+        let hk = str_new(w, mut t, "help")
+        defer decref(w, mut t, hk)
+        let hfn = obj_getattr(w, mut t, pydoc, hk)?
+        defer decref(w, mut t, hfn)
+        return obj_call(w, mut t, hfn, args)?
+    }
+    let real = site_helper_real(w, mut t, kind)?
+    defer decref(w, mut t, real)
+    if real.bits == slf.bits { return NONE }
+    obj_call(w, mut t, real, args)?
+}
+
+pub fn site_install_lazy_builtins(w: World, mut t: Thread) needs { Sys } {
+    let bd = ld(w, G_BUILTINS)
+    let q = site_helper_new(w, mut t, SHK_QUIT)
+    dict_put_text(w, mut t, bd, "quit", q)
+    let ex = site_helper_new(w, mut t, SHK_EXIT)
+    dict_put_text(w, mut t, bd, "exit", ex)
+    let h = site_helper_new(w, mut t, SHK_HELP)
+    dict_put_text(w, mut t, bd, "help", h)
+    let cp = site_helper_new(w, mut t, SHK_COPYRIGHT)
+    dict_put_text(w, mut t, bd, "copyright", cp)
+    let cr = site_helper_new(w, mut t, SHK_CREDITS)
+    dict_put_text(w, mut t, bd, "credits", cr)
+    let lic = site_helper_new(w, mut t, SHK_LICENSE)
+    dict_put_text(w, mut t, bd, "license", lic)
+}

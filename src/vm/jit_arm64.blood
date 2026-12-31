@@ -1,16 +1,19 @@
-/// Native ARM64 (AArch64) machine-code emitter for bpython's hot-loop JIT.
+/// Native ARM64 (AArch64) machine-code emitter for bpython's typed hot-loop JIT.
 ///
 /// ABI: `int64_t fn(int64_t *regs /* x0 */, int64_t *aux /* x1 */)`
 ///   aux[0] = cur, aux[1] = step, aux[2] = rem, aux[3] = batch_iters
-///   returns 0 on normal completion/batch end, 1 on deopt (pre-iteration state preserved).
+///   returns:
+///     0      -> normal completion / batch end
+///     1      -> deopt (pre-iteration committed state preserved)
+///     2 + k  -> loop exited via exit target `k` (working state committed)
 ///
-/// Register allocation (zero memory traffic inside hot loops with <= 4 vars & stack <= 5):
+/// Register map (zero memory traffic for <= 4 vars & stack <= 5):
 ///   x19 = regs ptr, x20 = aux ptr
 ///   x21 = cur, x22 = step, x23 = rem, x24 = batch
 ///   x25..x28 = committed vars c[0..3]  (c[4..11] in [x19 + 8*v])
 ///   x9..x12  = working vars   w[0..3]  (w[4..11] in [sp + 8*v])
 ///   x13..x17 = eval stack     s[0..4]  (s[5..11] in [sp + 96 + 8*s])
-///   x0, x1, x2, x3 = scratch temporaries
+///   x0..x3, d0..d2 = scratch temporaries
 namespace bpython
 
 fn a64_push(mut buf: Vec<u8>, ins: u32) {
@@ -49,16 +52,6 @@ fn a64_ldr_uimm(mut buf: Vec<u8>, rd: u32, rn: u32, word_off: u32) {
 
 fn a64_str_uimm(mut buf: Vec<u8>, rt: u32, rn: u32, word_off: u32) {
     a64_push(mut buf, 0xF900_0000u32 | (word_off << 10) | (rn << 5) | rt)
-}
-
-fn a64_load_cvar(mut buf: Vec<u8>, rd: u32, v: u64) {
-    if v < 4 { a64_mov(mut buf, rd, 25u32 + v.to_u32()) }
-    else { a64_ldr_uimm(mut buf, rd, 19u32, v.to_u32()) }
-}
-
-fn a64_store_cvar(mut buf: Vec<u8>, rs: u32, v: u64) {
-    if v < 4 { a64_mov(mut buf, 25u32 + v.to_u32(), rs) }
-    else { a64_str_uimm(mut buf, rs, 19u32, v.to_u32()) }
 }
 
 fn a64_load_wvar(mut buf: Vec<u8>, rd: u32, v: u64) {
@@ -100,11 +93,8 @@ fn a64_emit_cbz_deopt(mut buf: Vec<u8>, rt: u32,
 /// Checks `rd` is within `[-2^50, 2^50 - 1]` via `SBFX x2, rd, #0, #51; CMP x2, rd; B.NE deopt`.
 fn a64_emit_imm_check(mut buf: Vec<u8>, rd: u32,
     mut deopt_fix: Vec<(u64, u32)>) {
-    // SBFX x2, rd, #0, #51  (SBFM x2, rd, #0, #50)
     a64_push(mut buf, 0x9340_C800u32 | (rd << 5) | 2u32)
-    // CMP x2, rd
     a64_push(mut buf, 0xEB00_001Fu32 | (rd << 16) | (2u32 << 5))
-    // B.NE deopt (cond NE = 1)
     a64_emit_bcond_deopt(mut buf, 1u32, mut deopt_fix)
 }
 
@@ -119,31 +109,158 @@ fn a64_cmp_cond(cmp: u64) -> u32 {
     }
 }
 
+/// Exact IEEE-754 ARM64 condition code after `FCMP d0, d1` (NaN -> False except NE -> True).
+fn a64_fcmp_cond(cmp: u64) -> u32 {
+    match cmp {
+        CMP_LT => 4u32,  // MI (N==1)
+        CMP_LE => 9u32,  // LS (C==0 || Z==1)
+        CMP_EQ => 0u32,  // EQ (Z==1)
+        CMP_NE => 1u32,  // NE (Z==0)
+        CMP_GT => 12u32, // GT (Z==0 && N==V)
+        _ => 10u32,      // GE (N==V)
+    }
+}
+
+fn a64_emit_commit(mut buf: Vec<u8>, plan: JitPlan) {
+    for v in 0..plan.vars.len() {
+        if plan.vars[v].written {
+            if v < 4 {
+                a64_mov(mut buf, 25u32 + v.to_u32(), 9u32 + v.to_u32())
+            } else {
+                a64_ldr_uimm(mut buf, 0u32, 31u32, v.to_u32())
+                a64_str_uimm(mut buf, 0u32, 19u32, v.to_u32())
+            }
+        }
+    }
+}
+
+fn a64_emit_int_binop(mut buf: Vec<u8>, op: u8, sp: u64,
+    mut deopt_fix: Vec<(u64, u32)>) {
+    let lhs_slot = sp - 2
+    let rhs_slot = sp - 1
+    let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
+        a64_load_stk(mut buf, 0u32, lhs_slot); 0u32
+    }
+    let rb = if rhs_slot < 5 { 13u32 + rhs_slot.to_u32() } else {
+        a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
+    }
+    let rd = a64_stk_reg_or(lhs_slot, 0u32)
+    match op {
+        JIR_ADD => {
+            a64_push(mut buf, 0x8B00_0000u32 | (rb << 16) | (ra << 5) | rd)
+            a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+        },
+        JIR_SUB => {
+            a64_push(mut buf, 0xCB00_0000u32 | (rb << 16) | (ra << 5) | rd)
+            a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+        },
+        JIR_MUL => {
+            a64_push(mut buf, 0x9B40_7C00u32 | (rb << 16) | (ra << 5) | 2u32)
+            a64_push(mut buf, 0x9B00_7C00u32 | (rb << 16) | (ra << 5) | 3u32)
+            a64_push(mut buf, 0x937F_FC00u32 | (3u32 << 5) | 0u32)
+            a64_push(mut buf, 0xEB00_001Fu32 | (0u32 << 16) | (2u32 << 5))
+            a64_emit_bcond_deopt(mut buf, 1u32, mut deopt_fix)
+            a64_mov(mut buf, rd, 3u32)
+            a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+        },
+        JIR_AND => a64_push(mut buf, 0x8A00_0000u32 | (rb << 16) | (ra << 5) | rd),
+        JIR_OR => a64_push(mut buf, 0xAA00_0000u32 | (rb << 16) | (ra << 5) | rd),
+        JIR_XOR => a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (ra << 5) | rd),
+        JIR_RSHIFT => {
+            a64_push(mut buf, 0xF101_001Fu32 | (rb << 5))
+            a64_emit_bcond_deopt(mut buf, 2u32, mut deopt_fix)
+            a64_push(mut buf, 0x9AC0_2800u32 | (rb << 16) | (ra << 5) | rd)
+        },
+        JIR_LSHIFT => {
+            a64_push(mut buf, 0xF100_C81Fu32 | (rb << 5))
+            a64_emit_bcond_deopt(mut buf, 2u32, mut deopt_fix)
+            a64_push(mut buf, 0x9AC0_2000u32 | (rb << 16) | (ra << 5) | 3u32)
+            a64_push(mut buf, 0x9AC0_2800u32 | (rb << 16) | (3u32 << 5) | 2u32)
+            a64_push(mut buf, 0xEB00_001Fu32 | (ra << 16) | (2u32 << 5))
+            a64_emit_bcond_deopt(mut buf, 1u32, mut deopt_fix)
+            a64_mov(mut buf, rd, 3u32)
+            a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+        },
+        JIR_FLOORDIV => {
+            a64_emit_cbz_deopt(mut buf, rb, mut deopt_fix)
+            a64_push(mut buf, 0x9AC0_0C00u32 | (rb << 16) | (ra << 5) | 2u32)
+            a64_push(mut buf, 0x9B00_8000u32 | (rb << 16) | (ra << 10) | (2u32 << 5) | 3u32)
+            a64_push(mut buf, 0xB400_00A3u32)
+            a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (3u32 << 5) | 0u32)
+            a64_push(mut buf, 0xF100_001Fu32)
+            a64_push(mut buf, 0x5400_004Au32)
+            a64_push(mut buf, 0xD100_0442u32)
+            a64_mov(mut buf, rd, 2u32)
+            a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+        },
+        _ => {
+            a64_emit_cbz_deopt(mut buf, rb, mut deopt_fix)
+            a64_push(mut buf, 0x9AC0_0C00u32 | (rb << 16) | (ra << 5) | 2u32)
+            a64_push(mut buf, 0x9B00_8000u32 | (rb << 16) | (ra << 10) | (2u32 << 5) | 3u32)
+            a64_push(mut buf, 0xB400_00A3u32)
+            a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (3u32 << 5) | 0u32)
+            a64_push(mut buf, 0xF100_001Fu32)
+            a64_push(mut buf, 0x5400_004Au32)
+            a64_push(mut buf, 0x8B00_0000u32 | (rb << 16) | (3u32 << 5) | 3u32)
+            a64_mov(mut buf, rd, 3u32)
+        },
+    }
+    if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
+}
+
+fn a64_emit_float_binop(mut buf: Vec<u8>, op: u8, sp: u64,
+    mut deopt_fix: Vec<(u64, u32)>) {
+    let lhs_slot = sp - 2
+    let rhs_slot = sp - 1
+    let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
+        a64_load_stk(mut buf, 0u32, lhs_slot); 0u32
+    }
+    let rb = if rhs_slot < 5 { 13u32 + rhs_slot.to_u32() } else {
+        a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
+    }
+    let rd = a64_stk_reg_or(lhs_slot, 0u32)
+    if op == JIR_FDIV {
+        // Guard rhs != +/-0.0: LSL x2, rb, #1; CBZ x2, deopt
+        a64_push(mut buf, 0xD37F_F800u32 | (rb << 5) | 2u32)
+        a64_emit_cbz_deopt(mut buf, 2u32, mut deopt_fix)
+    }
+    a64_push(mut buf, 0x9E67_0000u32 | (ra << 5) | 0u32) // fmov d0, ra
+    a64_push(mut buf, 0x9E67_0000u32 | (rb << 5) | 1u32) // fmov d1, rb
+    let f_ins: u32 = match op {
+        JIR_FADD => 0x1E61_2800u32, // fadd d0, d0, d1
+        JIR_FSUB => 0x1E61_3800u32, // fsub d0, d0, d1
+        JIR_FMUL => 0x1E61_0800u32, // fmul d0, d0, d1
+        _ => 0x1E61_1800u32,        // fdiv d0, d0, d1
+    }
+    a64_push(mut buf, f_ins)
+    a64_push(mut buf, 0x9E66_0000u32 | rd) // fmov rd, d0
+    if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
+}
+
 pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.with_capacity(512)
+    let buf: Vec<u8> = Vec.with_capacity(640)
     let nvars = plan.vars.len()
     let deopt_fix: Vec<(u64, u32)> = []
     let exit_fix: Vec<(u64, u32)> = []
-    // Forward jump patches: (byte_off, base_ins, target_ir_idx)
+    let ep_fix: Vec<u64> = []
     let jmp_fix: Vec<(u64, u32, u64)> = []
     let ir_off: Vec<u64> = Vec.with_capacity(plan.ir.len() + 1)
 
-    // Prologue: save x19..x28 (5 pairs = 80 bytes) + allocate 192-byte scratch frame.
-    a64_push(mut buf, 0xA9BF_53F3u32) // stp x19, x20, [sp, #-16]!
-    a64_push(mut buf, 0xA9BF_5BF5u32) // stp x21, x22, [sp, #-16]!
-    a64_push(mut buf, 0xA9BF_63F7u32) // stp x23, x24, [sp, #-16]!
-    a64_push(mut buf, 0xA9BF_6BF9u32) // stp x25, x26, [sp, #-16]!
-    a64_push(mut buf, 0xA9BF_73FBu32) // stp x27, x28, [sp, #-16]!
-    a64_push(mut buf, 0xD103_03FFu32) // sub sp, sp, #192
+    // Prologue: save x19..x28 + allocate 192-byte scratch frame.
+    a64_push(mut buf, 0xA9BF_53F3u32)
+    a64_push(mut buf, 0xA9BF_5BF5u32)
+    a64_push(mut buf, 0xA9BF_63F7u32)
+    a64_push(mut buf, 0xA9BF_6BF9u32)
+    a64_push(mut buf, 0xA9BF_73FBu32)
+    a64_push(mut buf, 0xD103_03FFu32)
 
-    a64_mov(mut buf, 19u32, 0u32) // x19 = regs
-    a64_mov(mut buf, 20u32, 1u32) // x20 = aux
-    a64_ldr_uimm(mut buf, 21u32, 20u32, 0u32) // x21 = cur
-    a64_ldr_uimm(mut buf, 22u32, 20u32, 1u32) // x22 = step
-    a64_ldr_uimm(mut buf, 23u32, 20u32, 2u32) // x23 = rem
-    a64_ldr_uimm(mut buf, 24u32, 20u32, 3u32) // x24 = batch
+    a64_mov(mut buf, 19u32, 0u32)
+    a64_mov(mut buf, 20u32, 1u32)
+    a64_ldr_uimm(mut buf, 21u32, 20u32, 0u32)
+    a64_ldr_uimm(mut buf, 22u32, 20u32, 1u32)
+    a64_ldr_uimm(mut buf, 23u32, 20u32, 2u32)
+    a64_ldr_uimm(mut buf, 24u32, 20u32, 3u32)
 
-    // Load initial committed vars 0..min(nvars, 4) into x25..x28.
     let reg_vars = if nvars < 4 { nvars } else { 4 }
     for v in 0..reg_vars {
         a64_ldr_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
@@ -151,16 +268,15 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
 
     // ---- Loop header ----
     let loop_top = buf.len()
-    // if rem <= 0 -> exit
-    a64_push(mut buf, 0xF100_02FFu32) // cmp x23, #0
-    exit_fix.push((buf.len(), 0x5400_000Du32)) // b.le exit
-    a64_push(mut buf, 0x5400_000Du32)
-    // if batch <= 0 -> exit
+    if !plan.is_while {
+        a64_push(mut buf, 0xF100_02FFu32) // cmp x23, #0
+        exit_fix.push((buf.len(), 0x5400_000Du32))
+        a64_push(mut buf, 0x5400_000Du32)
+    }
     a64_push(mut buf, 0xF100_031Fu32) // cmp x24, #0
-    exit_fix.push((buf.len(), 0x5400_000Du32)) // b.le exit
+    exit_fix.push((buf.len(), 0x5400_000Du32))
     a64_push(mut buf, 0x5400_000Du32)
 
-    // Snapshot committed vars into working vars for transactional deopt.
     for v in 0..nvars {
         if plan.vars[v].read_before_write {
             if v < 4 {
@@ -178,9 +294,7 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
         let ins = plan.ir[idx]
         let sp = ins.sp_before
         match ins.op {
-            JIR_LOAD_ITER => {
-                a64_store_stk(mut buf, 21u32, sp)
-            },
+            JIR_LOAD_ITER => a64_store_stk(mut buf, 21u32, sp),
             JIR_LOAD_VAR => {
                 let dst = a64_stk_reg_or(sp, 0u32)
                 a64_load_wvar(mut buf, dst, ins.a)
@@ -198,81 +312,20 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             },
             JIR_ADD | JIR_SUB | JIR_MUL | JIR_AND | JIR_OR | JIR_XOR
                 | JIR_RSHIFT | JIR_LSHIFT | JIR_FLOORDIV | JIR_MOD => {
-                let lhs_slot = sp - 2
-                let rhs_slot = sp - 1
-                let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
-                    a64_load_stk(mut buf, 0u32, lhs_slot); 0u32
+                a64_emit_int_binop(mut buf, ins.op, sp, mut deopt_fix)
+            },
+            JIR_FADD | JIR_FSUB | JIR_FMUL | JIR_FDIV => {
+                a64_emit_float_binop(mut buf, ins.op, sp, mut deopt_fix)
+            },
+            JIR_I2F | JIR_I2F_UNDER => {
+                let slot = if ins.op == JIR_I2F { sp - 1 } else { sp - 2 }
+                let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
+                    a64_load_stk(mut buf, 0u32, slot); 0u32
                 }
-                let rb = if rhs_slot < 5 { 13u32 + rhs_slot.to_u32() } else {
-                    a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
-                }
-                let rd = a64_stk_reg_or(lhs_slot, 0u32)
-                match ins.op {
-                    JIR_ADD => {
-                        a64_push(mut buf, 0x8B00_0000u32 | (rb << 16) | (ra << 5) | rd)
-                        a64_emit_imm_check(mut buf, rd, mut deopt_fix)
-                    },
-                    JIR_SUB => {
-                        a64_push(mut buf, 0xCB00_0000u32 | (rb << 16) | (ra << 5) | rd)
-                        a64_emit_imm_check(mut buf, rd, mut deopt_fix)
-                    },
-                    JIR_MUL => {
-                        // x2 = smulh(ra, rb); x3 = mul(ra, rb); check x2 == x3 >> 63 & imm51
-                        a64_push(mut buf, 0x9B40_7C00u32 | (rb << 16) | (ra << 5) | 2u32)
-                        a64_push(mut buf, 0x9B00_7C00u32 | (rb << 16) | (ra << 5) | 3u32)
-                        a64_push(mut buf, 0x937F_FC00u32 | (3u32 << 5) | 0u32) // asr x0, x3, #63
-                        a64_push(mut buf, 0xEB00_001Fu32 | (0u32 << 16) | (2u32 << 5)) // cmp x2, x0
-                        a64_emit_bcond_deopt(mut buf, 1u32, mut deopt_fix)
-                        a64_mov(mut buf, rd, 3u32)
-                        a64_emit_imm_check(mut buf, rd, mut deopt_fix)
-                    },
-                    JIR_AND => a64_push(mut buf, 0x8A00_0000u32 | (rb << 16) | (ra << 5) | rd),
-                    JIR_OR => a64_push(mut buf, 0xAA00_0000u32 | (rb << 16) | (ra << 5) | rd),
-                    JIR_XOR => a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (ra << 5) | rd),
-                    JIR_RSHIFT => {
-                        // Guard 0 <= rb < 64 (unsigned cmp rb, #64; b.hs deopt)
-                        a64_push(mut buf, 0xF101_001Fu32 | (rb << 5)) // cmp rb, #64
-                        a64_emit_bcond_deopt(mut buf, 2u32, mut deopt_fix) // b.hs deopt
-                        a64_push(mut buf, 0x9AC0_2800u32 | (rb << 16) | (ra << 5) | rd)
-                    },
-                    JIR_LSHIFT => {
-                        // Guard 0 <= rb < 50; shift; verify (res >> rb) == ra & imm51
-                        a64_push(mut buf, 0xF100_C81Fu32 | (rb << 5)) // cmp rb, #50
-                        a64_emit_bcond_deopt(mut buf, 2u32, mut deopt_fix) // b.hs deopt
-                        a64_push(mut buf, 0x9AC0_2000u32 | (rb << 16) | (ra << 5) | 3u32)
-                        a64_push(mut buf, 0x9AC0_2800u32 | (rb << 16) | (3u32 << 5) | 2u32)
-                        a64_push(mut buf, 0xEB00_001Fu32 | (ra << 16) | (2u32 << 5))
-                        a64_emit_bcond_deopt(mut buf, 1u32, mut deopt_fix)
-                        a64_mov(mut buf, rd, 3u32)
-                        a64_emit_imm_check(mut buf, rd, mut deopt_fix)
-                    },
-                    JIR_FLOORDIV => {
-                        a64_emit_cbz_deopt(mut buf, rb, mut deopt_fix)
-                        // x2 = sdiv(ra, rb); x3 = ra - x2 * rb
-                        a64_push(mut buf, 0x9AC0_0C00u32 | (rb << 16) | (ra << 5) | 2u32)
-                        a64_push(mut buf, 0x9B00_8000u32 | (rb << 16) | (ra << 10) | (2u32 << 5) | 3u32)
-                        // If rem != 0 && (rem ^ rb) < 0: q -= 1
-                        a64_push(mut buf, 0xB400_00A3u32) // cbz x3, +5 ins (done)
-                        a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (3u32 << 5) | 0u32) // eor x0, x3, rb
-                        a64_push(mut buf, 0xF100_001Fu32) // cmp x0, #0
-                        a64_push(mut buf, 0x5400_004Au32) // b.ge +2 ins (done)
-                        a64_push(mut buf, 0xD100_0442u32) // sub x2, x2, #1
-                        a64_mov(mut buf, rd, 2u32)
-                        a64_emit_imm_check(mut buf, rd, mut deopt_fix)
-                    },
-                    _ => { // JIR_MOD
-                        a64_emit_cbz_deopt(mut buf, rb, mut deopt_fix)
-                        a64_push(mut buf, 0x9AC0_0C00u32 | (rb << 16) | (ra << 5) | 2u32)
-                        a64_push(mut buf, 0x9B00_8000u32 | (rb << 16) | (ra << 10) | (2u32 << 5) | 3u32)
-                        a64_push(mut buf, 0xB400_00A3u32) // cbz x3, +5 ins
-                        a64_push(mut buf, 0xCA00_0000u32 | (rb << 16) | (3u32 << 5) | 0u32)
-                        a64_push(mut buf, 0xF100_001Fu32) // cmp x0, #0
-                        a64_push(mut buf, 0x5400_004Au32) // b.ge +2 ins
-                        a64_push(mut buf, 0x8B00_0000u32 | (rb << 16) | (3u32 << 5) | 3u32) // add x3, x3, rb
-                        a64_mov(mut buf, rd, 3u32)
-                    },
-                }
-                if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
+                let rd = a64_stk_reg_or(slot, 0u32)
+                a64_push(mut buf, 0x9E62_0000u32 | (ra << 5) | 0u32) // scvtf d0, ra
+                a64_push(mut buf, 0x9E66_0000u32 | rd) // fmov rd, d0
+                if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
             },
             JIR_NEG => {
                 let slot = sp - 1
@@ -280,8 +333,19 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                     a64_load_stk(mut buf, 0u32, slot); 0u32
                 }
                 let rd = a64_stk_reg_or(slot, 0u32)
-                a64_push(mut buf, 0xCB00_03E0u32 | (ra << 16) | rd) // neg rd, ra
+                a64_push(mut buf, 0xCB00_03E0u32 | (ra << 16) | rd)
                 a64_emit_imm_check(mut buf, rd, mut deopt_fix)
+                if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
+            },
+            JIR_FNEG => {
+                let slot = sp - 1
+                let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
+                    a64_load_stk(mut buf, 0u32, slot); 0u32
+                }
+                let rd = a64_stk_reg_or(slot, 0u32)
+                a64_push(mut buf, 0x9E67_0000u32 | (ra << 5))
+                a64_push(mut buf, 0x1E61_4000u32) // fneg d0, d0
+                a64_push(mut buf, 0x9E66_0000u32 | rd)
                 if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
             },
             JIR_INVERT => {
@@ -290,10 +354,24 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                     a64_load_stk(mut buf, 0u32, slot); 0u32
                 }
                 let rd = a64_stk_reg_or(slot, 0u32)
-                a64_push(mut buf, 0xAA20_03E0u32 | (ra << 16) | rd) // mvn rd, ra
+                a64_push(mut buf, 0xAA20_03E0u32 | (ra << 16) | rd)
                 if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
             },
-            JIR_CMP => {
+            JIR_NOT => {
+                let slot = sp - 1
+                let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
+                    a64_load_stk(mut buf, 0u32, slot); 0u32
+                }
+                let rd = a64_stk_reg_or(slot, 0u32)
+                let chk = if ins.ty == JT_FLOAT {
+                    a64_push(mut buf, 0xD37F_F800u32 | (ra << 5) | 2u32) // lsl x2, ra, #1
+                    2u32
+                } else { ra }
+                a64_push(mut buf, 0xF100_001Fu32 | (chk << 5)) // cmp chk, #0
+                a64_push(mut buf, 0x9A9F_17E0u32 | rd) // cset rd, eq
+                if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
+            },
+            JIR_CMP | JIR_FCMP => {
                 let lhs_slot = sp - 2
                 let rhs_slot = sp - 1
                 let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
@@ -303,22 +381,47 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                     a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
                 }
                 let rd = a64_stk_reg_or(lhs_slot, 0u32)
-                a64_push(mut buf, 0xEB00_001Fu32 | (rb << 16) | (ra << 5)) // cmp ra, rb
-                let cc = a64_cmp_cond(ins.a)
-                a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd) // cset rd, cc
+                if ins.op == JIR_CMP {
+                    a64_push(mut buf, 0xEB00_001Fu32 | (rb << 16) | (ra << 5))
+                    let cc = a64_cmp_cond(ins.a)
+                    a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
+                } else {
+                    a64_push(mut buf, 0x9E67_0000u32 | (ra << 5) | 0u32)
+                    a64_push(mut buf, 0x9E67_0000u32 | (rb << 5) | 1u32)
+                    a64_push(mut buf, 0x1E61_2000u32) // fcmp d0, d1
+                    let cc = a64_fcmp_cond(ins.a)
+                    a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
+                }
                 if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
             },
             JIR_JZ | JIR_JNZ => {
                 let slot = sp - 1
-                let rt = if slot < 5 { 13u32 + slot.to_u32() } else {
+                let mut_rt = if slot < 5 { 13u32 + slot.to_u32() } else {
                     a64_load_stk(mut buf, 0u32, slot); 0u32
                 }
+                let rt = if ins.ty == JT_FLOAT {
+                    a64_push(mut buf, 0xD37F_F800u32 | (mut_rt << 5) | 2u32)
+                    2u32
+                } else { mut_rt }
                 let base = if ins.op == JIR_JZ { 0xB400_0000u32 | rt } else { 0xB500_0000u32 | rt }
                 jmp_fix.push((buf.len(), base, ins.a))
                 a64_push(mut buf, base)
             },
             JIR_JMP => {
                 jmp_fix.push((buf.len(), 0x1400_0000u32, ins.a))
+                a64_push(mut buf, 0x1400_0000u32)
+            },
+            JIR_INNER_BACK => {
+                a64_push(mut buf, 0xD100_0718u32) // sub x24, x24, #1
+                a64_push(mut buf, 0xF100_031Fu32) // cmp x24, #0
+                a64_emit_bcond_deopt(mut buf, 13u32, mut deopt_fix) // b.le deopt
+                jmp_fix.push((buf.len(), 0x1400_0000u32, ins.a))
+                a64_push(mut buf, 0x1400_0000u32)
+            },
+            JIR_EXIT => {
+                a64_emit_commit(mut buf, plan)
+                a64_mov_imm64(mut buf, 0u32, 2 + ins.a.to_i64())
+                ep_fix.push(buf.len())
                 a64_push(mut buf, 0x1400_0000u32)
             },
             JIR_POP => {},
@@ -339,55 +442,50 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             _ => return [],
         }
     }
-    ir_off.push(buf.len()) // target for jumps to loop back-edge
+    ir_off.push(buf.len())
 
-    // ---- Commit working vars -> committed vars + advance range ----
-    for v in 0..nvars {
-        if plan.vars[v].written {
-            if v < 4 {
-                a64_mov(mut buf, 25u32 + v.to_u32(), 9u32 + v.to_u32())
-            } else {
-                a64_ldr_uimm(mut buf, 0u32, 31u32, v.to_u32())
-                a64_str_uimm(mut buf, 0u32, 19u32, v.to_u32())
-            }
-        }
+    // ---- Commit working vars -> committed vars + advance loop ----
+    a64_emit_commit(mut buf, plan)
+    if !plan.is_while {
+        a64_push(mut buf, 0x8B16_02B5u32) // cur += step
+        a64_push(mut buf, 0xD100_06F7u32) // rem -= 1
     }
-    a64_push(mut buf, 0x8B16_02B5u32) // add x21, x21, x22  (cur += step)
-    a64_push(mut buf, 0xD100_06F7u32) // sub x23, x23, #1   (rem -= 1)
-    a64_push(mut buf, 0xD100_0718u32) // sub x24, x24, #1   (batch -= 1)
+    a64_push(mut buf, 0xD100_0718u32) // batch -= 1
     let back_disp = ((loop_top.to_i64() - buf.len().to_i64()) >> 2).to_u64()
     a64_push(mut buf, 0x1400_0000u32 | (back_disp.to_u32() & 0x03FF_FFFFu32))
 
     // ---- Normal exit (rc = 0) ----
     let exit_off = buf.len()
     a64_mov_imm64(mut buf, 0u32, 0)
-    let epilogue_jmp = buf.len()
-    a64_push(mut buf, 0x1400_0000u32) // b epilogue (patched below)
+    ep_fix.push(buf.len())
+    a64_push(mut buf, 0x1400_0000u32)
 
-    // ---- Deopt exit (rc = 1, pre-iteration state untouched in x21, x23, x25..x28, [x19]) ----
+    // ---- Deopt exit (rc = 1) ----
     let deopt_off = buf.len()
     a64_mov_imm64(mut buf, 0u32, 1)
 
     // ---- Shared epilogue ----
     let epilogue_off = buf.len()
-    let ej_disp = ((epilogue_off.to_i64() - epilogue_jmp.to_i64()) >> 2).to_u32()
-    a64_patch_u32(mut buf, epilogue_jmp, 0x1400_0000u32 | (ej_disp & 0x03FF_FFFFu32))
+    for at in ep_fix {
+        let d = ((epilogue_off.to_i64() - at.to_i64()) >> 2).to_u32()
+        a64_patch_u32(mut buf, at, 0x1400_0000u32 | (d & 0x03FF_FFFFu32))
+    }
 
     for v in 0..reg_vars {
         a64_str_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
     }
-    a64_str_uimm(mut buf, 21u32, 20u32, 0u32) // aux[0] = cur
-    a64_str_uimm(mut buf, 23u32, 20u32, 2u32) // aux[2] = rem
+    a64_str_uimm(mut buf, 21u32, 20u32, 0u32)
+    a64_str_uimm(mut buf, 23u32, 20u32, 2u32)
+    a64_str_uimm(mut buf, 24u32, 20u32, 3u32)
 
-    a64_push(mut buf, 0x9103_03FFu32) // add sp, sp, #192
-    a64_push(mut buf, 0xA8C1_73FBu32) // ldp x27, x28, [sp], #16
-    a64_push(mut buf, 0xA8C1_6BF9u32) // ldp x25, x26, [sp], #16
-    a64_push(mut buf, 0xA8C1_63F7u32) // ldp x23, x24, [sp], #16
-    a64_push(mut buf, 0xA8C1_5BF5u32) // ldp x21, x22, [sp], #16
-    a64_push(mut buf, 0xA8C1_53F3u32) // ldp x19, x20, [sp], #16
-    a64_push(mut buf, 0xD65F_03C0u32) // ret
+    a64_push(mut buf, 0x9103_03FFu32)
+    a64_push(mut buf, 0xA8C1_73FBu32)
+    a64_push(mut buf, 0xA8C1_6BF9u32)
+    a64_push(mut buf, 0xA8C1_63F7u32)
+    a64_push(mut buf, 0xA8C1_5BF5u32)
+    a64_push(mut buf, 0xA8C1_53F3u32)
+    a64_push(mut buf, 0xD65F_03C0u32)
 
-    // ---- Patch all branches ----
     for (at, base) in exit_fix {
         let d = ((exit_off.to_i64() - at.to_i64()) >> 2).to_u32()
         a64_patch_u32(mut buf, at, base | ((d & 0x7_FFFFu32) << 5))

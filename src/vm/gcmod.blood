@@ -32,27 +32,52 @@ fn gc_traverse_obj(w: World, a: u64, mut out: Vec<u64>) {
 }
 
 /// True when `x` is a heap object currently indexed in the partition
-/// array. Checks `TPF_HAVE_GC` before reading the GC prefix word so
-/// non-GC objects are never dereferenced behind their header.
+/// array. Uses the `OBF_GC_IN_SET` bit in `OB_SHARED` for a single-load
+/// check instead of chasing type pointers and prefix words.
+@inline(always)
 fn gc_in_set(w: World, x: u64) -> bool {
     let v = Val { bits: x }
-    if !v.is_ptr() || x < HEAP_BASE || is_immortal(w, x) { return false }
-    if (type_flags(w, obj_type(w, x)) & TPF_HAVE_GC) == 0 { return false }
-    ld(w, x - PRE_GC_NEXT) == GC_IN_SET
+    v.is_ptr() && (ld(w, x + OB_SHARED) & OBF_GC_IN_SET) != 0
 }
 
 /// Detaches every live node from `head`, appending its address to `out`.
 /// Nodes with `refcount == 0` are deferred in `t.trash` and stay linked.
+/// Fast-paths the 99.9% case where all nodes are live by resetting `head`
+/// once in O(1) instead of unlinking 4 words per node.
 fn gc_detach_ring(w: World, head: u64, mut out: Vec<u64>) {
     let cur = gc_next(w, head)
+    if cur == head { return }
+    let has_dead = false
+    while cur != head {
+        let next = gc_next(w, cur)
+        if refcount(w, cur) != 0 {
+            out.push(cur)
+        } else {
+            has_dead = true
+            break
+        }
+        cur = next
+    }
+    if !has_dead {
+        st(w, head - PRE_GC_NEXT, head)
+        st(w, head - PRE_GC_PREV, head)
+        return
+    }
+    // Rare slow path: unlink live nodes individually while preserving refcount==0 nodes.
+    let kept_dead = cur
+    // Unlink everything before `kept_dead` that we already pushed.
+    let prev_of_dead = gc_prev(w, kept_dead)
+    if prev_of_dead != head {
+        st(w, head - PRE_GC_NEXT, kept_dead)
+        st(w, kept_dead - PRE_GC_PREV, head)
+    }
+    cur = gc_next(w, kept_dead)
     while cur != head {
         let next = gc_next(w, cur)
         if refcount(w, cur) != 0 {
             let prev = gc_prev(w, cur)
             st(w, prev - PRE_GC_NEXT, next)
             st(w, next - PRE_GC_PREV, prev)
-            st(w, cur - PRE_GC_NEXT, 0)
-            st(w, cur - PRE_GC_PREV, 0)
             out.push(cur)
         }
         cur = next
@@ -62,9 +87,10 @@ fn gc_detach_ring(w: World, head: u64, mut out: Vec<u64>) {
 /// Partitions `objs` into reachable (linked into `live_head`) and
 /// unreachable (linked into `dead_head` with `OBF_GC_REACHABLE` set).
 /// Runs no Python code, so no refcount or ring can mutate mid-pass.
-fn gc_can_untrack(w: World, a: u64) -> bool {
+fn gc_can_untrack(w: World, a: u64, check_large: bool) -> bool {
     let tp = obj_type(w, a)
     if tp == T_DICT {
+        if !check_large && dict_len(w, a) > 64 { return false }
         let pos: u64 = 0
         loop {
             let (e, next) = dict_next(w, a, pos)
@@ -88,7 +114,7 @@ fn gc_can_untrack(w: World, a: u64) -> bool {
 
 @inline(always)
 fn gc_visit_sub(w: World, v: Val, mut refs: Vec<i64>) {
-    if v.is_ptr() && gc_in_set(w, v.bits) {
+    if v.is_ptr() && (ld(w, v.bits + OB_SHARED) & OBF_GC_IN_SET) != 0 {
         let j = ld(w, v.bits - PRE_GC_PREV) - 1
         refs[j] -= 1
     }
@@ -124,6 +150,35 @@ fn gc_sub_refs_fast(w: World, a: u64, mut refs: Vec<i64>,
         }
         return
     }
+    if ld(w, tp + TP_TRAVERSE) == N_SUBTYPE_TRAVERSE
+        && ld(w, tp + TP_BASE) == T_OBJECT
+        && ld(w, tp + TP_BASICSIZE) == OB_HEAD
+        && (type_flags(w, tp) & TPF_VARSIZE) == 0 {
+        if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
+            let d = ld(w, a - PRE_DICT)
+            if d != 0 {
+                if gc_is_tracked(w, d) {
+                    gc_visit_sub(w, ptr(d), mut refs)
+                } else {
+                    let keys = ld(w, d + DICT_KEYS)
+                    if keys != 0 {
+                        let general = ld(w, keys + DK_GENERAL) != 0
+                        let base = dk_entries(w, keys)
+                        let nent = ld(w, keys + DK_NENTRIES)
+                        for j in 0..nent {
+                            let e = base + j * E_WORDS
+                            let k = ldv(w, e + E_KEY)
+                            if k.bits == 0 { continue }
+                            if general { gc_visit_sub(w, k, mut refs) }
+                            gc_visit_sub(w, ldv(w, e + E_VALUE), mut refs)
+                        }
+                    }
+                }
+            }
+        }
+        gc_visit_sub(w, ptr(tp), mut refs)
+        return
+    }
     children.truncate(0)
     gc_traverse_obj(w, a, mut children)
     for c in children {
@@ -134,61 +189,77 @@ fn gc_sub_refs_fast(w: World, a: u64, mut refs: Vec<i64>,
     }
 }
 
-fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64) -> u64 {
+fn gc_partition(w: World, mut t: Thread, objs: [u64], live_head: u64,
+    dead_head: u64, check_large: bool) -> u64 {
     let n = objs.len()
     if n == 0 { return 0 }
-    let refs: Vec<i64> = []
-    let state: Vec<u8> = []
+    t.gc_refs.truncate(0)
+    let clear_in_set = 0xFFFF_FFFF_FFFF_FFFF ^ (OBF_GC_IN_SET | OBF_GC_REACHABLE)
+    let clear_in_set_only = 0xFFFF_FFFF_FFFF_FFFF ^ OBF_GC_IN_SET
     for i in 0..n {
         let a = objs[i]
         st(w, a - PRE_GC_PREV, i + 1)
-        st(w, a - PRE_GC_NEXT, GC_IN_SET)
-        refs.push(refcount(w, a).to_i64())
-        state.push(0u8)
+        st(w, a + OB_SHARED, ld(w, a + OB_SHARED) | OBF_GC_IN_SET)
+        t.gc_refs.push(refcount(w, a).to_i64())
     }
 
-    let children: Vec<u64> = []
     for i in 0..n {
-        gc_sub_refs_fast(w, objs[i], mut refs, mut children)
+        gc_sub_refs_fast(w, objs[i], mut t.gc_refs, mut t.gc_children)
     }
 
-    let alive_count: u64 = 0
-    for i in 0..n {
-        if refs[i] > 0 {
-            state[i] = 1
-            alive_count += 1
-        }
-    }
+    let all_alive = for i in 0..n {
+        if t.gc_refs[i] <= 0 { break false }
+    } else { true }
     // Fast path: every object is externally referenced — no cycles exist.
-    let clear_mask = 0xFFFF_FFFF_FFFF_FFFF ^ OBF_GC_REACHABLE
-    if alive_count == n {
+    // Splice surviving nodes into `live_head` as a single chain in O(1) head ops.
+    if all_alive {
         let kept: u64 = 0
+        let first: u64 = 0
+        let prev: u64 = 0
         for i in 0..n {
             let a = objs[i]
-            st(w, a - PRE_GC_NEXT, 0)
-            st(w, a - PRE_GC_PREV, 0)
-            if (ld(w, a + OB_SHARED) & OBF_GC_REACHABLE) != 0 {
-                let _ = mem_and(w, a + OB_SHARED, clear_mask)
-            }
-            if !gc_can_untrack(w, a) {
-                gc_link_into(w, live_head, a)
+            st(w, a + OB_SHARED, ld(w, a + OB_SHARED) & clear_in_set)
+            if gc_can_untrack(w, a, check_large) {
+                st(w, a - PRE_GC_NEXT, 0)
+                st(w, a - PRE_GC_PREV, 0)
+            } else {
+                if first == 0 {
+                    first = a
+                } else {
+                    st(w, prev - PRE_GC_NEXT, a)
+                    st(w, a - PRE_GC_PREV, prev)
+                }
+                prev = a
                 kept += 1
             }
+        }
+        if first != 0 {
+            let dst_last = gc_prev(w, live_head)
+            st(w, dst_last - PRE_GC_NEXT, first)
+            st(w, first - PRE_GC_PREV, dst_last)
+            st(w, prev - PRE_GC_NEXT, live_head)
+            st(w, live_head - PRE_GC_PREV, prev)
         }
         return kept
     }
 
+    let state: Vec<u8> = Vec.with_capacity(n)
     let work: Vec<u64> = []
     for i in 0..n {
-        if state[i] != 0 { work.push(i) }
+        if t.gc_refs[i] > 0 {
+            state.push(1u8)
+            work.push(i)
+        } else {
+            state.push(0u8)
+        }
     }
     let wi: u64 = 0
     while wi < work.len() {
         let idx = work[wi]
         wi += 1
-        children.truncate(0)
-        gc_traverse_obj(w, objs[idx], mut children)
-        for c in children {
+        t.gc_children.truncate(0)
+        gc_traverse_obj(w, objs[idx], mut t.gc_children)
+        for c in t.gc_children {
             if gc_in_set(w, c) {
                 let j = ld(w, c - PRE_GC_PREV) - 1
                 if state[j] == 0 {
@@ -200,22 +271,38 @@ fn gc_partition(w: World, objs: [u64], live_head: u64, dead_head: u64) -> u64 {
     }
 
     let kept: u64 = 0
+    let lfirst: u64 = 0
+    let lprev: u64 = 0
     for i in 0..n {
         let a = objs[i]
-        st(w, a - PRE_GC_NEXT, 0)
-        st(w, a - PRE_GC_PREV, 0)
         if state[i] != 0 {
-            if (ld(w, a + OB_SHARED) & OBF_GC_REACHABLE) != 0 {
-                let _ = mem_and(w, a + OB_SHARED, clear_mask)
-            }
-            if !gc_can_untrack(w, a) {
-                gc_link_into(w, live_head, a)
+            st(w, a + OB_SHARED, ld(w, a + OB_SHARED) & clear_in_set)
+            if gc_can_untrack(w, a, check_large) {
+                st(w, a - PRE_GC_NEXT, 0)
+                st(w, a - PRE_GC_PREV, 0)
+            } else {
+                if lfirst == 0 {
+                    lfirst = a
+                } else {
+                    st(w, lprev - PRE_GC_NEXT, a)
+                    st(w, a - PRE_GC_PREV, lprev)
+                }
+                lprev = a
                 kept += 1
             }
         } else {
-            let _ = mem_or(w, a + OB_SHARED, OBF_GC_REACHABLE)
+            st(w, a + OB_SHARED, (ld(w, a + OB_SHARED) & clear_in_set_only) | OBF_GC_REACHABLE)
+            st(w, a - PRE_GC_NEXT, 0)
+            st(w, a - PRE_GC_PREV, 0)
             gc_link_into(w, dead_head, a)
         }
+    }
+    if lfirst != 0 {
+        let dst_last = gc_prev(w, live_head)
+        st(w, dst_last - PRE_GC_NEXT, lfirst)
+        st(w, lfirst - PRE_GC_PREV, dst_last)
+        st(w, lprev - PRE_GC_NEXT, live_head)
+        st(w, live_head - PRE_GC_PREV, lprev)
     }
     kept
 }
@@ -373,10 +460,12 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
 
     gc_invoke_callbacks(w, mut t, "start", gen, 0, 0)
 
-    let unreach = gc_head_new(w, mut t)
-    defer free_words(w, mut t, unreach)
-    let seen = gc_head_new(w, mut t)
-    defer free_words(w, mut t, seen)
+    let unreach = ld(w, G_GC_UNREACH)
+    let seen = ld(w, G_GC_SEEN)
+    st(w, unreach - PRE_GC_NEXT, unreach)
+    st(w, unreach - PRE_GC_PREV, unreach)
+    st(w, seen - PRE_GC_NEXT, seen)
+    st(w, seen - PRE_GC_PREV, seen)
 
     let next_gen = if gen < 2 { gen + 1 } else { 2 }
     let next_head = ld(w, G_GC_GEN0 + next_gen)
@@ -388,11 +477,13 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         let nxt = G_GC_COUNT0 + gen + 1
         st(w, nxt, ld(w, nxt) + 1)
     }
-    let objs: Vec<u64> = []
+    t.gc_objs.truncate(0)
     for g in 0..(gen + 1) {
-        gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut objs)
+        gc_detach_ring(w, ld(w, G_GC_GEN0 + g), mut t.gc_objs)
     }
-    let kept = gc_partition(w, objs, next_head, unreach)
+    let objs_tmp = std.mem.take(mut t.gc_objs)
+    let kept = gc_partition(w, mut t, objs_tmp, next_head, unreach, gen == 2)
+    t.gc_objs = move objs_tmp
     if gen == 1 {
         st(w, G_GC_LONG_LIVED_PENDING, ld(w, G_GC_LONG_LIVED_PENDING) + kept)
     } else if gen == 2 {
@@ -423,7 +514,7 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
         let stw2 = stw_enter(w, mut t)
         let post: Vec<u64> = []
         gc_detach_ring(w, unreach, mut post)
-        let _ = gc_partition(w, post, next_head, unreach)
+        let _ = gc_partition(w, mut t, post, next_head, unreach, true)
         stw_leave(w, stw2)
         let (c, u) = gc_delete_garbage(w, mut t, unreach, next_head)
         collected = c
@@ -437,6 +528,10 @@ pub fn gc_collect_gen(w: World, mut t: Thread, gen: u64) -> i64
 
     if gen == 2 {
         tuple_freelist_clear(w, mut t)
+        // Trim oversized GC scratch buffers after Gen-2 to keep idle RAM low.
+        if t.gc_objs.len() > 4096 { t.gc_objs = [] }
+        if t.gc_refs.len() > 4096 { t.gc_refs = [] }
+        if t.gc_children.len() > 1024 { t.gc_children = [] }
     }
     gc_invoke_callbacks(w, mut t, "stop", gen, collected, uncollectable)
     collected + uncollectable

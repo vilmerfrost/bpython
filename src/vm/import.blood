@@ -209,19 +209,24 @@ fn import_describe(w: World, mut t: Thread, d: u64, key: Val, name: str,
 }
 
 /// Loads a precompiled frozen stdlib module by relative path (e.g. "json/__init__.py").
-/// Returns NULL when not in the frozen table or source length mismatches.
+/// Returns NULL when frozen modules are disabled, not in the table, or content mismatches.
 pub fn frozen_load_rel(w: World, mut t: Thread, rel: str, disp_name: str,
     expect_src_len: u64) -> Val needs { Sys } {
-    if ld(w, G_OPTIMIZE) != 0
+    if ld(w, G_FROZEN_OFF) != 0 || ld(w, G_OPTIMIZE) != 0
         || (ld(w, G_CLI_FLAGS) & CLIF_NO_DEBUG_RANGES) != 0 {
         return NULL
     }
     let rel_bytes = std.bytes.of_str(rel)
     let flen = FcntlHost.frozen_len(rel_bytes.view_of(), expect_src_len)
     if flen <= 0 { return NULL }
+    frozen_materialize(w, mut t, rel_bytes.view_of(), disp_name, flen)
+}
+
+fn frozen_materialize(w: World, mut t: Thread, rel_bytes: [u8],
+    disp_name: str, flen: i64) -> Val needs { Sys } {
     let buf: Vec<u8> = Vec.with_capacity(flen.to_u64())
     for _ in 0..flen.to_u64() { buf.push(0u8) }
-    let got = FcntlHost.frozen_copy(rel_bytes.view_of(), mut buf)
+    let got = FcntlHost.frozen_copy(rel_bytes, mut buf)
     if got != flen { return NULL }
     let code = try { marshal_loads(w, mut t, buf.view_of())? } catch {
         PyErr { .. } => { err_clear(w, mut t); NULL }
@@ -234,6 +239,29 @@ pub fn frozen_load_rel(w: World, mut t: Thread, rel: str, disp_name: str,
     code_fix_filename_rec(w, mut t, code.bits, dfn)
     decref(w, mut t, dfn)
     code
+}
+
+/// Checks if `src_path` is inside the bundled stdlib and loads its frozen
+/// bytecode only if `raw` matches the exact stored length and SHA-256 digest.
+pub fn frozen_try_stdlib_bytes(w: World, mut t: Thread, src_path: str,
+    disp_name: str, raw: [u8]) -> Val needs { Sys } {
+    if ld(w, G_FROZEN_OFF) != 0 || ld(w, G_OPTIMIZE) != 0
+        || (ld(w, G_CLI_FLAGS) & CLIF_NO_DEBUG_RANGES) != 0 {
+        return NULL
+    }
+    let pfx_a = ld(w, G_STDLIB_PREFIX)
+    if pfx_a == 0 { return NULL }
+    let pfx = str_text(w, pfx_a)
+    if pfx.len() == 0 || !src_path.starts_with(pfx)
+        || src_path.len() <= pfx.len() + 1
+        || src_path.byte(pfx.len()) != '/' {
+        return NULL
+    }
+    let rel = "${src_path[pfx.len() + 1..]}"
+    let rel_bytes = std.bytes.of_str(rel)
+    let flen = FcntlHost.frozen_len_checked(rel_bytes.view_of(), raw)
+    if flen <= 0 { return NULL }
+    frozen_materialize(w, mut t, rel_bytes.view_of(), disp_name, flen)
 }
 
 /// Checks if `src_path` is inside the bundled stdlib and loads its frozen bytecode.
@@ -251,19 +279,15 @@ pub fn frozen_try_stdlib_path(w: World, mut t: Thread, src_path: str,
     frozen_load_rel(w, mut t, rel, disp_name, expect_src_len)
 }
 
-/// The code object of a found module. Uses frozen stdlib bytecode or a
-/// current `.pyc` cache when present (and `optimize == 0`), otherwise
-/// compiles `.py` source in memory without writing `.pyc` files.
+/// The code object of a found module. Uses frozen stdlib bytecode (verified
+/// against on-disk bytes by SHA-256 so stdlib edits are always respected) or
+/// a current `.pyc` cache when present, otherwise compiles `.py` source.
 fn import_code(w: World, mut t: Thread, key: Val, found: Found) -> Val
     needs { Sys } fails { PyErr } {
     let shown = if found.source.len() > 0 { found.source } else { found.pyc }
     let path = str_new(w, mut t, shown)
     defer decref(w, mut t, path)
     let opt = ld(w, G_OPTIMIZE).to_i64()
-    if opt == 0 && found.source.len() > 0 {
-        let fz = frozen_try_stdlib_path(w, mut t, found.source, found.source, 0)
-        if fz.bits != 0 { return fz }
-    }
     if found.pyc.len() > 0 && (found.source.len() == 0 || opt == 0) {
         let cached: (Vec<u8>, bool) = try {
             let d = std.sys.Fs.read(found.pyc)?
@@ -447,7 +471,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     let key = str_new(w, mut t, name)
     defer decref(w, mut t, key)
     let m = import_loaded(w, mut t, key)?
-    let gcd = ld(w, G_IMPORTLIB_GCD)
+    let gcd = ld_acq(w, G_IMPORTLIB_GCD)
     errdefer trim_import_frames(w, mut t)
     if m.bits != 0 {
         if gcd != 0 {
@@ -469,18 +493,21 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     if name == "ctypes" || name.starts_with("ctypes.") || name == "_ctypes" {
         fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, ctypes_limit(name), key, NULL)
     }
-    if ld(w, G_IMPORTLIB_READY) == 0 && (name == "importlib"
-        || name.starts_with("importlib.")
-        || name == "_frozen_importlib"
-        || name == "_frozen_importlib_external"
-        || name == "zipimport"
-        || name == "pkgutil"
-        || name == "runpy"
-        || name == "site") {
-        importlib_ensure_bootstrapped(w, mut t)
+    if ld_acq(w, G_IMPORTLIB_READY) == 0 && ld_acq(w, G_IMP_BOOT_OWNER) != t.tid
+        && (ld_acq(w, G_THREADED) != 0
+            || import_sys_hooks_modified(w, mut t)
+            || name == "importlib"
+            || name.starts_with("importlib.")
+            || name == "_frozen_importlib"
+            || name == "_frozen_importlib_external"
+            || name == "zipimport"
+            || name == "pkgutil"
+            || name == "runpy"
+            || name == "site") {
+        importlib_bootstrap_preserving_user_hooks(w, mut t)
         let again_m = import_loaded(w, mut t, key)?
         if again_m.bits != 0 { return again_m }
-        gcd = ld(w, G_IMPORTLIB_GCD)
+        gcd = ld_acq(w, G_IMPORTLIB_GCD)
     }
     if audit_active(w) {
         let sp = sys_get(w, mut t, S_PATH)
@@ -550,6 +577,16 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     if parent_name.len() == 0 {
         return import_load(w, mut t, key, name, NULL)?
     }
+    let pk = str_new(w, mut t, parent_name)
+    let p_cached = dict_get_str(w, t, ld(w, G_SYS_MODULES), pk)
+    decref(w, mut t, pk)
+    if p_cached.bits == NONE.bits {
+        decref(w, mut t, p_cached)
+        fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR,
+            "No module named '$name'; '$parent_name' is not a package",
+            key, NULL)
+    }
+    decref(w, mut t, p_cached)
     let parent = import_module(w, mut t, parent_name)?
     defer decref(w, mut t, parent)
     // Importing the parent may have imported this module too.
@@ -560,8 +597,17 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
 
 fn importlib_load_code(w: World, mut t: Thread, src_path: str,
     disp_name: str) -> Val needs { Sys } fails { PyErr } {
+    let raw_pair: (Vec<u8>, bool) = try {
+        let d = std.sys.Fs.read(src_path)?
+        (d, true)
+    } catch { std.sys.IoError { .. } => ([], false) }
+    let (raw, has_raw) = raw_pair
     if ld(w, G_OPTIMIZE) == 0 {
-        let fz = frozen_try_stdlib_path(w, mut t, src_path, disp_name, 0)
+        let fz = if has_raw {
+            frozen_try_stdlib_bytes(w, mut t, src_path, disp_name, raw.view_of())
+        } else {
+            frozen_try_stdlib_path(w, mut t, src_path, disp_name, 0)
+        }
         if fz.bits != 0 { return fz }
         let pyc = cache_path_of(src_path)
         let pair: (Vec<u8>, bool) = try {
@@ -583,9 +629,7 @@ fn importlib_load_code(w: World, mut t: Thread, src_path: str,
             }
         }
     }
-    let raw = try { std.sys.Fs.read(src_path)? } catch {
-        std.sys.IoError { .. } => return NULL
-    }
+    if !has_raw { return NULL }
     compile_bytes(w, mut t, raw, disp_name, PARSE_EXEC, 0,
         ld(w, G_OPTIMIZE).to_i64())?
 }
@@ -615,12 +659,145 @@ fn importlib_exec_frozen(w: World, mut t: Thread, mod_name: str,
     m
 }
 
-/// Idempotently bootstraps CPython's `importlib._bootstrap` and
-/// `importlib._bootstrap_external` on first demand.
+/// Returns true if user code modified `sys.meta_path`, `sys.path_hooks`, or
+/// `sys.path_importer_cache` (via direct assignment or `vars(sys)[...]`) before
+/// lazy importlib bootstrap completed.
+fn import_sys_hooks_modified(w: World, mut t: Thread) -> bool needs { Sys } {
+    let sd = ld(w, G_SYS_DICT)
+    if sd == 0 { return false }
+    let init_mp = ld(w, G_SYS_INIT_META_PATH)
+    let init_ph = ld(w, G_SYS_INIT_PATH_HOOKS)
+    let init_pic = ld(w, G_SYS_INIT_PIC)
+    if init_mp == 0 && init_ph == 0 && init_pic == 0 { return false }
+    let mp = dict_get_str(w, t, sd, nm(w, S_META_PATH))
+    let mp_mod = mp.bits != init_mp
+        || (is_exact(w, mp, T_LIST) && list_len(w, mp.bits) > 0)
+    decref(w, mut t, mp)
+    if mp_mod { return true }
+    let ph = dict_get_str(w, t, sd, nm(w, S_PATH_HOOKS))
+    let ph_mod = ph.bits != init_ph
+        || (is_exact(w, ph, T_LIST) && list_len(w, ph.bits) > 0)
+    decref(w, mut t, ph)
+    if ph_mod { return true }
+    let pic_k = str_new(w, mut t, "path_importer_cache")
+    let pic = dict_get_str(w, t, sd, pic_k)
+    decref(w, mut t, pic_k)
+    let pic_mod = pic.bits != init_pic
+        || (is_exact(w, pic, T_DICT) && dict_len(w, pic.bits) > 0)
+    decref(w, mut t, pic)
+    pic_mod
+}
+
+/// Bootstraps importlib while preserving any custom `meta_path`, `path_hooks`,
+/// or `path_importer_cache` already placed into `sys.__dict__` directly (e.g.
+/// `vars(sys)['meta_path'] = [F]`).
+pub fn importlib_bootstrap_preserving_user_hooks(w: World, mut t: Thread)
+    needs { Sys } {
+    if ld_acq(w, G_IMPORTLIB_READY) != 0 { return }
+    if ld_acq(w, G_IMP_BOOT_OWNER) == t.tid { return }
+    let sd = ld(w, G_SYS_DICT)
+    let saved_mp = NULL
+    let mp_changed = false
+    let saved_ph = NULL
+    let ph_changed = false
+    let saved_pic = NULL
+    let pic_changed = false
+    if sd != 0 {
+        let init_mp = ld(w, G_SYS_INIT_META_PATH)
+        let mp = dict_get_str(w, t, sd, nm(w, S_META_PATH))
+        if init_mp != 0 && (mp.bits != init_mp
+            || (is_exact(w, mp, T_LIST) && list_len(w, mp.bits) > 0)) {
+            mp_changed = true
+            saved_mp = mp
+            // Restore a fresh empty list for _install to populate cleanly.
+            let fresh = list_new(w, mut t)
+            dict_set_str(w, mut t, sd, nm(w, S_META_PATH), fresh)
+            decref(w, mut t, fresh)
+        } else {
+            decref(w, mut t, mp)
+        }
+        let init_ph = ld(w, G_SYS_INIT_PATH_HOOKS)
+        let ph = dict_get_str(w, t, sd, nm(w, S_PATH_HOOKS))
+        if init_ph != 0 && (ph.bits != init_ph
+            || (is_exact(w, ph, T_LIST) && list_len(w, ph.bits) > 0)) {
+            ph_changed = true
+            saved_ph = ph
+            let fresh = list_new(w, mut t)
+            dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), fresh)
+            decref(w, mut t, fresh)
+        } else {
+            decref(w, mut t, ph)
+        }
+        let init_pic = ld(w, G_SYS_INIT_PIC)
+        let pic_k = str_new(w, mut t, "path_importer_cache")
+        let pic = dict_get_str(w, t, sd, pic_k)
+        if init_pic != 0 && (pic.bits != init_pic
+            || (is_exact(w, pic, T_DICT) && dict_len(w, pic.bits) > 0)) {
+            pic_changed = true
+            saved_pic = pic
+            let fresh = dict_new(w, mut t)
+            dict_set_str(w, mut t, sd, pic_k, fresh)
+            decref(w, mut t, fresh)
+        } else {
+            decref(w, mut t, pic)
+        }
+        decref(w, mut t, pic_k)
+    }
+    importlib_ensure_bootstrapped(w, mut t)
+    if sd != 0 {
+        if mp_changed {
+            if saved_mp.bits == 0 {
+                let _ = dict_del_str(w, mut t, sd, nm(w, S_META_PATH))
+            } else {
+                dict_set_str(w, mut t, sd, nm(w, S_META_PATH), saved_mp)
+            }
+            decref(w, mut t, saved_mp)
+        }
+        if ph_changed {
+            if saved_ph.bits == 0 {
+                let _ = dict_del_str(w, mut t, sd, nm(w, S_PATH_HOOKS))
+            } else {
+                dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), saved_ph)
+            }
+            decref(w, mut t, saved_ph)
+        }
+        if pic_changed {
+            let pic_k = str_new(w, mut t, "path_importer_cache")
+            if saved_pic.bits == 0 {
+                let _ = dict_del_str(w, mut t, sd, pic_k)
+            } else {
+                dict_set_str(w, mut t, sd, pic_k, saved_pic)
+            }
+            decref(w, mut t, pic_k)
+            decref(w, mut t, saved_pic)
+        }
+    }
+}
+
+/// Thread-safely and idempotently bootstraps CPython's `importlib._bootstrap`
+/// and `importlib._bootstrap_external` on first demand, publishing
+/// `G_IMPORTLIB_READY` with Release ordering ONLY after initialization finishes.
 pub fn importlib_ensure_bootstrapped(w: World, mut t: Thread) needs { Sys } {
-    if ld(w, G_IMPORTLIB_READY) != 0 { return }
-    st(w, G_IMPORTLIB_READY, 1)
-    importlib_bootstrap_init(w, mut t)
+    if ld_acq(w, G_IMPORTLIB_READY) != 0 { return }
+    if ld_acq(w, G_IMP_BOOT_OWNER) == t.tid { return }
+    loop {
+        if ld_acq(w, G_IMPORTLIB_READY) != 0 { return }
+        if mem_cas(w, G_IMP_BOOT_LOCK, 0, 1) {
+            if ld_acq(w, G_IMPORTLIB_READY) != 0 {
+                st_rel(w, G_IMP_BOOT_LOCK, 0)
+                return
+            }
+            st_rel(w, G_IMP_BOOT_OWNER, t.tid)
+            importlib_bootstrap_init(w, mut t)
+            st_rel(w, G_IMP_BOOT_OWNER, 0)
+            st_rel(w, G_IMPORTLIB_READY, 1)
+            st_rel(w, G_IMP_BOOT_LOCK, 0)
+            return
+        }
+        thread_detach(w, mut t)
+        world_yield_wait(w, 200_000)
+        thread_attach(w, mut t)
+    }
 }
 
 /// Bootstraps CPython's `importlib._bootstrap` and
@@ -628,7 +805,6 @@ pub fn importlib_ensure_bootstrapped(w: World, mut t: Thread) needs { Sys } {
 /// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
 /// while keeping native `bi_import` as `builtins.__import__`.
 pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
-    st(w, G_IMPORTLIB_READY, 1)
     let stdlib = stdlib_dir(w, mut t)
     if stdlib.len() == 0 { return }
     let _ = try {
@@ -695,16 +871,14 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
         let gcd_k = str_new(w, mut t, "_gcd_import")
         defer decref(w, mut t, gcd_k)
         let gcd_fn = obj_getattr(w, mut t, m_boot, gcd_k)?
-        st(w, G_IMPORTLIB_GCD, gcd_fn.bits)
 
         let mr_k = str_new(w, mut t, "_module_repr")
         defer decref(w, mut t, mr_k)
         let mr_fn = obj_getattr(w, mut t, m_boot, mr_k)?
-        st(w, G_IMPORTLIB_REPR, mr_fn.bits)
 
         // Register frozen `zipimport.zipimporter` at the front of
-        // `sys.path_hooks` so `.zip` entries on `sys.path` work with synthetic
-        // `<frozen zipimport>` filenames.
+        // `sys.path_hooks` BEFORE publishing G_IMPORTLIB_GCD so other threads
+        // never observe a half-installed import machinery.
         let zip_path = "$stdlib/zipimport.py"
         let m_zip = try {
             importlib_exec_frozen(w, mut t, "zipimport", zip_path,
@@ -730,6 +904,8 @@ pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
                 decref(w, mut t, ph)
             }
         }
+        st_rel(w, G_IMPORTLIB_REPR, mr_fn.bits)
+        st_rel(w, G_IMPORTLIB_GCD, gcd_fn.bits)
         true
     } catch {
         PyErr { .. } => {

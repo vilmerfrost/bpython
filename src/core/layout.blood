@@ -202,6 +202,15 @@ pub const G_STDLIB_PREFIX: u64 = 236      // bundled stdlib dir str address (0 i
 pub const G_CODE_ID: u64 = 237            // monotonic unique id assigned to each T_CODE object
 pub const G_GC_LONG_LIVED_PENDING: u64 = 238 // objects promoted to gen2 since last gen2 gc
 pub const G_GC_LONG_LIVED_TOTAL: u64 = 239   // objects surviving in gen2 after last gen2 gc
+pub const G_IMP_BOOT_LOCK: u64 = 240         // atomic spinlock for thread-safe lazy importlib init
+pub const G_IMP_BOOT_OWNER: u64 = 241        // tid of thread currently bootstrapping importlib
+pub const G_SYS_INIT_META_PATH: u64 = 242    // initial empty sys.meta_path list address
+pub const G_SYS_INIT_PATH_HOOKS: u64 = 243   // initial empty sys.path_hooks list address
+pub const G_SYS_INIT_PIC: u64 = 244          // initial empty sys.path_importer_cache dict address
+pub const G_GC_PAUSED_DEPTH: u64 = 245       // bulk-construction GC pause depth (single-threaded)
+pub const G_FROZEN_OFF: u64 = 246            // 1 when BPYTHON_NO_FROZEN=1 or -X frozen_modules=off
+pub const G_GC_UNREACH: u64 = 247            // reusable GC unreachable ring head
+pub const G_GC_SEEN: u64 = 248               // reusable GC finalized-seen ring head
 
 pub const CLIF_NO_SITE: u64 = 1 << 0
 pub const CLIF_NO_USER_SITE: u64 = 1 << 1
@@ -391,5 +400,6 @@ pub const OBF_LOCKED: u64 = 1 << 0
 pub const OBF_FINALIZED: u64 = 1 << 8      // __del__ has run
 pub const OBF_WEAKREFS: u64 = 1 << 9       // the weakref table has an entry
 pub const OBF_GC_REACHABLE: u64 = 1 << 10  // collector scratch
+pub const OBF_GC_IN_SET: u64 = 1 << 11     // object is indexed in active GC partition
 pub const OBF_SORT_DIRTY: u64 = 1 << 12    // list buffer allocated during sort
 pub const OBF_PRIVATE_DICT: u64 = 1 << 13  // inline-traversed heap instance __dict__

@@ -117,6 +117,89 @@ test "frozen stdlib embeds core hot modules" {
         assert FcntlHost.frozen_len("re/__init__.py", 0) > 0
         assert FcntlHost.frozen_len("enum.py", 0) > 0
         assert FcntlHost.frozen_len("importlib/_bootstrap.py", 0) > 0
+        assert FcntlHost.frozen_len("typing.py", 0) > 0
+        assert FcntlHost.frozen_len("dataclasses.py", 0) > 0
+        assert FcntlHost.frozen_len("argparse.py", 0) > 0
+        assert FcntlHost.frozen_len("logging/__init__.py", 0) > 0
+        assert FcntlHost.frozen_len("unittest/__init__.py", 0) > 0
+        assert FcntlHost.frozen_len("asyncio/__init__.py", 0) > 0
         assert FcntlHost.frozen_len("nonexistent_xyz.py", 0) < 0
+        // SHA-256 content verification: modified bytes of identical length must miss.
+        let fake_src: Vec<u8> = [65u8, 66u8, 67u8, 10u8]
+        assert FcntlHost.frozen_len_checked("enum.py", fake_src) < 0
+    }
+}
+
+test "jit preserves typed bool and float values including NaN comparisons" {
+    provide { Sys } {
+        let src = "x = None\ny = None\nfor i in range(1000):\n    x = i > 5\n    y = i < 5\nb_ok = (x is True) and (y is False)\nf = 0.0\nfor i in range(2000):\n    f = f + i * 0.5\nf_ok = abs(f - 999500.0) < 1e-6\nnan = float('nan')\ngt_c = 0\nne_c = 0\nfor i in range(300):\n    if nan > 0.0:\n        gt_c += 1\n    if nan != nan:\n        ne_c += 1\nnan_ok = (gt_c == 0) and (ne_c == 300)\nok = 1 if (b_ok and f_ok and nan_ok) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "jit handles while loops, break, continue, ternary, and nested loops" {
+    provide { Sys } {
+        let src = "s = 0\ni = 0\nwhile i < 5000:\n    if (i & 1) == 0:\n        i += 1\n        continue\n    s += i if i < 4000 else 1\n    if i == 4999:\n        break\n    i += 1\ns_exp = sum(k if k < 4000 else 1 for k in range(1, 5000, 2))\nns = 0\nfor a in range(80):\n    for b in range(80):\n        ns += a + b\nns_exp = sum(a + b for a in range(80) for b in range(80))\nok = 1 if (s == s_exp and ns == ns_exp) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "jit scales past 200 distinct loops and frees code buffers on thread release" {
+    provide { Sys } {
+        let base_allocs = FcntlHost.jit_live_allocs()
+        let base_bytes = FcntlHost.jit_live_bytes()
+        {
+            let w = test_world()
+            let t = test_thread(w)
+            defer Thread.release(move t)
+            builtins_init(w, mut t)
+            let src = "ns = {}\nfor k in range(205):\n    exec(f'def f{k}(n):\\n s = 0\\n for i in range(n): s += i\\n return s', ns)\ntot = 0\nfor k in range(205):\n    tot += ns[f'f{k}'](200)\nok = 1 if tot == 205 * 19900 else 0\n"
+            let co = compile_str(w, mut t, src, "<jit-200>", PARSE_EXEC, 0, 0)?
+            defer decref(w, mut t, co)
+            let g = dict_new(w, mut t)
+            defer decref(w, mut t, g)
+            let r = eval_code(w, mut t, co, g, g)?
+            decref(w, mut t, r)
+            let k = str_new(w, mut t, "ok")
+            defer decref(w, mut t, k)
+            let v = dict_get(w, mut t, g.bits, k)?
+            assert v.bits != 0 && v.is_int() && v.int() == 1
+        }
+        assert FcntlHost.jit_live_allocs() == base_allocs
+        assert FcntlHost.jit_live_bytes() == base_bytes
+    }
+}
+
+test "str.join raising generator releases first item without leaking blocks" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let src = "def bad():\n    yield 'a' * 128\n    raise RuntimeError('boom')\ndef run(n):\n    for _ in range(n):\n        try:\n            ''.join(bad())\n        except RuntimeError:\n            pass\n"
+        let co = compile_str(w, mut t, src, "<join-leak>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        let rk = str_new(w, mut t, "run")
+        defer decref(w, mut t, rk)
+        let rfn = dict_get(w, mut t, g.bits, rk)?
+        // Warm up caches/freelists.
+        let w1 = call1(w, mut t, rfn, imm(100))?
+        decref(w, mut t, w1)
+        let before = t.alloc_blocks
+        let w2 = call1(w, mut t, rfn, imm(2000))?
+        decref(w, mut t, w2)
+        let after = t.alloc_blocks
+        assert after <= before + 4
+    }
+}
+
+test "wide2 bigint, zero-alloc enumerate/zip, and fast builtins match Python semantics" {
+    provide { Sys } {
+        let src = "s = 1 << 60\nfor i in range(5000):\n    s += i\ns_sub = s\nfor i in range(5000):\n    s_sub -= i\ne_sum = 0\nfor idx, val in enumerate([10, 20, 30, 40]):\n    e_sum += idx * 100 + val\nz_sum = 0\nfor a, b in zip([1, 2, 3], [4, 5, 6]):\n    z_sum += a * b\nxs = []\nfor i in range(200):\n    xs.append(i)\nok = 1 if (s == (1 << 60) + 12497500 and s_sub == (1 << 60) and e_sum == 700 and z_sum == 32 and len(xs) == 200 and isinstance(xs, list)) else 0\n"
+        assert perf_eval_int(src, "ok")? == 1
     }
 }

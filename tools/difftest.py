@@ -20,15 +20,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
 FLOOR = os.path.join(TESTS, "passing.txt")
-TIMEOUT = 60
+TIMEOUT = 30
 PRLIMIT = shutil.which("prlimit")
 CPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap prevents 8+ GiB fuzz spikes
 BPY_AS_LIMIT = 3 << 30      # 3 GiB soft cap (1 GiB World.mem + runtime)
+DEFAULT_MAX_RSS_MB = 2048   # 2 GiB hard RSS watchdog per process group
 CRASH_SIGNALS = {
     -signal.SIGSEGV,
     -signal.SIGBUS,
@@ -38,24 +40,82 @@ CRASH_SIGNALS = {
 }
 
 
-def run(argv, as_limit=None):
+def _pgid_rss_kb(pgid):
+    """Total resident set size in KiB across all processes in process group `pgid`."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pgid=,rss="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        return 0
+    total = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                if int(parts[0]) == pgid:
+                    total += int(parts[1])
+            except ValueError:
+                pass
+    return total
+
+
+def _drain(stream, sink):
+    try:
+        sink.append(stream.read())
+    except Exception:
+        sink.append(b"")
+
+
+def run(argv, as_limit=None, timeout=TIMEOUT, max_rss_mb=DEFAULT_MAX_RSS_MB):
     """Standard output and exit status of a command, or the reason it
-    could not finish."""
+    could not finish. Enforces both a wall-clock timeout and a hard
+    process-group RSS ceiling (critical on macOS where prlimit/RLIMIT_AS
+    do not bound allocations)."""
     if PRLIMIT and as_limit is not None:
         argv = [PRLIMIT, f"--as={as_limit}:", "--", *argv]
     p = subprocess.Popen(argv, cwd=TESTS, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                          start_new_session=True)
+    out_buf = []
+    err_buf = []
+    t_out = threading.Thread(target=_drain, args=(p.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(p.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+    deadline = time.monotonic() + timeout
+    rss_limit_kb = max_rss_mb * 1024 if max_rss_mb > 0 else 0
+    next_rss_check = time.monotonic() + 0.1
+    reason = None
     try:
-        out, err = p.communicate(timeout=TIMEOUT)
-        return out, p.returncode, err
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            p.kill()
-        p.communicate()
-        return b"", "timeout", b""
+        while True:
+            rc = p.poll()
+            if rc is not None:
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                reason = "timeout"
+                break
+            if rss_limit_kb and now >= next_rss_check:
+                next_rss_check = now + 0.15
+                if _pgid_rss_kb(p.pid) > rss_limit_kb:
+                    reason = f"rss>{max_rss_mb}MiB"
+                    break
+            time.sleep(0.02)
+        if reason is not None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            p.wait(timeout=5)
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            return b"", reason, b""
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        return (out_buf[0] if out_buf else b""), p.returncode, (err_buf[0] if err_buf else b"")
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -63,7 +123,7 @@ def run(argv, as_limit=None):
             pass
 
 
-def run_case(name, bpython, no_pyc=False):
+def run_case(name, bpython, no_pyc=False, timeout=TIMEOUT, max_rss_mb=DEFAULT_MAX_RSS_MB):
     """Returns (name, passed, report); passed is None for a test that
     cannot be judged."""
     src = os.path.join(TESTS, name + ".py")
@@ -82,13 +142,14 @@ def run_case(name, bpython, no_pyc=False):
             return name, False, f"does not compile: {e.msg.strip()}"
         cpy_argv = [sys.executable, src]
         bpy_argv = [bpython, src]
-    want_out, want_rc, want_err = run(cpy_argv, CPY_AS_LIMIT)
+    want_out, want_rc, want_err = run(cpy_argv, CPY_AS_LIMIT, timeout=timeout, max_rss_mb=max_rss_mb)
     if (want_rc != 0 and b"Traceback (most recent call last)" in want_err) \
-            or want_rc in CRASH_SIGNALS:
+            or want_rc in CRASH_SIGNALS \
+            or isinstance(want_rc, str):
         # Not a usable reference: bpython failing or crashing too would look
         # like agreement.
-        return name, None, "fails under CPython"
-    got_out, got_rc, got_err = run(bpy_argv, BPY_AS_LIMIT)
+        return name, None, f"fails under CPython ({want_rc})"
+    got_out, got_rc, got_err = run(bpy_argv, BPY_AS_LIMIT, timeout=timeout, max_rss_mb=max_rss_mb)
     if (want_out, want_rc) == (got_out, got_rc):
         return name, True, ""
     report = []
@@ -137,7 +198,12 @@ def main():
     ap.add_argument("--bpython", default=os.path.join(ROOT, "bpython"))
     ap.add_argument("--update", action="store_true",
                     help="rewrite tests/passing.txt from this run")
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
+    default_jobs = os.cpu_count() if PRLIMIT else min(4, os.cpu_count() or 1)
+    ap.add_argument("-j", "--jobs", type=int, default=default_jobs)
+    ap.add_argument("--timeout", type=int, default=TIMEOUT,
+                    help="per-process wall timeout in seconds (default 30)")
+    ap.add_argument("--max-rss-mb", type=int, default=DEFAULT_MAX_RSS_MB,
+                    help="hard process-group RSS cap in MiB (default 2048)")
     ap.add_argument("--progress", action="store_true",
                     help="print periodic progress and slow test notices")
     ap.add_argument("--no-pyc", action="store_true",
@@ -145,6 +211,7 @@ def main():
     args = ap.parse_args()
     if sys.version_info[:2] != (3, 12):
         sys.exit("difftest: run with python3.12; bpython reads 3.12 bytecode")
+    args.bpython = os.path.abspath(args.bpython)
     if not os.path.exists(args.bpython):
         sys.exit(f"difftest: {args.bpython} not found; build it first")
 
@@ -160,7 +227,8 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             futs = {}
             for n in names:
-                futs[pool.submit(run_case, n, args.bpython, no_pyc)] = (n, time.monotonic())
+                futs[pool.submit(run_case, n, args.bpython, no_pyc,
+                                 args.timeout, args.max_rss_mb)] = (n, time.monotonic())
             for fut in concurrent.futures.as_completed(futs):
                 n, _ = futs[fut]
                 res = fut.result()
@@ -172,7 +240,9 @@ def main():
         results.sort(key=lambda r: r[0])
     else:
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            results = list(pool.map(lambda n: run_case(n, args.bpython, no_pyc), names))
+            results = list(pool.map(
+                lambda n: run_case(n, args.bpython, no_pyc,
+                                   args.timeout, args.max_rss_mb), names))
 
     passed = {n for n, ok, _ in results if ok}
     unusable = sorted(n for n, ok, _ in results if ok is None)
