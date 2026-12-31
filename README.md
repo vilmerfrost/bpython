@@ -20,11 +20,15 @@ bpython compiles and executes `.py` source files and CPython 3.12 `.pyc`
 bytecode directly, provides a native interactive REPL, runs CPython's
 unmodified `stdlib/` modules across multiple OS threads with no GIL,
 bootstraps CPython's own `importlib._bootstrap` and `site`, and passes
-**1,320 / 1,408** differential tests against CPython 3.12 (**93.8%**, 0
-regressions; **755 / 755** non-test stdlib `.py` modules compile under
-bpython's own compiler; **22,670** passing cases across **313** unmodified
-CPython `Lib/test/` suites via `tools/run_cpython_tests.py`, with
-**311 / 313** suites at 100% OK and 0 crashes/timeouts, including
+**1,316 / 1,407** usable differential tests on Linux `x86_64` (**93.5%**
+against Ubuntu CPython 3.12.3; 4 remaining diffs are CPython 3.12.3 vs
+3.12.12/3.12.15 minor-version behavior) and **1,264 / 1,337** on macOS
+`arm64` (**94.5%** against Homebrew CPython 3.12.15, with only host
+Clang/Homebrew/macOS environment diffs remaining; **755 / 755** non-test
+stdlib `.py` modules compile under bpython's own compiler; **493 / 493**
+Blood unit tests pass with `0` lint findings; **22,670** passing cases across
+**313** unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
+with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
 `test_argparse`, `test_asyncgen`, `test_c_locale_coercion`,
 `test_cmd_line_script`, `test_codecs`, `test_collections`,
 `test_concurrent_futures`, `test_contextlib`, `test_cprofile`,
@@ -45,11 +49,11 @@ CPython `Lib/test/` suites via `tools/run_cpython_tests.py`, with
 `test_xml_etree_c`, `test_zipfile`, `test_zlib`, and `test_zoneinfo`).
 See [doc/roadmap.md](doc/roadmap.md) for remaining work and platform limits.
 
-## Performance & low-memory optimizations (Blood `0.0.26`)
+## Performance & low-memory optimizations (Historical baseline — Blood `0.0.26`)
 
-Measured on Apple Silicon (`Darwin arm64`, 10 CPUs, Blood `0.0.26` pinned in
-`package.blood`, release build, compared against baseline `bpython` commit
-`73bee21` and CPython):
+Historical measurements on Apple Silicon (`Darwin arm64`, 10 CPUs, Blood
+`0.0.26` pinned at baseline commit `73bee21`, release build, compared
+against baseline `bpython` and CPython):
 
 | Workload | Before | After | Speedup | Notes / Peak RSS |
 |----------|--------|-------|---------|------------------|
@@ -77,23 +81,24 @@ Run `./bpython tools/check_perf_paths.py -v` after building. It checks descripto
 
 ## Conformance and benchmarks
 
-Measured on Linux x86-64 (24 CPUs, Blood `0.0.25` pinned in
-`package.blood`, release build, Python 3.12.3, median of 7 interleaved runs
-via `python3.12 tools/bench.py --rounds 7`; `>1.0x` means bpython is
-faster). See [doc/experiments.md](doc/experiments.md) for full methodology
-and history.
+Conformance below is measured on Blood `0.0.28` (`package.blood`) on both
+Linux `x86_64` and macOS `arm64`. The Linux `x86_64` benchmark table below
+is a historical baseline measured on Blood `0.0.25` (24 CPUs, release build,
+Python 3.12.3, median of 7 interleaved runs via
+`python3.12 tools/bench.py --rounds 7`; `>1.0x` means bpython is faster).
+See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 
 ### Conformance summary
 
 | Suite | Result |
 |-------|--------|
-| Blood lint (`blood lint`) | **0 warnings** (gated in CI) |
-| Blood unit tests (`blood test`) | 489 tests, including six probe and discovery checks |
+| Blood lint (`blood lint`) | **0 findings** (gated in CI) |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **493 / 493** passed on macOS `arm64` and Linux `x86_64` |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
-| Differential suite (`tools/difftest.py`) | **1,320 / 1,408** passed (93.8%, 0 regressions) |
+| Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,337** usable on macOS `arm64` (94.5% vs Homebrew CPython 3.12.15) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
 
-### Performance vs CPython 3.12
+### Performance vs CPython 3.12 (Historical baseline — Blood `0.0.25`, Linux `x86_64`)
 
 End-to-end subprocess timings including full `import site` startup on both
 interpreters:

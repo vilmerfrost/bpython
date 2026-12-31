@@ -1340,7 +1340,8 @@ fn dir_has_site_hooks(dir: str) -> bool needs { Sys } {
 /// execute `stdlib/site.py`.
 fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
     first_path: str, has_pth: bool) -> bool needs { Sys } {
-    if has_pth || opts.mode == CLI_STDIN || opts.inspect || opts.env_inspect {
+    if has_pth || opts.mode == CLI_STDIN || opts.inspect || opts.env_inspect
+        || opts.import_time {
         return false
     }
     if !opts.isolated && !opts.safe_path {
