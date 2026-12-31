@@ -99,6 +99,16 @@ pub linear struct Thread {
     pub jit_index: Map<u64, u64>
     /// Back-edge hotness counters for `while` loops (`(code_id << 20) | loop_pc`).
     pub jit_hot: Map<u64, u64>
+    /// Active JIT driver nesting depth on this thread (defers `jit_free` while > 0).
+    pub jit_active_depth: u64
+    /// Evicted JIT code buffers waiting until `jit_active_depth == 0` to be unmapped.
+    pub jit_deferred_free: Vec<(u64, u64)>
+    /// Reusable chunk buffers for JIT list/enumerate/zip loops (4096 words each).
+    pub jit_buf1: Vec<u64>
+    pub jit_buf2: Vec<u64>
+    /// Reusable scratch buffers for SIMD JSON tape & SIMD regex span scanning.
+    pub simd_bytes: std.bytes.Bytes
+    pub simd_u64: Vec<u64>
     /// Reusable GC scratch buffers to avoid Vec reallocations on every collection.
     pub gc_objs: Vec<u64>
     pub gc_refs: Vec<i64>
@@ -156,6 +166,12 @@ pub fn Thread.new(tid: u64) -> Thread {
         jit_cache: [],
         jit_index: Map.new(),
         jit_hot: Map.new(),
+        jit_active_depth: 0,
+        jit_deferred_free: [],
+        jit_buf1: [],
+        jit_buf2: [],
+        simd_bytes: std.bytes.Bytes.new(),
+        simd_u64: [],
         gc_objs: [],
         gc_refs: [],
         gc_children: [],

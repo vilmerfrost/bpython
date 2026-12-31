@@ -938,8 +938,8 @@ static const bp_opt_sym_t bp_opt_syms[] = {
     X(echo) \
     X(endwin) \
     X(erasechar) \
-    X(extended_color_content) \
-    X(extended_pair_content) \
+    O(extended_color_content) \
+    O(extended_pair_content) \
     X(filter) \
     X(flash) \
     X(flushinp) \
@@ -964,8 +964,8 @@ static const bp_opt_sym_t bp_opt_syms[] = {
     X(idlok) \
     X(immedok) \
     X(init_color) \
-    X(init_extended_color) \
-    X(init_extended_pair) \
+    O(init_extended_color) \
+    O(init_extended_pair) \
     X(init_pair) \
     X(initscr) \
     X(intrflush) \

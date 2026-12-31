@@ -28,6 +28,7 @@ Package {
                 "src/ffi/bext_shim.c",
                 "src/ffi/frozen_stdlib.c",
                 "src/ffi/jit_shim.c",
+                "src/ffi/simd_shim.c",
             ]
         }
         // Links nothing but libc and libm. The shims load every other library
@@ -38,19 +39,10 @@ Package {
             ]
         }
         macos: Link {
-            // Headers for OpenSSL and liblzma. Nothing links from here.
+            // Headers for OpenSSL and liblzma. Nothing links from here; all
+            // optional libraries load lazily via dlopen (src/ffi/optlib.h).
             c_flags: [
                 "-I/opt/homebrew/include",
-            ]
-            // Always present in /usr/lib. OpenSSL is not, so it loads at run time.
-            libs: [
-                "z",
-                "bz2",
-                "lzma",
-                "expat",
-                "sqlite3",
-                "panel",
-                "ncurses",
             ]
         }
     }

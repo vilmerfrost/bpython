@@ -1069,6 +1069,226 @@ fn sre_state_group_slice(w: World, mut t: Thread, st: SreState, string: Val,
     sre_slice_subject(w, mut t, st.inp, string, a.to_u64(), b.to_u64())
 }
 
+/// Helper: extracts class kind (`0` = digit, `1` = word, `-1` = unsupported)
+/// from `REPEAT_ONE`'s `IN(CATEGORY ... FAILURE)` body.
+fn sre_simd_cat_kind(code: [u32], p: u64) -> i32 {
+    if code[p] != SRE_OP_IN || code[p + 2] != SRE_OP_CATEGORY
+        || code[p + 4] != SRE_OP_FAILURE {
+        return -1i32
+    }
+    let cat = code[p + 3]
+    if cat == SRE_CAT_DIGIT || cat == SRE_CAT_UNI_DIGIT { return 0i32 }
+    if cat == SRE_CAT_WORD || cat == SRE_CAT_UNI_WORD { return 1i32 }
+    -1i32
+}
+
+/// SIMD-accelerated `re.findall` for ASCII 1-byte subjects matching either:
+/// - Literal prefix + `(\d+)`/`(\w+)` (e.g. `id=(\d+)`), using rarest-byte SIMD `memchr`.
+/// - Pivot patterns `[(\w+)]@(\w+)\.com` (0 or 2 capturing groups), using pivot SIMD `memchr`.
+/// Returns `NULL` if the pattern or subject does not match; caller runs normal loop.
+fn sre_try_simd_findall_u8(w: World, mut t: Thread, string: Val, inp: SreInput,
+    code: [u32], groups: u64, s: u64, e: u64) -> Val needs { Sys } {
+    if inp.isbytes || inp.kind != 1u8 || !str_is_ascii(w, string.bits)
+        || e <= s || e - s < 64 {
+        return NULL
+    }
+    let pat: u64 = 0
+    let flags: u32 = 0
+    let prefix_len: u64 = 0
+    let prefix_skip: u64 = 0
+    let prefix_pos: u64 = 0
+    if code[0] == SRE_OP_INFO {
+        flags = code[2]
+        if (flags & SRE_INFO_PREFIX) != 0 {
+            prefix_len = code[5].to_u64()
+            prefix_skip = code[6].to_u64()
+            prefix_pos = 7
+        }
+        pat = 1 + code[1].to_u64()
+    }
+
+    // Family A: literal prefix + [MARK 0] REPEAT_ONE(digit|word) [MARK 1] SUCCESS.
+    if prefix_len >= 1 && prefix_skip == prefix_len && (groups == 0 || groups == 1) {
+        let pfx: Vec<u8> = Vec.with_capacity(prefix_len)
+        let anchor: u64 = 0
+        let best_rank: u8 = 255u8
+        let ok_pfx = for k in 0..prefix_len {
+            let ch = code[prefix_pos + k]
+            if ch >= 128 { break false }
+            let b = ch.to_u8()
+            pfx.push(b)
+            let rk = sre_byte_rarity(b)
+            if rk <= best_rank {
+                best_rank = rk
+                anchor = k
+            }
+        } else { true }
+        if ok_pfx {
+            let tp = pat + 2 * prefix_skip
+            let has_m0 = false
+            if groups == 1 {
+                if code[tp] != SRE_OP_MARK || code[tp + 1] != 0 { ok_pfx = false }
+                else { has_m0 = true; tp += 2 }
+            }
+            if ok_pfx && code[tp] == SRE_OP_REPEAT_ONE {
+                let skip = code[tp + 1].to_u64()
+                let minc = code[tp + 2].to_u64()
+                let maxc = code[tp + 3].to_u64()
+                let mode = sre_simd_cat_kind(code, tp + 4)
+                let after = tp + 1 + skip
+                if mode >= 0i32 && minc >= 1 {
+                    let end_ok = if has_m0 {
+                        code[after] == SRE_OP_MARK && code[after + 1] == 1
+                            && code[after + 2] == SRE_OP_SUCCESS
+                    } else {
+                        code[after] == SRE_OP_SUCCESS
+                    }
+                    if end_ok {
+                        let slen = e - s
+                        let bs = std.mem.replace(mut t.simd_bytes, std.bytes.Bytes.new())
+                        bs.clear()
+                        wbytes_out(w, inp.data, s, slen, mut bs)
+                        let spans = std.mem.replace(mut t.simd_u64, [])
+                        let need = (slen / 8 + 128) * 2
+                        if spans.len() < need {
+                            spans = Vec.filled(need, 0u64)
+                        }
+                        let count = FcntlHost.sre_findall_prefix_u8(bs.view_of(), 0, slen,
+                            pfx, anchor, mode, minc, maxc,
+                            if groups == 1 { 1i32 } else { 0i32 }, mut spans)
+                        while count == -2 {
+                            let ncap = spans.len() * 2
+                            spans = Vec.filled(ncap, 0u64)
+                            count = FcntlHost.sre_findall_prefix_u8(bs.view_of(), 0, slen,
+                                pfx, anchor, mode, minc, maxc,
+                                if groups == 1 { 1i32 } else { 0i32 }, mut spans)
+                        }
+                        let out_lst = NULL
+                        if count >= 0 {
+                            let n = count.to_u64()
+                            let lst = list_with_cap_untracked(w, mut t, n)
+                            let lbuf = ld(w, lst.bits + LIST_BUF)
+                            let raw: [u8] = bs.view_of()
+                            for i in 0..n {
+                                let gs = spans[i * 2]
+                                let ge = spans[i * 2 + 1]
+                                let sv = str_new_ascii_slice(w, mut t, raw, gs, ge - gs)
+                                stv(w, lbuf + i, sv)
+                            }
+                            st(w, lst.bits + LIST_LEN, n)
+                            out_lst = lst
+                        }
+                        t.simd_bytes = move bs
+                        t.simd_u64 = move spans
+                        if out_lst.bits != 0 { return out_lst }
+                    }
+                }
+            }
+        }
+    }
+
+    // Family B: [MARK 0] REPEAT_ONE(c1, min>=1, MAX) [MARK 1] LITERAL(pivot)
+    //           [MARK 2] REPEAT_ONE(c2, min, MAX) [MARK 3] LITERAL* SUCCESS
+    if groups == 0 || groups == 2 {
+        let p = pat
+        let ok = true
+        if groups == 2 {
+            if code[p] == SRE_OP_MARK && code[p + 1] == 0 { p += 2 } else { ok = false }
+        }
+        if ok && code[p] == SRE_OP_REPEAT_ONE {
+            let skip1 = code[p + 1].to_u64()
+            let minc1 = code[p + 2].to_u64()
+            let maxc1 = code[p + 3].to_u64()
+            let c1 = sre_simd_cat_kind(code, p + 4)
+            let p1 = p + 1 + skip1
+            if c1 >= 0i32 && minc1 >= 1 && maxc1 == SRE_MAXREPEAT {
+                if groups == 2 {
+                    if code[p1] == SRE_OP_MARK && code[p1 + 1] == 1 { p1 += 2 } else { ok = false }
+                }
+                if ok && code[p1] == SRE_OP_LITERAL && code[p1 + 1] < 128 {
+                    let pivot = code[p1 + 1].to_u8()
+                    let p2 = p1 + 2
+                    if groups == 2 {
+                        if code[p2] == SRE_OP_MARK && code[p2 + 1] == 2 { p2 += 2 } else { ok = false }
+                    }
+                    if ok && code[p2] == SRE_OP_REPEAT_ONE {
+                        let skip2 = code[p2 + 1].to_u64()
+                        let minc2 = code[p2 + 2].to_u64()
+                        let maxc2 = code[p2 + 3].to_u64()
+                        let c2 = sre_simd_cat_kind(code, p2 + 4)
+                        let p3 = p2 + 1 + skip2
+                        if c2 >= 0i32 && maxc2 == SRE_MAXREPEAT {
+                            if groups == 2 {
+                                if code[p3] == SRE_OP_MARK && code[p3 + 1] == 3 { p3 += 2 } else { ok = false }
+                            }
+                            let tail: Vec<u8> = []
+                            while ok && code[p3] == SRE_OP_LITERAL && code[p3 + 1] < 128 {
+                                tail.push(code[p3 + 1].to_u8())
+                                p3 += 2
+                            }
+                            if ok && code[p3] == SRE_OP_SUCCESS {
+                                let slen = e - s
+                                let bs = std.mem.replace(mut t.simd_bytes, std.bytes.Bytes.new())
+                                bs.clear()
+                                wbytes_out(w, inp.data, s, slen, mut bs)
+                                let spans = std.mem.replace(mut t.simd_u64, [])
+                                let stride: u64 = if groups == 2 { 4 } else { 2 }
+                                let need = (slen / 12 + 128) * stride
+                                if spans.len() < need {
+                                    spans = Vec.filled(need, 0u64)
+                                }
+                                let count = FcntlHost.sre_findall_pivot_u8(bs.view_of(), 0, slen,
+                                    pivot, c1, minc1, c2, minc2, tail,
+                                    groups.to_i32(), mut spans)
+                                while count == -2 {
+                                    let ncap = spans.len() * 2
+                                    spans = Vec.filled(ncap, 0u64)
+                                    count = FcntlHost.sre_findall_pivot_u8(bs.view_of(), 0, slen,
+                                        pivot, c1, minc1, c2, minc2, tail,
+                                        groups.to_i32(), mut spans)
+                                }
+                                let out_lst = NULL
+                                if count >= 0 {
+                                    let n = count.to_u64()
+                                    let lst = list_with_cap_untracked(w, mut t, n)
+                                    let lbuf = ld(w, lst.bits + LIST_BUF)
+                                    let raw: [u8] = bs.view_of()
+                                    if groups == 2 {
+                                        for i in 0..n {
+                                            let b = i * 4
+                                            let s1 = str_new_ascii_slice(w, mut t, raw,
+                                                spans[b], spans[b + 1] - spans[b])
+                                            let s2 = str_new_ascii_slice(w, mut t, raw,
+                                                spans[b + 2], spans[b + 3] - spans[b + 2])
+                                            let tup = tuple_alloc_untracked(w, mut t, 2)
+                                            st(w, tup + TUPLE_ITEMS, s1.bits)
+                                            st(w, tup + TUPLE_ITEMS + 1, s2.bits)
+                                            stv(w, lbuf + i, ptr(tup))
+                                        }
+                                    } else {
+                                        for i in 0..n {
+                                            let b = i * 2
+                                            let sv = str_new_ascii_slice(w, mut t, raw,
+                                                spans[b], spans[b + 1] - spans[b])
+                                            stv(w, lbuf + i, sv)
+                                        }
+                                    }
+                                    st(w, lst.bits + LIST_LEN, n)
+                                    out_lst = lst
+                                }
+                                t.simd_bytes = move bs
+                                t.simd_u64 = move spans
+                                if out_lst.bits != 0 { return out_lst }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    NULL
+}
+
 // @meth T_SRE_PATTERN.findall
 pub fn sre_pat_findall(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
@@ -1079,8 +1299,11 @@ pub fn sre_pat_findall(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     sre_check_compat(w, mut t, slf.bits, inp.isbytes)?
     let (s, e) = sre_clamp_bounds(inp.len, pos_i, endpos_i)
     let groups = ld(w, slf.bits + PAT_GROUPS)
-    let sst = sre_state_new(inp, groups, s, e)
     let code = sre_pat_code(w, slf.bits)
+    let fast_res = sre_try_simd_findall_u8(w, mut t, string, inp, code,
+        groups, s, e)
+    if fast_res.bits != 0 { return fast_res }
+    let sst = sre_state_new(inp, groups, s, e)
     let lst = list_new(w, mut t)
     errdefer decref(w, mut t, lst)
     while sst.start <= sst.end {

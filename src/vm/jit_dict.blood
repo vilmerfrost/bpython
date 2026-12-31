@@ -1,0 +1,723 @@
+/// Specialized high-throughput dict loop accelerators for single-threaded
+/// `for i in range(...): d[i] = ...`, `for i in range(...): s += d[i]`,
+/// `{i: ... for i in range(...)}`, and `for k in list: d[k] = ...`.
+///
+/// Pre-sizes dicts once, eliminates locks/boxing/version bumps on plain dicts,
+/// batches 65,536 iterations per `eval_breaker` safepoint, and always returns
+/// cleanly to the interpreter after `eval_breaker` or on any deopt (KeyError,
+/// non-imm overflow, type mismatch, or hash-colliding non-int key).
+namespace bpython
+
+const DICT_LOOP_BATCH: u64 = 65_536
+
+@inline(always)
+fn dict_ix_get(m: [std.sync.Atomic<u64>], base: u64, slot: u64) -> u32 {
+    let w = m[base + (slot >> 1)].load(.Relaxed)
+    if (slot & 1) == 0 { (w & 0xFFFF_FFFFu64).to_u32() } else { (w >> 32).to_u32() }
+}
+
+@inline(always)
+fn dict_ix_set(m: [std.sync.Atomic<u64>], base: u64, slot: u64, v: u32) {
+    let wi = base + (slot >> 1)
+    let old = m[wi].load(.Relaxed)
+    let nv = if (slot & 1) == 0 {
+        (old & 0xFFFF_FFFF_0000_0000u64) | v.to_u64()
+    } else {
+        (old & 0x0000_0000_FFFF_FFFFu64) | (v.to_u64() << 32)
+    }
+    m[wi].store(nv, .Relaxed)
+}
+
+@inline(always)
+priv fn dict_is_load_fast(op: u64) -> bool {
+    op == OP_LOAD_FAST || op == OP_LOAD_FAST_CHECK
+}
+
+/// Executes `for i in range(...): d[i] = i` or `d[i] = const` or
+/// `{i: i for i in range(...)}` in batched direct-memory mode.
+priv fn jit_run_dict_range_store(w: World, mut t: Thread, mut ev: Eval,
+    loop_pc: u64, for_arg: u64, d_slot: u64, i_slot: u64, has_i_var: bool,
+    val_is_i: bool, const_val: Val, is_comp: bool) -> bool
+    needs { Sys } fails { PyErr } {
+    let d_val = if is_comp { peek(w, ev, 2) } else { ldv(w, ev.lp + d_slot) }
+    if !is_exact(w, d_val, T_DICT) { return false }
+    let d = d_val.bits
+    let it = peek(w, ev, 1)
+    let cur = ldi(w, it.bits + RANGEITER_START)
+    let step = ldi(w, it.bits + RANGEITER_STEP)
+    let rem = ld(w, it.bits + RANGEITER_LEN)
+    if rem < JIT_MIN_RANGE_LEN { return false }
+    if !int_fits_imm(cur) || !int_fits_imm(step) { return false }
+    let last = cur.wrapping_add((rem.to_i64() - 1).wrapping_mul(step))
+    if !int_fits_imm(last) { return false }
+
+    // Pre-size dict ONCE for all remaining range iterations!
+    dict_reserve(w, mut t, d, rem)
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return false }
+    st(w, keys + DK_GENERAL, 1)
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let idx_base = keys + DK_INDEX
+    let entries = idx_base + (size >> 1)
+    let nent = ld(w, keys + DK_NENTRIES)
+    let usable = ld(w, keys + DK_USABLE)
+    let used = ld(w, d + DICT_USED)
+    let val_is_ptr = !val_is_i && const_val.is_ptr()
+    let val_immortal = val_is_ptr && is_immortal(w, const_val.bits)
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+
+    let ran_any = false
+    let last_i: i64 = cur
+    let deopted = false
+
+    // Ultra-fast zero-probe direct fill when `d` is empty, `step == 1`, and
+    // `[cur, cur + rem)` fits directly inside `[0, size)` without collisions!
+    if used == 0 && nent == 0 && step == 1 && cur >= 0
+        && cur.to_u64() + rem <= size && !val_is_ptr {
+        while rem > 0 {
+            if t.tracing != 0 || ld_acq(w, G_MON_ACTIVE) != 0 {
+                deopted = true
+                break
+            }
+            let batch = if rem < DICT_LOOP_BATCH { rem } else { DICT_LOOP_BATCH }
+            let done: u64 = 0
+            // Pair consecutive even/odd index writes when cur is even.
+            while done + 2 <= batch && (cur & 1) == 0 {
+                let c0 = cur.to_u64()
+                let c1 = c0 + 1
+                let k0 = c0.wrapping_add(V_INT_BIAS)
+                let k1 = c1.wrapping_add(V_INT_BIAS)
+                let e0 = entries + nent * E_WORDS
+                m[e0 + E_HASH].store(c0, .Relaxed)
+                m[e0 + E_KEY].store(k0, .Relaxed)
+                m[e0 + E_VALUE].store(if val_is_i { k0 } else { const_val.bits }, .Relaxed)
+                let e1 = e0 + E_WORDS
+                m[e1 + E_HASH].store(c1, .Relaxed)
+                m[e1 + E_KEY].store(k1, .Relaxed)
+                m[e1 + E_VALUE].store(if val_is_i { k1 } else { const_val.bits }, .Relaxed)
+                let pair = (nent + 2) | ((nent + 3) << 32)
+                m[idx_base + (c0 >> 1)].store(pair, .Relaxed)
+                nent += 2
+                cur += 2
+                done += 2
+            }
+            while done < batch {
+                let c0 = cur.to_u64()
+                let k0 = c0.wrapping_add(V_INT_BIAS)
+                let e0 = entries + nent * E_WORDS
+                m[e0 + E_HASH].store(c0, .Relaxed)
+                m[e0 + E_KEY].store(k0, .Relaxed)
+                m[e0 + E_VALUE].store(if val_is_i { k0 } else { const_val.bits }, .Relaxed)
+                dict_ix_set(m, idx_base, c0, (nent + 2).to_u32())
+                nent += 1
+                cur += 1
+                done += 1
+            }
+            usable -= done
+            used += done
+            rem -= done
+            last_i = cur - 1
+            ran_any = true
+            if rem == 0 { break }
+            if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t) {
+                if FcntlHost.peek_shim_signals() != 0 {
+                    let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+                }
+            }
+            if ld(w, G_EVAL_BREAKER) != 0 {
+                m[keys + DK_NENTRIES].store(nent, .Relaxed)
+                m[keys + DK_USABLE].store(usable, .Relaxed)
+                m[d + DICT_USED].store(used, .Relaxed)
+                if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+                sti(w, it.bits + RANGEITER_START, cur)
+                st(w, it.bits + RANGEITER_LEN, rem)
+                if has_i_var {
+                    let old_i = ldv(w, ev.lp + i_slot)
+                    stv(w, ev.lp + i_slot, imm(last_i))
+                    decref(w, mut t, old_i)
+                }
+                eval_breaker(w, mut t)?
+                ev.pc = loop_pc + 1
+                return false
+            }
+        }
+    }
+
+    while rem > 0 {
+        if t.tracing != 0 || ld_acq(w, G_MON_ACTIVE) != 0 {
+            deopted = true
+            break
+        }
+        let batch = if rem < DICT_LOOP_BATCH { rem } else { DICT_LOOP_BATCH }
+        let done: u64 = 0
+        while done < batch {
+            let hash = if cur == -1 { -2i64 } else { cur }
+            let kbits = cur.to_u64().wrapping_add(V_INT_BIAS)
+            let vbits = if val_is_i { kbits } else { const_val.bits }
+            let perturb = hash.to_u64()
+            let slot = perturb & mask
+            let ins_slot: u64 = 0
+            let have_dummy = false
+            let found_e: u64 = 0
+            let collide_non_int = false
+            loop {
+                let ix = dict_ix_get(m, idx_base, slot)
+                if ix == IX_EMPTY {
+                    if !have_dummy { ins_slot = slot }
+                    break
+                }
+                if ix == IX_DUMMY {
+                    if !have_dummy { ins_slot = slot; have_dummy = true }
+                } else {
+                    let e = entries + (ix.to_u64() - 2) * E_WORDS
+                    let ek = m[e + E_KEY].load(.Relaxed)
+                    if ek == kbits {
+                        found_e = e
+                        break
+                    }
+                    if m[e + E_HASH].load(.Relaxed).to_i64() == hash
+                        && ek < V_INT_LO {
+                        collide_non_int = true
+                        break
+                    }
+                }
+                perturb = perturb >> 5
+                slot = probe_next(slot, perturb, mask)
+            }
+            if collide_non_int {
+                deopted = true
+                break
+            }
+            if found_e != 0 {
+                let old_bits = m[found_e + E_VALUE].load(.Relaxed)
+                if val_is_ptr && !val_immortal {
+                    m[const_val.bits + OB_REF].store(
+                        m[const_val.bits + OB_REF].load(.Relaxed) + 1, .Relaxed)
+                }
+                m[found_e + E_VALUE].store(vbits, .Relaxed)
+                let old_v = Val { bits: old_bits }
+                if old_v.is_ptr() {
+                    // Flush counters before decref in case __del__ runs.
+                    m[keys + DK_NENTRIES].store(nent, .Relaxed)
+                    m[keys + DK_USABLE].store(usable, .Relaxed)
+                    m[d + DICT_USED].store(used, .Relaxed)
+                    decref(w, mut t, old_v)
+                    if ld(w, d + DICT_KEYS) != keys {
+                        deopted = true
+                        last_i = cur
+                        cur = cur.wrapping_add(step)
+                        done += 1
+                        ran_any = true
+                        break
+                    }
+                }
+            } else {
+                if usable == 0 {
+                    deopted = true
+                    break
+                }
+                let e = entries + nent * E_WORDS
+                m[e + E_HASH].store(hash.to_u64(), .Relaxed)
+                m[e + E_KEY].store(kbits, .Relaxed)
+                m[e + E_VALUE].store(vbits, .Relaxed)
+                if val_is_ptr && !val_immortal {
+                    m[const_val.bits + OB_REF].store(
+                        m[const_val.bits + OB_REF].load(.Relaxed) + 1, .Relaxed)
+                }
+                dict_ix_set(m, idx_base, ins_slot, (nent + 2).to_u32())
+                nent += 1
+                usable -= 1
+                used += 1
+            }
+            last_i = cur
+            cur = cur.wrapping_add(step)
+            done += 1
+            ran_any = true
+        }
+        rem -= done
+        if deopted || rem == 0 { break }
+        if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t) {
+            if FcntlHost.peek_shim_signals() != 0 {
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+            }
+        }
+        if ld(w, G_EVAL_BREAKER) != 0 {
+            m[keys + DK_NENTRIES].store(nent, .Relaxed)
+            m[keys + DK_USABLE].store(usable, .Relaxed)
+            m[d + DICT_USED].store(used, .Relaxed)
+            if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+            if val_is_ptr { dict_maybe_track_val(w, d, const_val) }
+            sti(w, it.bits + RANGEITER_START, cur)
+            st(w, it.bits + RANGEITER_LEN, rem)
+            if has_i_var && ran_any {
+                let old_i = ldv(w, ev.lp + i_slot)
+                stv(w, ev.lp + i_slot, imm(last_i))
+                decref(w, mut t, old_i)
+            }
+            eval_breaker(w, mut t)?
+            ev.pc = loop_pc + 1
+            return false
+        }
+    }
+
+    m[keys + DK_NENTRIES].store(nent, .Relaxed)
+    m[keys + DK_USABLE].store(usable, .Relaxed)
+    m[d + DICT_USED].store(used, .Relaxed)
+    if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+    if val_is_ptr && ran_any { dict_maybe_track_val(w, d, const_val) }
+    sti(w, it.bits + RANGEITER_START, cur)
+    st(w, it.bits + RANGEITER_LEN, rem)
+    if has_i_var && ran_any {
+        let old_i = ldv(w, ev.lp + i_slot)
+        stv(w, ev.lp + i_slot, imm(last_i))
+        decref(w, mut t, old_i)
+    }
+    if deopted || rem > 0 {
+        ev.pc = loop_pc + 1
+        return false
+    }
+    let _ = pop(w, mut ev)
+    decref(w, mut t, it)
+    ev.pc = loop_pc + for_arg + 3
+    true
+}
+
+/// Executes `for i in range(...): s += d[i]` in batched direct-memory mode.
+priv fn jit_run_dict_range_lookup_sum(w: World, mut t: Thread, mut ev: Eval,
+    loop_pc: u64, for_arg: u64, i_slot: u64, s_slot: u64, d_slot: u64,
+    d_is_global: bool, d_name_idx: u64) -> bool needs { Sys } fails { PyErr } {
+    let s_val = ldv(w, ev.lp + s_slot)
+    if !s_val.is_int() { return false }
+    let d_val = if d_is_global {
+        let (addr, _) = jit_resolve_dict_slot(w, ev, JIT_VK_GLOBAL, d_name_idx)
+        if addr == 0 { return false }
+        ldv(w, addr)
+    } else {
+        ldv(w, ev.lp + d_slot)
+    }
+    if !is_exact(w, d_val, T_DICT) { return false }
+    let keys = ld(w, d_val.bits + DICT_KEYS)
+    if keys == 0 { return false }
+    let it = peek(w, ev, 1)
+    let cur = ldi(w, it.bits + RANGEITER_START)
+    let step = ldi(w, it.bits + RANGEITER_STEP)
+    let rem = ld(w, it.bits + RANGEITER_LEN)
+    if rem < JIT_MIN_RANGE_LEN { return false }
+    if !int_fits_imm(cur) || !int_fits_imm(step) { return false }
+    let last = cur.wrapping_add((rem.to_i64() - 1).wrapping_mul(step))
+    if !int_fits_imm(last) { return false }
+
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let idx_base = keys + DK_INDEX
+    let entries = idx_base + (size >> 1)
+    let acc = s_val.int()
+    let last_i = cur
+    let ran_any = false
+    let deopted = false
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+
+    while rem > 0 {
+        if t.tracing != 0 || ld_acq(w, G_MON_ACTIVE) != 0 {
+            deopted = true
+            break
+        }
+        let batch = if rem < DICT_LOOP_BATCH { rem } else { DICT_LOOP_BATCH }
+        let done: u64 = 0
+        while done < batch {
+            let hash = if cur == -1 { -2i64 } else { cur }
+            let kbits = cur.to_u64().wrapping_add(V_INT_BIAS)
+            let perturb = hash.to_u64()
+            let slot = perturb & mask
+            let val_bits: u64 = 0
+            loop {
+                let ix = dict_ix_get(m, idx_base, slot)
+                if ix == IX_EMPTY { break }
+                if ix != IX_DUMMY {
+                    let e = entries + (ix.to_u64() - 2) * E_WORDS
+                    if m[e + E_KEY].load(.Relaxed) == kbits {
+                        val_bits = m[e + E_VALUE].load(.Relaxed)
+                        break
+                    }
+                }
+                perturb = perturb >> 5
+                slot = probe_next(slot, perturb, mask)
+            }
+            if val_bits < V_INT_LO {
+                deopted = true
+                break
+            }
+            let next_acc = acc.wrapping_add((val_bits.wrapping_sub(V_INT_BIAS)).to_i64())
+            if !int_fits_imm(next_acc) {
+                deopted = true
+                break
+            }
+            acc = next_acc
+            last_i = cur
+            cur = cur.wrapping_add(step)
+            done += 1
+            ran_any = true
+        }
+        rem -= done
+        if deopted || rem == 0 { break }
+        if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t) {
+            if FcntlHost.peek_shim_signals() != 0 {
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+            }
+        }
+        if ld(w, G_EVAL_BREAKER) != 0 {
+            sti(w, it.bits + RANGEITER_START, cur)
+            st(w, it.bits + RANGEITER_LEN, rem)
+            if ran_any {
+                let old_s = ldv(w, ev.lp + s_slot)
+                stv(w, ev.lp + s_slot, imm(acc))
+                decref(w, mut t, old_s)
+                let old_i = ldv(w, ev.lp + i_slot)
+                stv(w, ev.lp + i_slot, imm(last_i))
+                decref(w, mut t, old_i)
+            }
+            eval_breaker(w, mut t)?
+            ev.pc = loop_pc + 1
+            return false
+        }
+    }
+
+    sti(w, it.bits + RANGEITER_START, cur)
+    st(w, it.bits + RANGEITER_LEN, rem)
+    if ran_any {
+        let old_s = ldv(w, ev.lp + s_slot)
+        stv(w, ev.lp + s_slot, imm(acc))
+        decref(w, mut t, old_s)
+        let old_i = ldv(w, ev.lp + i_slot)
+        stv(w, ev.lp + i_slot, imm(last_i))
+        decref(w, mut t, old_i)
+    }
+    if deopted || rem > 0 {
+        ev.pc = loop_pc + 1
+        return false
+    }
+    let _ = pop(w, mut ev)
+    decref(w, mut t, it)
+    ev.pc = loop_pc + for_arg + 3
+    true
+}
+
+/// Inspects a `for i in range(...)` loop body for direct dict build/lookup
+/// patterns and runs them at direct-memory speed.
+pub fn jit_try_run_dict_range_loop(w: World, mut t: Thread, mut ev: Eval,
+    for_arg: u64) -> bool needs { Sys } fails { PyErr } {
+    if ld(w, G_THREADED) != 0 || for_arg < 5 || for_arg > 16 { return false }
+    let loop_pc = ev.ipc
+    let p = loop_pc + 2
+    let end_for_pc = p + for_arg
+    let jb_pc = end_for_pc - 1
+    let jb_ins = ld(w, ev.instr + jb_pc)
+    let jb_op = jb_ins & 0xFF
+    if (jb_op != OP_JUMP_BACKWARD && jb_op != OP_JUMP_BACKWARD_NO_INTERRUPT)
+        || (jb_pc + 1) - (jb_ins >> 8) != loop_pc {
+        return false
+    }
+
+    // Pattern 1: STORE_FAST i; (LOAD_FAST* i | LOAD_CONST c); LOAD_FAST* d;
+    //            LOAD_FAST* i; STORE_SUBSCR [2w]; JUMP_BACKWARD
+    if for_arg == 7 {
+        let w0 = ld(w, ev.instr + p)
+        let w1 = ld(w, ev.instr + p + 1)
+        let w2 = ld(w, ev.instr + p + 2)
+        let w3 = ld(w, ev.instr + p + 3)
+        let w4 = ld(w, ev.instr + p + 4)
+        if (w0 & 0xFF) == OP_STORE_FAST
+            && dict_is_load_fast(w2 & 0xFF)
+            && dict_is_load_fast(w3 & 0xFF)
+            && (w4 & 0xFF) == OP_STORE_SUBSCR {
+            let i_slot = w0 >> 8
+            if (w3 >> 8) == i_slot {
+                let d_slot = w2 >> 8
+                let w1_op = w1 & 0xFF
+                if dict_is_load_fast(w1_op) && (w1 >> 8) == i_slot {
+                    return jit_run_dict_range_store(w, mut t, mut ev, loop_pc,
+                        for_arg, d_slot, i_slot, true, true, NULL, false)?
+                }
+                if w1_op == OP_LOAD_CONST {
+                    let cv = const_at(w, ev, w1 >> 8)
+                    return jit_run_dict_range_store(w, mut t, mut ev, loop_pc,
+                        for_arg, d_slot, i_slot, true, false, cv, false)?
+                }
+            }
+        }
+    }
+
+    // Pattern 1b (dict comp): STORE_FAST i; LOAD_FAST* i; (LOAD_FAST* i | LOAD_CONST c);
+    //                         MAP_ADD 2; JUMP_BACKWARD
+    if for_arg == 5 {
+        let w0 = ld(w, ev.instr + p)
+        let w1 = ld(w, ev.instr + p + 1)
+        let w2 = ld(w, ev.instr + p + 2)
+        let w3 = ld(w, ev.instr + p + 3)
+        if (w0 & 0xFF) == OP_STORE_FAST && dict_is_load_fast(w1 & 0xFF)
+            && (w3 & 0xFF) == OP_MAP_ADD && (w3 >> 8) == 2 {
+            let i_slot = w0 >> 8
+            if (w1 >> 8) == i_slot {
+                let w2_op = w2 & 0xFF
+                if dict_is_load_fast(w2_op) && (w2 >> 8) == i_slot {
+                    return jit_run_dict_range_store(w, mut t, mut ev, loop_pc,
+                        for_arg, 0, i_slot, true, true, NULL, true)?
+                }
+                if w2_op == OP_LOAD_CONST {
+                    let cv = const_at(w, ev, w2 >> 8)
+                    return jit_run_dict_range_store(w, mut t, mut ev, loop_pc,
+                        for_arg, 0, i_slot, true, false, cv, true)?
+                }
+            }
+        }
+    }
+
+    // Pattern 2a (local dict): STORE_FAST i; LOAD_FAST* s; LOAD_FAST* d;
+    //   LOAD_FAST* i; BINARY_SUBSCR [2w]; BINARY_OP (+/+=) [2w]; STORE_FAST s; JUMP_BACKWARD
+    if for_arg == 10 {
+        let w0 = ld(w, ev.instr + p)
+        let w1 = ld(w, ev.instr + p + 1)
+        let w2 = ld(w, ev.instr + p + 2)
+        let w3 = ld(w, ev.instr + p + 3)
+        let w4 = ld(w, ev.instr + p + 4)
+        let w6 = ld(w, ev.instr + p + 6)
+        let w8 = ld(w, ev.instr + p + 8)
+        if (w0 & 0xFF) == OP_STORE_FAST && dict_is_load_fast(w1 & 0xFF)
+            && dict_is_load_fast(w2 & 0xFF) && dict_is_load_fast(w3 & 0xFF)
+            && (w4 & 0xFF) == OP_BINARY_SUBSCR
+            && (w6 & 0xFF) == OP_BINARY_OP
+            && ((w6 >> 8) == BNB_ADD || (w6 >> 8) == BNB_INPLACE_ADD)
+            && (w8 & 0xFF) == OP_STORE_FAST {
+            let i_slot = w0 >> 8
+            let s_slot = w1 >> 8
+            if (w3 >> 8) == i_slot && (w8 >> 8) == s_slot {
+                return jit_run_dict_range_lookup_sum(w, mut t, mut ev, loop_pc,
+                    for_arg, i_slot, s_slot, w2 >> 8, false, 0)?
+            }
+        }
+    }
+
+    // Pattern 2b (global dict): STORE_FAST i; LOAD_FAST* s; LOAD_GLOBAL d [5w];
+    //   LOAD_FAST* i; BINARY_SUBSCR [2w]; BINARY_OP (+/+=) [2w]; STORE_FAST s; JUMP_BACKWARD
+    if for_arg == 14 {
+        let w0 = ld(w, ev.instr + p)
+        let w1 = ld(w, ev.instr + p + 1)
+        let w2 = ld(w, ev.instr + p + 2)
+        let w7 = ld(w, ev.instr + p + 7)
+        let w8 = ld(w, ev.instr + p + 8)
+        let w10 = ld(w, ev.instr + p + 10)
+        let w12 = ld(w, ev.instr + p + 12)
+        if (w0 & 0xFF) == OP_STORE_FAST && dict_is_load_fast(w1 & 0xFF)
+            && (w2 & 0xFF) == OP_LOAD_GLOBAL && ((w2 >> 8) & 1) == 0
+            && dict_is_load_fast(w7 & 0xFF)
+            && (w8 & 0xFF) == OP_BINARY_SUBSCR
+            && (w10 & 0xFF) == OP_BINARY_OP
+            && ((w10 >> 8) == BNB_ADD || (w10 >> 8) == BNB_INPLACE_ADD)
+            && (w12 & 0xFF) == OP_STORE_FAST {
+            let i_slot = w0 >> 8
+            let s_slot = w1 >> 8
+            if (w7 >> 8) == i_slot && (w12 >> 8) == s_slot {
+                return jit_run_dict_range_lookup_sum(w, mut t, mut ev, loop_pc,
+                    for_arg, i_slot, s_slot, 0, true, (w2 >> 8) >> 1)?
+            }
+        }
+    }
+    false
+}
+
+/// Executes `for k in list_of_strs: d[k] = const_val` with single pre-resize
+/// and direct-memory probing.
+pub fn jit_try_run_dict_list_loop(w: World, mut t: Thread, mut ev: Eval,
+    for_arg: u64) -> bool needs { Sys } fails { PyErr } {
+    if ld(w, G_THREADED) != 0 || for_arg != 7 { return false }
+    let loop_pc = ev.ipc
+    let p = loop_pc + 2
+    let jb_pc = p + for_arg - 1
+    let jb_ins = ld(w, ev.instr + jb_pc)
+    let jb_op = jb_ins & 0xFF
+    if (jb_op != OP_JUMP_BACKWARD && jb_op != OP_JUMP_BACKWARD_NO_INTERRUPT)
+        || (jb_pc + 1) - (jb_ins >> 8) != loop_pc {
+        return false
+    }
+    let w0 = ld(w, ev.instr + p)
+    let w1 = ld(w, ev.instr + p + 1)
+    let w2 = ld(w, ev.instr + p + 2)
+    let w3 = ld(w, ev.instr + p + 3)
+    let w4 = ld(w, ev.instr + p + 4)
+    if (w0 & 0xFF) != OP_STORE_FAST || (w1 & 0xFF) != OP_LOAD_CONST
+        || !dict_is_load_fast(w2 & 0xFF) || !dict_is_load_fast(w3 & 0xFF)
+        || (w4 & 0xFF) != OP_STORE_SUBSCR {
+        return false
+    }
+    let k_slot = w0 >> 8
+    if (w3 >> 8) != k_slot { return false }
+    let d_val = ldv(w, ev.lp + (w2 >> 8))
+    if !is_exact(w, d_val, T_DICT) { return false }
+    let d = d_val.bits
+    let old_keys = ld(w, d + DICT_KEYS)
+    if old_keys != 0 && ld(w, old_keys + DK_GENERAL) != 0 { return false }
+    let const_val = const_at(w, ev, w1 >> 8)
+    let val_is_ptr = const_val.is_ptr()
+    let val_immortal = val_is_ptr && is_immortal(w, const_val.bits)
+
+    let it = peek(w, ev, 1)
+    let seq = ld(w, it.bits + ITER_SEQ)
+    if seq == 0 || obj_type(w, seq) != T_LIST { return false }
+    let idx = ld(w, it.bits + ITER_INDEX)
+    let slen = list_len(w, seq)
+    if idx >= slen || slen - idx < JIT_MIN_RANGE_LEN { return false }
+    let lbuf = ld(w, seq + LIST_BUF)
+    if lbuf == 0 { return false }
+
+    // Pre-size dict ONCE for all remaining list items!
+    let rem = slen - idx
+    dict_reserve(w, mut t, d, rem)
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return false }
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let idx_base = keys + DK_INDEX
+    let entries = idx_base + (size >> 1)
+    let nent = ld(w, keys + DK_NENTRIES)
+    let usable = ld(w, keys + DK_USABLE)
+    let used = ld(w, d + DICT_USED)
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+
+    let ran_any = false
+    let last_k = NULL
+    let deopted = false
+
+    while idx < slen {
+        if t.tracing != 0 || ld_acq(w, G_MON_ACTIVE) != 0 {
+            deopted = true
+            break
+        }
+        let left = slen - idx
+        let batch = if left < DICT_LOOP_BATCH { left } else { DICT_LOOP_BATCH }
+        let end_idx = idx + batch
+        while idx < end_idx {
+            let kb = m[lbuf + idx].load(.Relaxed)
+            let kv = Val { bits: kb }
+            if !kv.is_ptr() || m[kb + OB_TYPE].load(.Relaxed) != T_STR {
+                deopted = true
+                break
+            }
+            let info = m[kb + STR_INFO].load(.Relaxed)
+            let hash = if (info & STR_HASHED) != 0 {
+                m[kb + STR_HASH].load(.Relaxed).to_i64()
+            } else {
+                str_hash(w, kb)
+            }
+            let perturb = hash.to_u64()
+            let slot = perturb & mask
+            let ins_slot: u64 = 0
+            let have_dummy = false
+            let found_e: u64 = 0
+            loop {
+                let ix = dict_ix_get(m, idx_base, slot)
+                if ix == IX_EMPTY {
+                    if !have_dummy { ins_slot = slot }
+                    break
+                }
+                if ix == IX_DUMMY {
+                    if !have_dummy { ins_slot = slot; have_dummy = true }
+                } else {
+                    let e = entries + (ix.to_u64() - 2) * E_WORDS
+                    let ek = m[e + E_KEY].load(.Relaxed)
+                    if ek == kb || (m[e + E_HASH].load(.Relaxed).to_i64() == hash
+                        && str_eq(w, ek, kb)) {
+                        found_e = e
+                        break
+                    }
+                }
+                perturb = perturb >> 5
+                slot = probe_next(slot, perturb, mask)
+            }
+            if found_e != 0 {
+                let old_bits = m[found_e + E_VALUE].load(.Relaxed)
+                if val_is_ptr && !val_immortal {
+                    m[const_val.bits + OB_REF].store(
+                        m[const_val.bits + OB_REF].load(.Relaxed) + 1, .Relaxed)
+                }
+                m[found_e + E_VALUE].store(const_val.bits, .Relaxed)
+                let old_v = Val { bits: old_bits }
+                if old_v.is_ptr() {
+                    m[keys + DK_NENTRIES].store(nent, .Relaxed)
+                    m[keys + DK_USABLE].store(usable, .Relaxed)
+                    m[d + DICT_USED].store(used, .Relaxed)
+                    decref(w, mut t, old_v)
+                    if ld(w, d + DICT_KEYS) != keys || ld(w, seq + LIST_BUF) != lbuf
+                        || list_len(w, seq) != slen {
+                        deopted = true
+                        last_k = kv
+                        idx += 1
+                        ran_any = true
+                        break
+                    }
+                }
+            } else {
+                if usable == 0 {
+                    deopted = true
+                    break
+                }
+                let e = entries + nent * E_WORDS
+                m[e + E_HASH].store(hash.to_u64(), .Relaxed)
+                m[e + E_KEY].store(kb, .Relaxed)
+                m[e + E_VALUE].store(const_val.bits, .Relaxed)
+                let kr = m[kb + OB_REF].load(.Relaxed)
+                if kr < IMMORTAL_REF {
+                    m[kb + OB_REF].store(kr + 1, .Relaxed)
+                }
+                if val_is_ptr && !val_immortal {
+                    m[const_val.bits + OB_REF].store(
+                        m[const_val.bits + OB_REF].load(.Relaxed) + 1, .Relaxed)
+                }
+                dict_ix_set(m, idx_base, ins_slot, (nent + 2).to_u32())
+                nent += 1
+                usable -= 1
+                used += 1
+            }
+            last_k = kv
+            idx += 1
+            ran_any = true
+        }
+        if deopted || idx >= slen { break }
+        if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t) {
+            if FcntlHost.peek_shim_signals() != 0 {
+                let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+            }
+        }
+        if ld(w, G_EVAL_BREAKER) != 0 {
+            m[keys + DK_NENTRIES].store(nent, .Relaxed)
+            m[keys + DK_USABLE].store(usable, .Relaxed)
+            m[d + DICT_USED].store(used, .Relaxed)
+            if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+            if val_is_ptr { dict_maybe_track_val(w, d, const_val) }
+            st(w, it.bits + ITER_INDEX, idx)
+            if ran_any {
+                let old_k = ldv(w, ev.lp + k_slot)
+                stv(w, ev.lp + k_slot, newref(w, t, last_k))
+                decref(w, mut t, old_k)
+            }
+            eval_breaker(w, mut t)?
+            ev.pc = loop_pc + 1
+            return false
+        }
+    }
+
+    m[keys + DK_NENTRIES].store(nent, .Relaxed)
+    m[keys + DK_USABLE].store(usable, .Relaxed)
+    m[d + DICT_USED].store(used, .Relaxed)
+    if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+    if val_is_ptr && ran_any { dict_maybe_track_val(w, d, const_val) }
+    st(w, it.bits + ITER_INDEX, idx)
+    if ran_any {
+        let old_k = ldv(w, ev.lp + k_slot)
+        stv(w, ev.lp + k_slot, newref(w, t, last_k))
+        decref(w, mut t, old_k)
+    }
+    // Always return false on exhaustion so op_for_iter clears ITER_SEQ cleanly.
+    ev.pc = loop_pc + 1
+    false
+}

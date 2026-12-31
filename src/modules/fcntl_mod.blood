@@ -146,6 +146,16 @@ shareable extern service FcntlRaw {
     fn jit_alloc(code: [u8]) -> u64 = "bp_jit_alloc"
     fn jit_free(addr: u64, len: u64) = "bp_jit_free"
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 = "bp_jit_call"
+    fn jit_call_buf(fn_addr: u64, mut regs: [i64], mut aux: [i64],
+        buf1: [u64], buf2: [u64]) -> i64 = "bp_jit_call_buf"
+    fn json_parse_tape(src: [u8], start_pos: u64, mut tape: [u64],
+        mut out_end_pos: [u64]) -> i64 = "bp_json_parse_tape"
+    fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_prefix_u8"
+    fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_pivot_u8"
     fn jit_live_allocs() -> i64 = "bp_jit_live_allocs"
     fn jit_live_bytes() -> i64 = "bp_jit_live_bytes"
     fn kqueue() -> i32 fails { std.os.Errno } = "bp_kqueue"
@@ -273,6 +283,16 @@ pub shareable service FcntlHost default FcntlHost.Live {
     fn jit_alloc(code: [u8]) -> u64
     fn jit_free(addr: u64, len: u64)
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64
+    fn jit_call_buf(fn_addr: u64, mut regs: [i64], mut aux: [i64],
+        buf1: [u64], buf2: [u64]) -> i64
+    fn json_parse_tape(src: [u8], start_pos: u64, mut tape: [u64],
+        mut out_end_pos: [u64]) -> i64
+    fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64
+    fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64
     fn jit_live_allocs() -> i64
     fn jit_live_bytes() -> i64
     fn kqueue() -> i32 fails { std.os.Errno }
@@ -547,6 +567,26 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     fn jit_free(addr: u64, len: u64) { FcntlRaw.jit_free(addr, len) }
     fn jit_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64 {
         FcntlRaw.jit_call(fn_addr, mut regs, mut aux)
+    }
+    fn jit_call_buf(fn_addr: u64, mut regs: [i64], mut aux: [i64],
+        buf1: [u64], buf2: [u64]) -> i64 {
+        FcntlRaw.jit_call_buf(fn_addr, mut regs, mut aux, buf1, buf2)
+    }
+    fn json_parse_tape(src: [u8], start_pos: u64, mut tape: [u64],
+        mut out_end_pos: [u64]) -> i64 {
+        FcntlRaw.json_parse_tape(src, start_pos, mut tape, mut out_end_pos)
+    }
+    fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64 {
+        FcntlRaw.sre_findall_prefix_u8(src, start, end, pfx, anchor, mode,
+            minc, maxc, ret_group, mut out_spans)
+    }
+    fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 {
+        FcntlRaw.sre_findall_pivot_u8(src, start, end, pivot, c1_kind, minc1,
+            c2_kind, minc2, tail, groups, mut out_spans)
     }
     fn jit_live_allocs() -> i64 { FcntlRaw.jit_live_allocs() }
     fn jit_live_bytes() -> i64 { FcntlRaw.jit_live_bytes() }

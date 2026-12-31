@@ -203,3 +203,221 @@ test "wide2 bigint, zero-alloc enumerate/zip, and fast builtins match Python sem
         assert perf_eval_int(src, "ok")? == 1
     }
 }
+
+test "round3 blockers: range break, ternary JIT, NaN identity, non-interned method dict, re-entrant enumerate" {
+    provide { Sys } {
+        let src = r#"
+# Blocker 1: break in compiled range loop must consume current element
+it = iter(range(1000))
+for i in it:
+    if i == 300:
+        break
+assert i == 300 and next(it) == 301
+
+it2 = iter(range(1000, 0, -3))
+for j in it2:
+    if j == 700:
+        break
+assert j == 700 and next(it2) == 697
+
+# Cleanup 1: preserve NaN object identity across loops
+nan = float('nan')
+x = nan
+for i in range(1000):
+    if i == 5000:
+        x = 1.0
+assert (x is nan) and (x in [nan])
+y = 0.0
+for i in range(1000):
+    y = nan
+assert (y is nan) and (y in [nan])
+
+# Cleanup 2: ternary inside loop compiles & computes exact result
+t_sum = 0
+for i in range(2000):
+    t_sum += i if (i & 1) == 0 else -i
+assert t_sum == -1000
+
+# Blocker 6: non-interned instance attr dict key must not be skipped in warmed-up method call
+class Box:
+    def foo(self):
+        return 10
+a = Box()
+b = Box()
+b.__dict__["".join(["f", "oo"])] = lambda: 99
+def call_foo(o):
+    return o.foo()
+for _ in range(20):
+    assert call_foo(a) == 10
+assert call_foo(b) == 99
+
+# Cleanup 5: re-entrant enumerate tuple reuse guard
+seen = []
+e = None
+class Trigger:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        if self.tag == 1 and e is not None:
+            seen.append(next(e))
+e = enumerate(Trigger(k) for k in (1, 2, 3))
+first = next(e)
+assert first[0] == 0 and first[1].tag == 1
+del first
+second = next(e)
+assert second[0] == 1 and second[1].tag == 2
+assert len(seen) == 1 and seen[0][0] == 2 and seen[0][1].tag == 3
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "round3 blocker 3: JIT cache > 1024 evictions mix code_id and loop_pc cleanly" {
+    provide { Sys } {
+        let base_allocs = FcntlHost.jit_live_allocs()
+        {
+            let w = test_world()
+            let t = test_thread(w)
+            defer Thread.release(move t)
+            defer jit_flush_thread(mut t)
+            builtins_init(w, mut t)
+            let src = "ns = {}\nfor k in range(1100):\n    exec(f'def f{k}(n):\\n s = 0\\n for i in range(n): s = (s + i) & 0xFFFFF\\n return s', ns)\ntot = 0\nfor k in range(1100):\n    tot = (tot + ns[f'f{k}'](300)) & 0xFFFFF\nok = 1 if tot == (1100 * 44850) & 0xFFFFF else 0\n"
+            let co = compile_str(w, mut t, src, "<jit-evict>", PARSE_EXEC, 0, 0)?
+            defer decref(w, mut t, co)
+            let g = dict_new(w, mut t)
+            defer decref(w, mut t, g)
+            let r = eval_code(w, mut t, co, g, g)?
+            decref(w, mut t, r)
+            assert t.jit_cache.len() == 1024
+            let k = str_new(w, mut t, "ok")
+            defer decref(w, mut t, k)
+            let v = dict_get(w, mut t, g.bits, k)?
+            assert v.bits != 0 && v.is_int() && v.int() == 1
+        }
+        assert FcntlHost.jit_live_allocs() == base_allocs
+    }
+}
+
+test "round3 cleanup 2: ternary loop actually JIT-compiles" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        builtins_init(w, mut t)
+        let src = "def f(n):\n    s = 0\n    for i in range(n):\n        s += i if (i & 1) == 0 else -i\n    return s\nres = f(1000)\n"
+        let co = compile_str(w, mut t, src, "<jit-tern>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        assert t.jit_cache.len() >= 1
+        let k = str_new(w, mut t, "res")
+        defer decref(w, mut t, k)
+        let v = dict_get(w, mut t, g.bits, k)?
+        assert v.bits != 0 && v.is_int() && v.int() == -500
+    }
+}
+
+test "round3 phase2: JIT list, enumerate, zip loops (including break, float, deopt) and dict loops" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        builtins_init(w, mut t)
+        let src = r#"
+xs = list(range(1000))
+ys = [i * 2 for i in range(1000)]
+
+# list loop + break consumes element
+it_l = iter(xs)
+s_l = 0
+for x in it_l:
+    s_l += x
+    if x == 400:
+        break
+assert s_l == 400 * 401 // 2 and next(it_l) == 401
+
+# enumerate(list) + break consumes element & advances index
+it_e = enumerate(xs, start=10)
+s_e = 0
+for idx, val in it_e:
+    s_e += idx + val
+    if val == 300:
+        break
+assert next(it_e) == (311, 301)
+
+# zip(list, list) + break + unequal length
+it_z = zip(xs, ys)
+s_z = 0
+for a, b in it_z:
+    s_z += a + b
+    if a == 350:
+        break
+assert next(it_z) == (351, 702)
+
+# zip unequal length exhausts cleanly
+s_zu = 0
+for a, b in zip(list(range(500)), list(range(300))):
+    s_zu += a + b
+assert s_zu == 300 * 299
+
+# list with mid-stream type change deopts cleanly
+mixed = list(range(400)) + [1.5, 2.5] + list(range(100))
+s_m = 0
+for v in mixed:
+    s_m += v
+assert abs(s_m - (400 * 399 // 2 + 4.0 + 100 * 99 // 2)) < 1e-9
+
+# float list loop
+fs = [i * 0.5 for i in range(600)]
+s_f = 0.0
+for fv in fs:
+    s_f += fv
+assert abs(s_f - 89850.0) < 1e-6
+
+# dict range build, lookup sum, dict comp, and list-of-str build
+def dict_checks():
+    d = {}
+    for i in range(1000):
+        d[i] = i
+    assert len(d) == 1000 and d[999] == 999
+    s = 0
+    for i in range(1000):
+        s += d[i]
+    assert s == 499500
+    dc = {i: i for i in range(600)}
+    assert len(dc) == 600 and dc[599] == 599
+    ks = [f"k{i}" for i in range(600)]
+    ds = {}
+    for k in ks:
+        ds[k] = 7
+    assert len(ds) == 600 and ds["k599"] == 7
+    # KeyError still raised on missing key
+    caught = False
+    try:
+        for i in range(1005):
+            s += d[i]
+    except KeyError:
+        caught = True
+    assert caught
+    return 1
+
+ok = dict_checks()
+"#
+        let co = compile_str(w, mut t, src, "<r3-p2>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        assert t.jit_cache.len() >= 3
+        let k = str_new(w, mut t, "ok")
+        defer decref(w, mut t, k)
+        let v = dict_get(w, mut t, g.bits, k)?
+        assert v.bits != 0 && v.is_int() && v.int() == 1
+    }
+}

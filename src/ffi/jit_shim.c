@@ -116,3 +116,22 @@ int64_t bp_jit_call(uint64_t fn_addr, int64_t *regs, uint64_t nregs,
     memcpy(&fn, &raw, sizeof(fn));
     return fn(regs, aux);
 }
+
+int64_t bp_jit_call_buf(uint64_t fn_addr, int64_t *regs, uint64_t nregs,
+    int64_t *aux, uint64_t naux, const uint64_t *buf1, uint64_t n1,
+    const uint64_t *buf2, uint64_t n2) {
+    (void)nregs;
+    (void)n1;
+    (void)n2;
+    if (fn_addr == 0u || naux < 6u) {
+        return 1;
+    }
+    aux[4] = (int64_t)(uintptr_t)buf1;
+    if (n2 > 0u) {
+        aux[5] = (int64_t)(uintptr_t)buf2;
+    }
+    bp_jit_fn_t fn;
+    uintptr_t raw = (uintptr_t)fn_addr;
+    memcpy(&fn, &raw, sizeof(fn));
+    return fn(regs, aux);
+}

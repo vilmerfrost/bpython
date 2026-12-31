@@ -173,7 +173,13 @@ LIBS = {
 }
 
 # Present only in some releases of a library. The shim tests the pointer.
-OPTIONAL = {"XML_SetReparseDeferralEnabled"}
+OPTIONAL = {
+    "XML_SetReparseDeferralEnabled",
+    "extended_color_content",
+    "extended_pair_content",
+    "init_extended_color",
+    "init_extended_pair",
+}
 
 # <curses.h> defines many of its functions as macros too. The dlsym pointer
 # needs the function, so drop the macro first. These names are also common

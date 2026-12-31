@@ -73,6 +73,64 @@ pub fn str_alloc_raw(w: World, mut t: Thread, len: u64, max: u32) -> u64
     a
 }
 
+/// Ultra-fast exact ASCII `str` creation from a known-ASCII byte slice
+/// `bs[off..off+len]` without UTF-8 scanning.
+@inline
+pub fn str_new_ascii_slice(w: World, mut t: Thread, bs: [u8], off: u64,
+    len: u64) -> Val needs { Sys } {
+    if len == 0 {
+        let e = ld(w, G_EMPTY_STR)
+        if e != 0 { return ptr(e) }
+    }
+    if len <= 8 && len > 0 {
+        let a = alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + 1)
+        let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+        m[a + OB_REF].store(1, .Relaxed)
+        m[a + OB_SHARED].store((1 << STR_INFO_SHIFT) | STR_ASCII, .Relaxed)
+        m[a + OB_TYPE].store(T_STR, .Relaxed)
+        m[a + STR_HASH].store(0, .Relaxed)
+        m[a + STR_LEN].store(len, .Relaxed)
+        let w0: u64 = if off + 8 <= bs.len() {
+            let raw = std.bytes.load_u64_le(bs, off)
+            if len == 8 { raw } else { raw & ((1u64 << (len * 8)) - 1) }
+        } else {
+            let acc: u64 = 0
+            let sh: u64 = 0
+            for k in 0..len {
+                acc |= bs[off + k].to_u64() << sh
+                sh += 8
+            }
+            acc
+        }
+        m[a + STR_DATA].store(w0, .Relaxed)
+        return ptr(a)
+    }
+    let dw = (len + 7) >> 3
+    let a = alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    m[a + OB_REF].store(1, .Relaxed)
+    m[a + OB_SHARED].store((1 << STR_INFO_SHIFT) | STR_ASCII, .Relaxed)
+    m[a + OB_TYPE].store(T_STR, .Relaxed)
+    m[a + STR_HASH].store(0, .Relaxed)
+    m[a + STR_LEN].store(len, .Relaxed)
+    let j: u64 = 0
+    while j + 8 <= len {
+        m[a + STR_DATA + (j >> 3)].store(std.bytes.load_u64_le(bs, off + j), .Relaxed)
+        j += 8
+    }
+    if j < len {
+        let tail: u64 = 0
+        let sh: u64 = 0
+        while j < len {
+            tail |= bs[off + j].to_u64() << sh
+            sh += 8
+            j += 1
+        }
+        m[a + STR_DATA + dw - 1].store(tail, .Relaxed)
+    }
+    ptr(a)
+}
+
 @inline
 pub fn str_char(w: World, a: u64, i: u64) -> u32 {
     let kind = str_kind(w, a)
@@ -432,7 +490,7 @@ fn intern_probe(w: World, a: u64) -> (u64, bool) {
 fn intern_grow(w: World, mut t: Thread) needs { Sys } {
     let old = ld(w, G_INTERN_TAB)
     let cap = ld(w, G_INTERN_CAP)
-    let bigger = if cap == 0 { 4096 } else { cap * 2 }
+    let bigger = if cap == 0 { 8192 } else { cap * 2 }
     let tab = alloc_words(w, mut t, PRE_PLAIN, bigger)
     st(w, G_INTERN_TAB, tab)
     st(w, G_INTERN_CAP, bigger)
@@ -487,9 +545,61 @@ pub fn nm(w: World, name: u64) -> Val { ldv(w, ld(w, G_NAMES) + name) }
 pub fn names_init(w: World, mut t: Thread) needs { Sys } {
     let block = alloc_words(w, mut t, PRE_PLAIN, N_STATIC_NAMES + 1)
     st(w, G_NAMES, block)
-    for i in 0..N_STATIC_NAMES {
-        stv(w, block + i, intern_new(w, mut t, static_name_text(i)))
+    // Pre-size the intern table once (8192 > 2 * N_STATIC_NAMES) so startup
+    // never rehashes while installing static names.
+    if ld(w, G_INTERN_CAP) == 0 {
+        let cap: u64 = 8192
+        let tab = alloc_words(w, mut t, PRE_PLAIN, cap)
+        st(w, G_INTERN_TAB, tab)
+        st(w, G_INTERN_CAP, cap)
     }
+    let tab = ld(w, G_INTERN_TAB)
+    let mask = ld(w, G_INTERN_CAP) - 1
+    let used = ld(w, G_INTERN_USED)
+    for i in 0..N_STATIC_NAMES {
+        let bs = std.bytes.of_str(static_name_text(i))
+        let len = bs.len()
+        let dw = (len + 7) >> 3
+        let a = alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)
+        obj_immortalize(w, a)
+        st(w, a + OB_TYPE, T_STR)
+        st(w, a + STR_LEN, len)
+        let j: u64 = 0
+        while j + 8 <= len {
+            st(w, a + STR_DATA + (j >> 3), std.bytes.load_u64_le(bs, j))
+            j += 8
+        }
+        if j < len {
+            let tail: u64 = 0
+            let sh: u64 = 0
+            while j < len {
+                tail |= bs[j].to_u64() << sh
+                sh += 8
+                j += 1
+            }
+            st(w, a + STR_DATA + dw - 1, tail)
+        }
+        let h = if len == 0 { 0 } else { hash_words(w, a + STR_DATA, dw, len) }
+        sti(w, a + STR_HASH, h)
+        st(w, a + STR_INFO, (1 << STR_INFO_SHIFT) | STR_ASCII | STR_HASHED | STR_INTERNED)
+        let slot = h.to_u64() & mask
+        loop {
+            let e = ld(w, tab + slot)
+            if e == 0 {
+                st(w, tab + slot, a)
+                used += 1
+                st(w, block + i, a)
+                break
+            }
+            if str_eq(w, e, a) {
+                st(w, block + i, e)
+                free_words(w, mut t, a)
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    st(w, G_INTERN_USED, used)
 }
 
 // @slot T_STR.tp_dealloc

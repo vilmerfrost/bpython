@@ -17,12 +17,6 @@
 #ifndef BP_OPTLIB_H
 #define BP_OPTLIB_H
 
-#if defined(__APPLE__) && !defined(BP_OPT_SSL) && !defined(BP_OPT_CRYPTO)
-
-static inline int bp_opt_load(void) { return 1; }
-
-#else
-
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -54,17 +48,41 @@ typedef struct {
 
 static const char *const bp_opt_paths[] = {
 #if defined(BP_OPT_ZLIB)
+#ifdef __APPLE__
+    "/usr/lib/libz.1.dylib", "/usr/lib/libz.dylib",
+#else
     "libz.so.1",
+#endif
 #elif defined(BP_OPT_BZ2)
+#ifdef __APPLE__
+    "/usr/lib/libbz2.1.0.dylib", "/usr/lib/libbz2.dylib",
+#else
     "libbz2.so.1.0", "libbz2.so.1",
+#endif
 #elif defined(BP_OPT_LZMA)
+#ifdef __APPLE__
+    "/usr/lib/liblzma.5.dylib", "/usr/lib/liblzma.dylib",
+#else
     "liblzma.so.5",
+#endif
 #elif defined(BP_OPT_EXPAT)
+#ifdef __APPLE__
+    "/usr/lib/libexpat.1.dylib", "/usr/lib/libexpat.dylib",
+#else
     "libexpat.so.1",
+#endif
 #elif defined(BP_OPT_SQLITE3)
+#ifdef __APPLE__
+    "/usr/lib/libsqlite3.dylib",
+#else
     "libsqlite3.so.0",
+#endif
 #elif defined(BP_OPT_CURSES)
+#ifdef __APPLE__
+    "/usr/lib/libpanel.5.4.dylib", "/usr/lib/libpanel.dylib",
+#else
     "libpanelw.so.6", /* depends on libncursesw and libtinfo */
+#endif
 #elif defined(BP_OPT_SSL)
     BP_OPT_OSSL("libssl", "4"), BP_OPT_OSSL("libssl", "3"),
 #elif defined(BP_OPT_CRYPTO)
@@ -103,5 +121,4 @@ static int bp_opt_load(void) {
     return bp_opt_ready;
 }
 
-#endif
 #endif

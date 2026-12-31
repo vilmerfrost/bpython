@@ -384,18 +384,21 @@ pub fn wstb(w: World, base: u64, i: u64, b: u8) {
 
 pub fn wbytes_out(w: World, base: u64, off: u64, len: u64,
                   mut out: std.bytes.Bytes) {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
     let i = off
     let end = off + len
     while i < end && (i & 7) != 0 {
-        out.push_byte(wldb(w, base, i))
+        let word = m[base + (i >> 3)].load(.Relaxed)
+        out.push_byte(((word >> ((i & 7) << 3)) & 0xFF).to_u8())
         i += 1
     }
     while i + 8 <= end {
-        out.push_u64_le(ld(w, base + (i >> 3)))
+        out.push_u64_le(m[base + (i >> 3)].load(.Relaxed))
         i += 8
     }
     while i < end {
-        out.push_byte(wldb(w, base, i))
+        let word = m[base + (i >> 3)].load(.Relaxed)
+        out.push_byte(((word >> ((i & 7) << 3)) & 0xFF).to_u8())
         i += 1
     }
 }

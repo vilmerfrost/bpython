@@ -281,6 +281,9 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
             let unp_n = nxt >> 8
             let tp = obj_type(w, it.bits)
             if tp == T_ENUMERATE && unp_n == 2 {
+                if jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ENUM_LIST)? {
+                    return
+                }
                 let a = it.bits
                 let sit = ldv(w, a + ENUM_IT)
                 let idx = ldi(w, a + ENUM_INDEX)
@@ -304,6 +307,9 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                     return
                 }
             } else if tp == T_ZIP && ld(w, it.bits + ZIP_STRICT) == 0 {
+                if unp_n == 2 && jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ZIP_LIST2)? {
+                    return
+                }
                 let iters = ldv(w, it.bits + ZIP_ITERS)
                 if iters.bits != 0 && tuple_len(w, iters.bits) == unp_n
                     && unp_n >= 2 && unp_n <= 4 {
@@ -372,14 +378,25 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
         let tp = obj_type(w, it.bits)
         if tp == T_RANGE_ITER {
             if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
-                && ld(w, ev.instr + ev.ipc + 1) == OP_CACHE
                 && ld(w, it.bits + RANGEITER_LEN) >= JIT_MIN_RANGE_LEN {
-                if jit_try_run_range_loop(w, mut t, mut ev, arg)? {
+                if ld(w, ev.instr + ev.ipc + 1) == OP_CACHE
+                    && jit_try_run_range_loop(w, mut t, mut ev, arg)? {
+                    return
+                }
+                if jit_try_run_dict_range_loop(w, mut t, mut ev, arg)? {
                     return
                 }
             }
             rangeiter_next(w, mut t, it)
         } else if tp == T_LIST_ITER && ld(w, G_THREADED) == 0 {
+            if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0 {
+                if jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_LIST)? {
+                    return
+                }
+                if jit_try_run_dict_list_loop(w, mut t, mut ev, arg)? {
+                    return
+                }
+            }
             listiter_next(w, mut t, it)
         } else if ld(w, G_THREADED) == 0 {
             if tp == T_TUPLE_ITER { tupleiter_next(w, mut t, it) }
@@ -420,7 +437,12 @@ pub fn op_subscr(w: World, mut t: Thread, mut ev: Eval)
     let key = pop(w, mut ev)
     let container = pop(w, mut ev)
     if key.is_int() && is_exact(w, container, T_DICT) {
-        let v = dict_get(w, mut t, container.bits, key)?
+        let v = if ld(w, G_THREADED) == 0 {
+            let fv = dict_get_imm_int(w, t, container.bits, key)
+            if fv.bits != 0 { fv } else { dict_get(w, mut t, container.bits, key)? }
+        } else {
+            dict_get(w, mut t, container.bits, key)?
+        }
         if v.bits != 0 {
             decref(w, mut t, container)
             push(w, mut ev, v)
@@ -435,6 +457,19 @@ pub fn op_store_subscr(w: World, mut t: Thread, mut ev: Eval)
     let key = pop(w, mut ev)
     let container = pop(w, mut ev)
     let value = pop(w, mut ev)
+    if ld(w, G_THREADED) == 0 && is_exact(w, container, T_DICT) {
+        if key.is_int() {
+            if dict_set_imm_int_steal(w, mut t, container.bits, key, value) {
+                decref(w, mut t, container)
+                return
+            }
+        } else if is_exact(w, key, T_STR) {
+            if dict_set_str_steal(w, mut t, container.bits, key, value) {
+                decref(w, mut t, container)
+                return
+            }
+        }
+    }
     defer decref(w, mut t, key)
     defer decref(w, mut t, container)
     defer decref(w, mut t, value)
@@ -575,7 +610,7 @@ fn op_load_global_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64,
         if is_exact(w, name, T_STR) {
             let hash = str_hash(w, name.bits)
             let gkeys = ld(w, gv.bits + DICT_KEYS)
-            let gver = ld(w, gv.bits + DICT_VERSION)
+            let gver = dict_ensure_version(w, gv.bits)
             if gkeys != 0 && ld(w, gkeys + DK_GENERAL) == 0 {
                 let e = dict_find_str(w, gv.bits, name.bits, hash)
                 if e != 0 {
@@ -592,7 +627,7 @@ fn op_load_global_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64,
                 }
                 if is_exact(w, bv, T_DICT) {
                     let bkeys = ld(w, bv.bits + DICT_KEYS)
-                    let bver = ld(w, bv.bits + DICT_VERSION)
+                    let bver = dict_ensure_version(w, bv.bits)
                     if bkeys != 0 && ld(w, bkeys + DK_GENERAL) == 0 {
                         let be = dict_find_str(w, bv.bits, name.bits, hash)
                         if be != 0 {
@@ -690,7 +725,7 @@ fn op_load_name_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     if ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT)
         && is_exact(w, name, T_STR) {
         let keys = ld(w, ns.bits + DICT_KEYS)
-        let dv = ld(w, ns.bits + DICT_VERSION)
+        let dv = dict_ensure_version(w, ns.bits)
         if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
             let e = dict_find_str(w, ns.bits, name.bits,
                 str_hash(w, name.bits))
@@ -738,7 +773,7 @@ fn op_store_name_slow(w: World, mut t: Thread, ev: Eval, arg: u64, ns: Val,
     if ns.bits != 0 && ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT)
         && is_exact(w, name, T_STR) {
         let keys = ld(w, ns.bits + DICT_KEYS)
-        let dv = ld(w, ns.bits + DICT_VERSION)
+        let dv = dict_ensure_version(w, ns.bits)
         if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
             let e = dict_find_str(w, ns.bits, name.bits,
                 str_hash(w, name.bits))
@@ -933,7 +968,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                 if slot != 0 {
                     let d = ld(w, slot)
                     if d != 0 {
-                        let dv = ld(w, d + DICT_VERSION)
+                        let dv = dict_ensure_version(w, d)
                         let keys = ld(w, d + DICT_KEYS)
                         if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
                             let e = dict_find_str(w, d, name.bits,
@@ -960,7 +995,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                     if descr.bits == 0 {
                         let d = ld(w, slot)
                         let keys = ld(w, d + DICT_KEYS)
-                        let dv = ld(w, d + DICT_VERSION)
+                        let dv = dict_ensure_version(w, d)
                         if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
                             let e = dict_find_str(w, d, name.bits,
                                 str_hash(w, name.bits))
@@ -1032,12 +1067,12 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                         if d != 0 {
                             let keys = ld(w, d + DICT_KEYS)
                             if ld(w, d + DICT_USED) == 0 {
-                                idv = ld(w, d + DICT_VERSION)
+                                idv = dict_ensure_version(w, d)
                             } else if keys != 0
                                 && ld(w, keys + DK_GENERAL) == 0 {
                                 if dict_find_str(w, d, name.bits,
                                     str_hash(w, name.bits)) == 0 {
-                                    idv = ld(w, d + DICT_VERSION)
+                                    idv = dict_ensure_version(w, d)
                                 } else {
                                     shadowed = true
                                 }
@@ -1047,7 +1082,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                         }
                         if !shadowed {
                             let ver = type_get_version(w, tp)
-                            let odver = ld(w, od + DICT_VERSION)
+                            let odver = dict_ensure_version(w, od)
                             if ver != 0 && odver != 0 {
                                 st(w, c + 1, ver)
                                 st(w, c + 2, od)
@@ -1095,7 +1130,7 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                 && (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
                 let d = ld(w, owner.bits - PRE_DICT)
                 if d != 0 {
-                    let dv = ld(w, d + DICT_VERSION)
+                    let dv = dict_ensure_version(w, d)
                     let keys = ld(w, d + DICT_KEYS)
                     let eoff = ld(w, c + 3)
                     if dv != 0 && dv == ld(w, c + 2) {
@@ -1133,15 +1168,22 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                     || (ld(w, d + DICT_VERSION) != 0
                         && ld(w, d + DICT_VERSION) == ld(w, c + 5))
                 if !ok {
-                    // Cross-instance fast check: scan <= 6 interned str keys inline.
+                    // Cross-instance fast check: scan <= 6 exact str keys inline
+                    // (compare both pointer identity and hash+bytes for non-interned keys).
                     let keys = ld(w, d + DICT_KEYS)
                     if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
                         let nent = ld(w, keys + DK_NENTRIES)
                         if nent <= 6 {
                             let nm_bits = name_at(w, ev, arg >> 1).bits
+                            let nm_hash = str_hash(w, nm_bits)
                             let base = dk_entries(w, keys)
                             let hit = for j in 0..nent {
-                                if ld(w, base + j * E_WORDS + E_KEY) == nm_bits {
+                                let e = base + j * E_WORDS
+                                let ek = ld(w, e + E_KEY)
+                                if ek == 0 || ld(w, e + E_VALUE) == 0 { continue }
+                                if ek == nm_bits
+                                    || (ldi(w, e + E_HASH) == nm_hash
+                                        && str_eq(w, ek, nm_bits)) {
                                     break true
                                 }
                             } else { false }
@@ -1178,7 +1220,7 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
             if slot != 0 {
                 let d = ld(w, slot)
                 if d != 0 {
-                    let dv = ld(w, d + DICT_VERSION)
+                    let dv = dict_ensure_version(w, d)
                     let keys = ld(w, d + DICT_KEYS)
                     if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
                         let e = dict_find_str(w, d, name.bits,
@@ -1230,7 +1272,7 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
                     let ver = type_get_version(w, tp)
                     if dict_set_str_exact(w, mut t, d, name, v) {
                         let keys = ld(w, d + DICT_KEYS)
-                        let dv = ld(w, d + DICT_VERSION)
+                        let dv = dict_ensure_version(w, d)
                         if ver != 0 {
                             st(w, c, ver)
                             if keys != 0 && dv != 0 {

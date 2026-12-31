@@ -31,6 +31,14 @@
 #undef columns
 #endif
 
+#ifdef __APPLE__
+/* ncurses 6 extended-color prototypes (not declared in macOS ncurses 5.4). */
+extern int extended_color_content(int, int *, int *, int *);
+extern int extended_pair_content(int, int *, int *);
+extern int init_extended_color(int, int, int, int);
+extern int init_extended_pair(int, int, int);
+#endif
+
 #define BP_OPT_CURSES
 #include "optlib.h"
 

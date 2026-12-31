@@ -862,6 +862,330 @@ fn json_scan_object(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
     }
 }
 
+const JTAPE_NULL: u64 = 0
+const JTAPE_TRUE: u64 = 1
+const JTAPE_FALSE: u64 = 2
+const JTAPE_IMM_INT: u64 = 3
+const JTAPE_IMM_FLT: u64 = 4
+const JTAPE_STR: u64 = 5
+const JTAPE_ARR: u64 = 6
+const JTAPE_OBJ: u64 = 7
+
+/// Cached uniform object layout for cloning dict key-tables across repeated
+/// JSON records with identical key sequences (zero hashing, zero probing).
+struct JsonTapeShape {
+    valid: bool
+    n: u64
+    dk_words: u64
+    dk_hdr_words: u64
+    tmpl_dk: u64
+    keys: [Val; 16]
+    hashes: [i64; 16]
+    key_lens: [u64; 16]
+    key_w0: [u64; 16]
+}
+
+fn json_shape_empty() -> JsonTapeShape {
+    JsonTapeShape {
+        valid: false,
+        n: 0,
+        dk_words: 0,
+        dk_hdr_words: 0,
+        tmpl_dk: 0,
+        keys: [NULL; 16],
+        hashes: [0i64; 16],
+        key_lens: [0u64; 16],
+        key_w0: [0u64; 16],
+    }
+}
+
+fn json_shape_release(w: World, mut t: Thread, mut sh: JsonTapeShape)
+    needs { Sys } {
+    if sh.tmpl_dk != 0 {
+        free_words(w, mut t, sh.tmpl_dk)
+        sh.tmpl_dk = 0
+    }
+    for i in 0..sh.n {
+        decref(w, mut t, sh.keys[i])
+        sh.keys[i] = NULL
+    }
+    sh.n = 0
+    sh.valid = false
+}
+
+@inline
+fn json_bs_word0(bs: [u8], off: u64, len: u64) -> u64 {
+    if len >= 8 { return std.bytes.load_u64_le(bs, off) }
+    let w0: u64 = 0
+    let sh: u64 = 0
+    for i in 0..len {
+        w0 |= bs[off + i].to_u64() << sh
+        sh += 8
+    }
+    w0
+}
+
+@inline
+fn json_bs_eq_str1(w: World, bs: [u8], off: u64, len: u64, k: u64) -> bool {
+    if str_len(w, k) != len || str_kind(w, k) != 1 { return false }
+    let kdata = k + STR_DATA
+    let i: u64 = 0
+    while i + 8 <= len {
+        if ld(w, kdata + (i >> 3)) != std.bytes.load_u64_le(bs, off + i) {
+            return false
+        }
+        i += 8
+    }
+    while i < len {
+        if wldb(w, kdata, i) != bs[off + i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Fast inline materializer for a tape value (handles primitives without
+/// allocating a `JsonTapeShape` on the stack).
+@inline
+fn json_tape_build_val_fast(w: World, mut t: Thread, bs: [u8], tape: [u64],
+    mut ti: u64) -> Val needs { Sys } {
+    let w0 = tape[ti]
+    let tag = w0 >> 60
+    if tag == JTAPE_IMM_INT || tag == JTAPE_IMM_FLT {
+        let v = Val { bits: tape[ti + 1] }
+        ti += 2
+        return v
+    }
+    if tag == JTAPE_STR {
+        ti += 1
+        return str_new_ascii_slice(w, mut t, bs,
+            (w0 >> 28) & 0xFFFF_FFFFu64, w0 & 0xFFF_FFFFu64)
+    }
+    if tag == JTAPE_TRUE { ti += 1; return TRUE }
+    if tag == JTAPE_FALSE { ti += 1; return FALSE }
+    if tag == JTAPE_NULL { ti += 1; return NONE }
+    let nested_sh = json_shape_empty()
+    defer json_shape_release(w, mut t, mut nested_sh)
+    json_tape_build(w, mut t, bs, tape, mut ti, mut nested_sh)
+}
+
+fn json_tape_build_obj(w: World, mut t: Thread, bs: [u8], tape: [u64],
+    count: u64, mut ti: u64, mut sh: JsonTapeShape) -> Val needs { Sys } {
+    if count == 0 { return dict_new(w, mut t) }
+
+    // Fast path: clone pre-built key-table shape when keys match in order.
+    if sh.valid && count == sh.n {
+        let d = alloc_words_raw(w, mut t, PRE_GC, DICT_WORDS)
+        let dk = alloc_words_raw(w, mut t, PRE_PLAIN, sh.dk_words)
+        let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+        m[d - PRE_GC_NEXT].store(0, .Relaxed)
+        m[d - PRE_GC_PREV].store(0, .Relaxed)
+        m[d + OB_REF].store(1, .Relaxed)
+        m[d + OB_SHARED].store(0, .Relaxed)
+        m[d + OB_TYPE].store(T_DICT, .Relaxed)
+        m[d + DICT_VERSION].store(0, .Relaxed)
+        let hdr_w = sh.dk_hdr_words
+        let tmpl = sh.tmpl_dk
+        for k in 0..hdr_w {
+            m[dk + k].store(m[tmpl + k].load(.Relaxed), .Relaxed)
+        }
+        let entries = dk + hdr_w
+        let need_gc = false
+        let matched: u64 = 0
+        for j in 0..count {
+            let kw = tape[ti]
+            let kstart = (kw >> 28) & 0xFFFF_FFFFu64
+            let klen = kw & 0xFFF_FFFFu64
+            let ok_k = klen == sh.key_lens[j] && (if klen <= 8 {
+                json_bs_word0(bs, kstart, klen) == sh.key_w0[j]
+            } else {
+                json_bs_eq_str1(w, bs, kstart, klen, sh.keys[j].bits)
+            })
+            if !ok_k { break }
+            ti += 1
+            let val = json_tape_build_val_fast(w, mut t, bs, tape, mut ti)
+            let e = entries + j * E_WORDS
+            let kv = sh.keys[j]
+            if !is_immortal(w, kv.bits) {
+                m[kv.bits + OB_REF].store(m[kv.bits + OB_REF].load(.Relaxed) + 1, .Relaxed)
+            }
+            m[e + E_HASH].store(sh.hashes[j].to_u64(), .Relaxed)
+            m[e + E_KEY].store(kv.bits, .Relaxed)
+            m[e + E_VALUE].store(val.bits, .Relaxed)
+            if !need_gc && val.is_ptr() && dict_val_needs_gc(w, val) { need_gc = true }
+            matched += 1
+        }
+        if matched == count {
+            m[d + DICT_KEYS].store(dk, .Relaxed)
+            m[d + DICT_USED].store(count, .Relaxed)
+            if need_gc { gc_track(w, d) }
+            return ptr(d)
+        }
+        // Shape mismatch mid-object: transfer parsed fields into normal dict.
+        m[d + DICT_KEYS].store(0, .Relaxed)
+        m[d + DICT_USED].store(0, .Relaxed)
+        for j in 0..matched {
+            let e = entries + j * E_WORDS
+            let kv = ldv(w, e + E_KEY)
+            let vv = ldv(w, e + E_VALUE)
+            let _ = dict_set_str_exact(w, mut t, d, kv, vv)
+            decref(w, mut t, kv)
+            decref(w, mut t, vv)
+        }
+        free_words(w, mut t, dk)
+        for _ in matched..count {
+            let kw = tape[ti]
+            ti += 1
+            let kstart = (kw >> 28) & 0xFFFF_FFFFu64
+            let klen = kw & 0xFFF_FFFFu64
+            let kv = str_new_ascii_slice(w, mut t, bs, kstart, klen)
+            let vv = json_tape_build_val_fast(w, mut t, bs, tape, mut ti)
+            let _ = dict_set_str_exact(w, mut t, d, kv, vv)
+            decref(w, mut t, kv)
+            decref(w, mut t, vv)
+        }
+        return ptr(d)
+    }
+
+    // First/general object: build dict and capture shape template if uniform (1..=16 keys).
+    let d = dict_new(w, mut t)
+    let record = !sh.valid && count <= 16
+    let rec_lens: [u64; 16] = [0u64; 16]
+    let rec_w0: [u64; 16] = [0u64; 16]
+    for j in 0..count {
+        let kw = tape[ti]
+        ti += 1
+        let kstart = (kw >> 28) & 0xFFFF_FFFFu64
+        let klen = kw & 0xFFF_FFFFu64
+        if record {
+            rec_lens[j] = klen
+            rec_w0[j] = if klen <= 8 { json_bs_word0(bs, kstart, klen) } else { 0 }
+        }
+        let kv = str_new_ascii_slice(w, mut t, bs, kstart, klen)
+        let vv = json_tape_build_val_fast(w, mut t, bs, tape, mut ti)
+        let _ = dict_set_str_exact(w, mut t, d.bits, kv, vv)
+        decref(w, mut t, kv)
+        decref(w, mut t, vv)
+    }
+    if record && dict_len(w, d.bits) == count {
+        let dk = ld(w, d.bits + DICT_KEYS)
+        if dk != 0 && ld(w, dk + DK_GENERAL) == 0 && ld(w, dk + DK_NENTRIES) == count {
+            let sz = ld(w, dk + DK_SIZE)
+            let hdr_w = DK_INDEX + (sz >> 1)
+            let usable_tot = dk_usable_for(sz)
+            let tot_w = hdr_w + usable_tot * E_WORDS
+            let tmpl = alloc_words_raw(w, mut t, PRE_PLAIN, hdr_w)
+            mem_copy(w, tmpl, dk, hdr_w)
+            let entries = dk + hdr_w
+            for j in 0..count {
+                let e = entries + j * E_WORDS
+                sh.keys[j] = newref(w, t, ldv(w, e + E_KEY))
+                sh.hashes[j] = ldi(w, e + E_HASH)
+                sh.key_lens[j] = rec_lens[j]
+                sh.key_w0[j] = rec_w0[j]
+            }
+            sh.n = count
+            sh.dk_words = tot_w
+            sh.dk_hdr_words = hdr_w
+            sh.tmpl_dk = tmpl
+            sh.valid = true
+        }
+    }
+    d
+}
+
+fn json_tape_build(w: World, mut t: Thread, bs: [u8], tape: [u64],
+    mut ti: u64, mut sh: JsonTapeShape) -> Val needs { Sys } {
+    let w0 = tape[ti]
+    ti += 1
+    let tag = w0 >> 60
+    match tag {
+        JTAPE_NULL => NONE,
+        JTAPE_TRUE => TRUE,
+        JTAPE_FALSE => FALSE,
+        JTAPE_IMM_INT | JTAPE_IMM_FLT => {
+            let v = Val { bits: tape[ti] }
+            ti += 1
+            v
+        },
+        JTAPE_STR => {
+            let start = (w0 >> 28) & 0xFFFF_FFFFu64
+            let slen = w0 & 0xFFF_FFFFu64
+            str_new_ascii_slice(w, mut t, bs, start, slen)
+        },
+        JTAPE_ARR => {
+            let count = w0 & 0x0FFF_FFFF_FFFF_FFFFu64
+            let lst = list_with_cap_untracked(w, mut t, count)
+            if count == 0 { return lst }
+            let lbuf = ld(w, lst.bits + LIST_BUF)
+            let arr_sh = json_shape_empty()
+            defer json_shape_release(w, mut t, mut arr_sh)
+            let need_gc = false
+            let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+            // Tight unrolled path for numeric arrays (floats/ints).
+            let i: u64 = 0
+            while i < count {
+                let ew = tape[ti]
+                let et = ew >> 60
+                if et == JTAPE_IMM_FLT || et == JTAPE_IMM_INT {
+                    m[lbuf + i].store(tape[ti + 1], .Relaxed)
+                    ti += 2
+                    i += 1
+                    continue
+                }
+                let v = json_tape_build(w, mut t, bs, tape, mut ti, mut arr_sh)
+                m[lbuf + i].store(v.bits, .Relaxed)
+                if !need_gc && list_val_needs_gc(w, v) { need_gc = true }
+                i += 1
+            }
+            m[lst.bits + LIST_LEN].store(count, .Relaxed)
+            if need_gc { gc_track(w, lst.bits) }
+            lst
+        },
+        JTAPE_OBJ => {
+            let count = w0 & 0x0FFF_FFFF_FFFF_FFFFu64
+            json_tape_build_obj(w, mut t, bs, tape, count, mut ti, mut sh)
+        },
+        _ => NONE,
+    }
+}
+
+/// Attempts the C11 NEON/SSE2 two-stage tape JSON fast path for strict ASCII
+/// JSON without custom hooks. Returns `(val, next_pos)` or `(NULL, 0)` on fallback.
+fn json_try_simd_scan(w: World, mut t: Thread, sc: u64, doc: Val, pos: u64)
+    -> (Val, u64) needs { Sys } {
+    if ld(w, G_THREADED) != 0 || ld(w, sc + JS_STRICT) == 0 { return (NULL, 0) }
+    if !is_exact(w, doc, T_STR) || !str_is_ascii(w, doc.bits) { return (NULL, 0) }
+    let n = str_len(w, doc.bits)
+    if pos >= n || n - pos < 16 { return (NULL, 0) }
+    let slen = n - pos
+    let bs = std.mem.replace(mut t.simd_bytes, std.bytes.Bytes.new())
+    bs.clear()
+    wbytes_out(w, doc.bits + STR_DATA, pos, slen, mut bs)
+    let tape = std.mem.replace(mut t.simd_u64, [])
+    let need = slen / 3 + 128
+    if tape.len() < need {
+        tape = Vec.filled(need, 0u64)
+    }
+    let end_out: [u64; 1] = [0u64]
+    let tlen = FcntlHost.json_parse_tape(bs.view_of(), 0, mut tape, mut end_out)
+    while tlen == -2 {
+        let ncap = tape.len() * 2
+        tape = Vec.filled(ncap, 0u64)
+        tlen = FcntlHost.json_parse_tape(bs.view_of(), 0, mut tape, mut end_out)
+    }
+    let out_val = NULL
+    if tlen > 0 {
+        let ti: u64 = 0
+        let top_sh = json_shape_empty()
+        defer json_shape_release(w, mut t, mut top_sh)
+        out_val = json_tape_build(w, mut t, bs.view_of(), tape, mut ti, mut top_sh)
+    }
+    t.simd_bytes = move bs
+    t.simd_u64 = move tape
+    if out_val.bits == 0 { return (NULL, 0) }
+    (out_val, pos + end_out[0])
+}
+
 // @slot T_JSON_SCANNER.tp_call
 pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
@@ -890,15 +1214,15 @@ pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let pf = ldv(w, slf.bits + JS_PARSE_FLOAT)
     let pi = ldv(w, slf.bits + JS_PARSE_INT)
     let pc = ldv(w, slf.bits + JS_PARSE_CONSTANT)
-    let pause_gc = ld(w, G_THREADED) == 0
+    let default_hooks = ld(w, G_THREADED) == 0
         && (oh.bits == 0 || oh.bits == NONE.bits)
         && (oph.bits == 0 || oph.bits == NONE.bits)
         && (pf.bits == 0 || pf.bits == NONE.bits || pf.bits == T_FLOAT)
         && (pi.bits == 0 || pi.bits == NONE.bits || pi.bits == T_INT)
-        && (pc.bits == 0 || pc.bits == NONE.bits)
-    if pause_gc { st(w, G_GC_PAUSED_DEPTH, ld(w, G_GC_PAUSED_DEPTH) + 1) }
+    let pause_gc = default_hooks && (pc.bits == 0 || pc.bits == NONE.bits)
+    if default_hooks { st(w, G_GC_PAUSED_DEPTH, ld(w, G_GC_PAUSED_DEPTH) + 1) }
     defer {
-        if pause_gc {
+        if default_hooks {
             let pd = ld(w, G_GC_PAUSED_DEPTH)
             if pd > 0 { st(w, G_GC_PAUSED_DEPTH, pd - 1) }
             if pd <= 1 && ld(w, G_GC_ENABLED) != 0 && ld(w, G_GC_COLLECTING) == 0 {
@@ -909,6 +1233,18 @@ pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             }
         }
     }
+    // Strict RFC 8259 SIMD tape path rejects NaN/Infinity (falling back to
+    // parse_constant below), so it is valid regardless of parse_constant.
+    if default_hooks {
+        let (fval, fpos) = json_try_simd_scan(w, mut t, slf.bits, doc, idx.to_u64())
+        if fval.bits != 0 {
+            let tup = tuple_alloc(w, mut t, 2)
+            tuple_put(w, tup, 0, fval)
+            tuple_put(w, tup, 1, int_from_u64(w, mut t, fpos))
+            return ptr(tup)
+        }
+    }
+    let _ = pause_gc
     let (val, next_pos) = json_scan_once(w, mut t, slf.bits, doc,
         idx.to_u64(), 0, mut top_hint)?
     errdefer decref(w, mut t, val)

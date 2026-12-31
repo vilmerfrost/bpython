@@ -188,6 +188,10 @@ pub fn enumerate_next(w: World, mut t: Thread, it: Val) -> Val
     if ld(w, G_THREADED) == 0 {
         let cached = ld(w, a + ENUM_RESULT)
         if cached != 0 && refcount(w, cached) == 1 {
+            // Bump refcount BEFORE decref of old items so a re-entrant __del__
+            // calling next() on this enumerate sees refcount == 2 and won't
+            // clobber the tuple we are returning.
+            let res = newref(w, t, ptr(cached))
             let old0 = tuple_get(w, cached, 0)
             let old1 = tuple_get(w, cached, 1)
             tuple_put(w, cached, 0, next_idx)
@@ -197,7 +201,7 @@ pub fn enumerate_next(w: World, mut t: Thread, it: Val) -> Val
             }
             decref(w, mut t, old0)
             decref(w, mut t, old1)
-            return newref(w, t, ptr(cached))
+            return res
         }
         let res = tuple_alloc(w, mut t, 2)
         tuple_put(w, res, 0, next_idx)
@@ -334,6 +338,9 @@ pub fn zip_next(w: World, mut t: Thread, it: Val) -> Val
     if ld(w, G_THREADED) == 0 {
         let cached = ld(w, a + ZIP_RESULT)
         if cached != 0 && refcount(w, cached) == 1 && tuple_len(w, cached) == n {
+            // Bump refcount BEFORE decref of old items to prevent re-entrant __del__
+            // from clobbering `cached`.
+            let res = newref(w, t, ptr(cached))
             let need_gc = false
             for i in 0..n {
                 let old = tuple_get(w, cached, i)
@@ -345,7 +352,7 @@ pub fn zip_next(w: World, mut t: Thread, it: Val) -> Val
                 decref(w, mut t, old)
             }
             if need_gc { gc_track(w, cached) }
-            return newref(w, t, ptr(cached))
+            return res
         }
         let res = tuple_from_owned(w, mut t, items)
         if cached == 0 && is_exact(w, res, T_TUPLE) && tuple_len(w, res.bits) == n {

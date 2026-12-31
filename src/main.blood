@@ -1307,12 +1307,20 @@ fn dir_has_site_hooks(dir: str) -> bool needs { Sys } {
 }
 
 /// Fast Pure-Blood `site` path when no `pyvenv.cfg`, `sitecustomize.py`,
-/// `usercustomize.py`, or site-packages `.pth` files exist. Returns `true`
-/// if site initialization completed without needing to execute `stdlib/site.py`.
+/// `usercustomize.py`, local `site.py` shadow, or site-packages `.pth` files
+/// exist. Returns `true` if site initialization completed without needing to
+/// execute `stdlib/site.py`.
 fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
-    has_pth: bool) -> bool needs { Sys } {
+    first_path: str, has_pth: bool) -> bool needs { Sys } {
     if has_pth || opts.mode == CLI_STDIN || opts.inspect || opts.env_inspect {
         return false
+    }
+    if !opts.isolated && !opts.safe_path {
+        let dir = if first_path.len() > 0 { first_path } else { "." }
+        if path_exists(path_join(dir, "site.py"))
+            || path_exists(path_join(dir, "site/__init__.py")) {
+            return false
+        }
     }
     if sys_pyvenv_home(invoked).len() > 0 { return false }
     let extra_dirs: Vec<str> = []
@@ -1686,7 +1694,7 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
         }
     }
     let before_site = sys_get(w, mut t, S_PATH)
-    if !opts.no_site && !fast_site_init(w, mut t, opts, invoked, has_pth) {
+    if !opts.no_site && !fast_site_init(w, mut t, opts, invoked, first_path, has_pth) {
         let _ = try {
             let sm = import_module(w, mut t, "site")?
             decref(w, mut t, sm)

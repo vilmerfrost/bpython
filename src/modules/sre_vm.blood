@@ -2089,6 +2089,17 @@ fn sre_try_pivot_u8_search(w: World, mut st: SreState, code: [u32], pat0: u64)
     0
 }
 
+/// Heuristic byte rarity for literal-prefix anchor selection: lower = rarer.
+pub fn sre_byte_rarity(b: u8) -> u8 {
+    if b == ' ' || b == 'e' || b == 't' || b == 'a' || b == 'o' || b == 'i'
+        || b == 'n' || b == 's' || b == 'r' || b == 'h' || b == 'l' || b == 'd' {
+        return 3u8
+    }
+    if b >= 'a' && b <= 'z' { return 2u8 }
+    if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { return 1u8 }
+    0u8
+}
+
 pub fn sre_match(w: World, mut t: Thread, mut st: SreState, code: [u32])
     -> i64 needs { Sys } fails { PyErr } {
     sre_match_inner(w, mut t, mut st, code, 0, true)?
@@ -2169,16 +2180,58 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
 
     if prefix_len > 1 {
         if prefix_len > end - ptr { return 0 }
+        if fast_u8 {
+            // Pick the rarest byte in the literal prefix (e.g. '=' in "id=")
+            // as the SIMD/SWAR anchor to minimize false hits.
+            let anchor: u64 = 0
+            let best_rank: u8 = 255u8
+            let valid_u8 = for k in 0..prefix_len {
+                let ch = code[prefix_pos + k]
+                if ch >= 256 { break false }
+                let rk = sre_byte_rarity(ch.to_u8())
+                if rk <= best_rank {
+                    best_rank = rk
+                    anchor = k
+                }
+            } else { true }
+            if !valid_u8 { return 0 }
+            let anchor_ch = code[prefix_pos + anchor]
+            let tail_rem = prefix_len - 1 - anchor
+            st.must_advance = false
+            while ptr + prefix_len <= end {
+                let hit = str_find_byte(w, inp.data, anchor_ch,
+                    ptr + anchor, end - tail_rem)
+                if hit < 0 { return 0 }
+                let cand = hit.to_u64() - anchor
+                let ok = for k in 0..prefix_len {
+                    if k != anchor && wldb(w, inp.data, cand + k).to_u32() != code[prefix_pos + k] {
+                        break false
+                    }
+                } else { true }
+                if ok {
+                    st.start = cand
+                    st.ptr = cand + prefix_skip
+                    if (flags & SRE_INFO_LITERAL) != 0 { return 1 }
+                    let tail_pat = pat + 2 * prefix_skip
+                    let fr = sre_try_fast_u8_match(w, mut st, code, tail_pat)
+                    let status = if fr >= 0 { fr } else {
+                        st.lastmark = -1
+                        st.lastindex = -1
+                        sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
+                    }
+                    if status != 0 { return status }
+                    st.lastmark = -1
+                    st.lastindex = -1
+                }
+                ptr = cand + 1
+            }
+            return 0
+        }
         let c0 = code[prefix_pos]
-        if fast_u8 && c0 >= 256 { return 0 }
         if fast_u16 && c0 >= 0x1_0000 { return 0 }
         st.must_advance = false
         while ptr < end {
-            if fast_u8 {
-                let hit = str_find_byte(w, inp.data, c0, ptr, end)
-                if hit < 0 { return 0 }
-                ptr = hit.to_u64() + 1
-            } else if fast_u16 {
+            if fast_u16 {
                 let hit = str_find_char(w, inp.base, c0, ptr, end)
                 if hit < 0 { return 0 }
                 ptr = hit.to_u64() + 1
@@ -2189,11 +2242,7 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
             if ptr >= end { return 0 }
             let i: u64 = 1
             loop {
-                let ch_now = if fast_u8 {
-                    wldb(w, inp.data, ptr).to_u32()
-                } else {
-                    sre_ch(w, inp, ptr)
-                }
+                let ch_now = sre_ch(w, inp, ptr)
                 if ch_now == code[prefix_pos + i] {
                     i += 1
                     if i != prefix_len {
@@ -2205,16 +2254,8 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
                     st.ptr = st.start + prefix_skip
                     if (flags & SRE_INFO_LITERAL) != 0 { return 1 }
                     let tail_pat = pat + 2 * prefix_skip
-                    let status = if fast_u8 {
-                        let fr = sre_try_fast_u8_match(w, mut st, code, tail_pat)
-                        if fr >= 0 { fr } else {
-                            st.lastmark = -1
-                            st.lastindex = -1
-                            sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
-                        }
-                    } else {
-                        sre_match_inner(w, mut t, mut st, code, tail_pat, false)?
-                    }
+                    let status = sre_match_inner(w, mut t, mut st, code,
+                        tail_pat, false)?
                     if status != 0 { return status }
                     ptr += 1
                     if ptr >= end { return 0 }
@@ -2269,6 +2310,16 @@ pub fn sre_search(w: World, mut t: Thread, mut st: SreState, code: [u32])
             ptr += 1
             st.lastmark = -1
             st.lastindex = -1
+        }
+    }
+
+    // Try SWAR pivot fast path for prefix-less multi-group patterns (e.g. (\w+)@(\w+)\.com).
+    // Note: never clear `st.must_advance` before fallback; pivot matches always have len >= 2.
+    if fast_u8 {
+        let pr = sre_try_pivot_u8_search(w, mut st, code, pat)
+        if pr >= 0 {
+            st.must_advance = false
+            return pr
         }
     }
 

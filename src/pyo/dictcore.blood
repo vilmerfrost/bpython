@@ -49,8 +49,12 @@ fn dk_entry(w: World, keys: u64, ix: u32) -> u64 {
 
 fn dk_new(w: World, mut t: Thread, size: u64) -> u64 needs { Sys } {
     let usable = dk_usable_for(size)
-    let n = DK_INDEX + (size >> 1) + usable * E_WORDS
-    let keys = alloc_words(w, mut t, PRE_PLAIN, n)
+    let hdr = DK_INDEX + (size >> 1)
+    let n = hdr + usable * E_WORDS
+    let keys = alloc_words_raw(w, mut t, PRE_PLAIN, n)
+    // Zero only the header and sparse index table; entries >= DK_NENTRIES
+    // are never read before being initialized.
+    mem_fill(w, keys, hdr, 0)
     st(w, keys + DK_SIZE, size)
     st(w, keys + DK_USABLE, usable)
     keys
@@ -81,11 +85,32 @@ pub fn dict_val_needs_gc(w: World, v: Val) -> bool {
     dict_val_needs_gc_depth(w, v, 0)
 }
 
-/// Assigns a globally unique nonzero version tag whenever a dict's keys
-/// layout or key set changes, so inline caches can validate both identity
-/// and layout with a single version compare.
+/// Lazily assigns a globally unique nonzero version tag to a dict when an
+/// inline cache or JIT begins watching it.
+@inline
+pub fn dict_ensure_version(w: World, d: u64) -> u64 {
+    let cur = ld(w, d + DICT_VERSION)
+    if cur != 0 { return cur }
+    let next = if ld(w, G_THREADED) == 0 {
+        let v = ld(w, G_DICT_VERSION) + 1
+        st(w, G_DICT_VERSION, v)
+        v
+    } else {
+        mem_add(w, G_DICT_VERSION, 1) + 1
+    }
+    if ld(w, G_THREADED) == 0 {
+        st(w, d + DICT_VERSION, next)
+        return next
+    }
+    if mem_cas(w, d + DICT_VERSION, 0, next) { next } else { ld(w, d + DICT_VERSION) }
+}
+
+/// Assigns a globally unique nonzero version tag whenever a watched dict's
+/// keys layout or key set changes. Unwatched user dicts (`DICT_VERSION == 0`)
+/// skip the global counter completely.
 @inline
 fn dict_bump_version(w: World, d: u64) {
+    if ld(w, d + DICT_VERSION) == 0 { return }
     let next = if ld(w, G_THREADED) == 0 {
         let v = ld(w, G_DICT_VERSION) + 1
         st(w, G_DICT_VERSION, v)
@@ -215,29 +240,67 @@ pub fn dict_find_str(w: World, d: u64, key: u64, hash: i64) -> u64 {
     }
 }
 
-/// Finds a key while caller holds `obj_lock(d)` (`lk`). Releases the
-/// lock across `__eq__` (and leaves it released on `PyErr`) and re-locks
-/// afterward, restarting if the table changed. Returns `(entry, lk)`.
-fn dict_find_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
-    lk0: bool) -> (u64, bool) needs { Sys } fails { PyErr } {
+/// Finds a key by identity or, for exact strs, by content, returning
+/// `(entry, insert_slot)` in a single probe pass.
+fn dict_find_str_slot(w: World, keys: u64, key: u64, hash: i64) -> (u64, u64) {
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let entries = keys + DK_INDEX + (size >> 1)
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    let first_dummy: u64 = 0
+    let have_dummy = false
+    loop {
+        let ix = ld32(w, keys + DK_INDEX, i)
+        if ix == IX_EMPTY {
+            return (0, if have_dummy { first_dummy } else { i })
+        }
+        if ix == IX_DUMMY {
+            if !have_dummy { first_dummy = i; have_dummy = true }
+        } else {
+            let e = entries + (ix.to_u64() - 2) * E_WORDS
+            let k = ld(w, e + E_KEY)
+            if k == key { return (e, i) }
+            let kv = Val { bits: k }
+            if ldi(w, e + E_HASH) == hash && kv.is_ptr()
+                && obj_type(w, k) == T_STR && str_eq(w, k, key) {
+                return (e, i)
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// Finds a key while caller holds `obj_lock(d)` (`lk`), returning
+/// `(entry, insert_slot, lk)` in a single probe pass so inserts never probe twice.
+fn dict_find_slot_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    lk0: bool) -> (u64, u64, bool) needs { Sys } fails { PyErr } {
     let lk = lk0
     loop {
         let keys = ld(w, d + DICT_KEYS)
-        if keys == 0 { return (0, lk) }
+        if keys == 0 { return (0, 0, lk) }
         if ld(w, keys + DK_GENERAL) == 0 && is_exact(w, key, T_STR) {
-            return (dict_find_str(w, d, key.bits, hash), lk)
+            let (e, sl) = dict_find_str_slot(w, keys, key.bits, hash)
+            return (e, sl, lk)
         }
         let mask = ld(w, keys + DK_SIZE) - 1
         let perturb = hash.to_u64()
         let i = perturb & mask
+        let first_dummy: u64 = 0
+        let have_dummy = false
         let restart = false
         loop {
             let ix = ld32(w, keys + DK_INDEX, i)
-            if ix == IX_EMPTY { return (0, lk) }
-            if ix != IX_DUMMY {
+            if ix == IX_EMPTY {
+                return (0, if have_dummy { first_dummy } else { i }, lk)
+            }
+            if ix == IX_DUMMY {
+                if !have_dummy { first_dummy = i; have_dummy = true }
+            } else {
                 let e = dk_entry(w, keys, ix)
                 let k = ldv(w, e + E_KEY)
-                if k.bits == key.bits { return (e, lk) }
+                if k.bits == key.bits { return (e, i, lk) }
                 if ldi(w, e + E_HASH) == hash {
                     incref(w, t, k)
                     obj_unlock(w, mut t, d, lk)
@@ -254,14 +317,23 @@ fn dict_find_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
                         restart = true
                         break
                     }
-                    if same { return (e, lk) }
+                    if same { return (e, i, lk) }
                 }
             }
             perturb = perturb >> 5
             i = probe_next(i, perturb, mask)
         }
-        if !restart { return (0, lk) }
+        if !restart { return (0, 0, lk) }
     }
+}
+
+/// Finds a key while caller holds `obj_lock(d)` (`lk`). Releases the
+/// lock across `__eq__` (and leaves it released on `PyErr`) and re-locks
+/// afterward, restarting if the table changed. Returns `(entry, lk)`.
+fn dict_find_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    lk0: bool) -> (u64, bool) needs { Sys } fails { PyErr } {
+    let (e, _, lk) = dict_find_slot_held(w, mut t, d, key, hash, lk0)?
+    (e, lk)
 }
 
 /// Finds a key of any type. Returns the entry address, or 0. `__eq__` may
@@ -332,16 +404,19 @@ fn dict_resize(w: World, mut t: Thread, d: u64, want: u64) needs { Sys } {
     dict_bump_version(w, d)
 }
 
-/// Appends an entry for a key known to be absent. Takes its own
-/// references to the key and the value.
-fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
-    value: Val) needs { Sys } {
+/// Appends an entry at a known free/dummy `slot` (or resizes first when full).
+fn dict_append_at(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    value: Val, slot0: u64, has_slot: bool) needs { Sys } {
     let keys = ld(w, d + DICT_KEYS)
+    let slot = slot0
     if keys == 0 || ld(w, keys + DK_USABLE) == 0 {
         let used = ld(w, d + DICT_USED)
-        let want = if used >= 50_000 { used * 2 } else { used * 3 }
+        let want = if used >= 50_000 { used * 4 } else { used * 3 }
         dict_resize(w, mut t, d, want)
         keys = ld(w, d + DICT_KEYS)
+        slot = dk_empty_slot(w, keys, hash)
+    } else if !has_slot {
+        slot = dk_empty_slot(w, keys, hash)
     }
     if !is_exact(w, key, T_STR) { st(w, keys + DK_GENERAL, 1) }
     let n = ld(w, keys + DK_NENTRIES)
@@ -351,12 +426,18 @@ fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     sti(w, e + E_HASH, hash)
     stv(w, e + E_KEY, key)
     stv(w, e + E_VALUE, value)
-    let slot = dk_empty_slot(w, keys, hash)
     st32(w, keys + DK_INDEX, slot, (n + 2).to_u32())
     st(w, keys + DK_NENTRIES, n + 1)
     st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - 1)
     st(w, d + DICT_USED, ld(w, d + DICT_USED) + 1)
     dict_bump_version(w, d)
+}
+
+/// Appends an entry for a key known to be absent. Takes its own
+/// references to the key and the value.
+fn dict_append(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
+    value: Val) needs { Sys } {
+    dict_append_at(w, mut t, d, key, hash, value, 0, false)
 }
 
 /// Replaces an entry's value and returns the old owned value.
@@ -414,14 +495,111 @@ pub fn dict_contains(w: World, mut t: Thread, d: u64, key: Val) -> bool
     e != 0
 }
 
+/// Lock-free single-threaded fast lookup for an immediate int key.
+/// Returns the owned value, or NULL on miss or if a hash-colliding non-int
+/// key requires full `__eq__`.
+pub fn dict_get_imm_int(w: World, t: Thread, d: u64, key: Val) -> Val {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return NULL }
+    let hash = hash_imm(key.int())
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let entries = keys + DK_INDEX + (size >> 1)
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    loop {
+        let ix = ld32(w, keys + DK_INDEX, i)
+        if ix == IX_EMPTY { return NULL }
+        if ix != IX_DUMMY {
+            let e = entries + (ix.to_u64() - 2) * E_WORDS
+            let k = ldv(w, e + E_KEY)
+            if k.bits == key.bits {
+                return newref(w, t, ldv(w, e + E_VALUE))
+            }
+            if ldi(w, e + E_HASH) == hash && !k.is_int() {
+                return NULL
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// Lock-free single-threaded single-probe store for an immediate int key.
+/// Steals ownership of `value` on success and returns `true`; returns `false`
+/// (leaving `value` intact) only if a hash-colliding non-int key needs `__eq__`.
+pub fn dict_set_imm_int_steal(w: World, mut t: Thread, d: u64, key: Val,
+    value: Val) -> bool needs { Sys } {
+    let hash = hash_imm(key.int())
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 {
+        dict_resize(w, mut t, d, DK_MIN_SIZE)
+        keys = ld(w, d + DICT_KEYS)
+        st(w, keys + DK_GENERAL, 1)
+    }
+    let size = ld(w, keys + DK_SIZE)
+    let mask = size - 1
+    let entries = keys + DK_INDEX + (size >> 1)
+    let perturb = hash.to_u64()
+    let i = perturb & mask
+    let ins_slot: u64 = 0
+    let have_dummy = false
+    loop {
+        let ix = ld32(w, keys + DK_INDEX, i)
+        if ix == IX_EMPTY {
+            if !have_dummy { ins_slot = i }
+            break
+        }
+        if ix == IX_DUMMY {
+            if !have_dummy { ins_slot = i; have_dummy = true }
+        } else {
+            let e = entries + (ix.to_u64() - 2) * E_WORDS
+            let k = ldv(w, e + E_KEY)
+            if k.bits == key.bits {
+                let old = ldv(w, e + E_VALUE)
+                stv(w, e + E_VALUE, value)
+                if value.is_ptr() { dict_maybe_track_val(w, d, value) }
+                decref(w, mut t, old)
+                return true
+            }
+            if ldi(w, e + E_HASH) == hash && !k.is_int() {
+                return false
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+    if ld(w, keys + DK_USABLE) == 0 {
+        let used = ld(w, d + DICT_USED)
+        let want = if used >= 50_000 { used * 4 } else { used * 3 }
+        dict_resize(w, mut t, d, want)
+        keys = ld(w, d + DICT_KEYS)
+        entries = dk_entries(w, keys)
+        ins_slot = dk_empty_slot(w, keys, hash)
+    }
+    st(w, keys + DK_GENERAL, 1)
+    let n = ld(w, keys + DK_NENTRIES)
+    let e = entries + n * E_WORDS
+    sti(w, e + E_HASH, hash)
+    stv(w, e + E_KEY, key)
+    stv(w, e + E_VALUE, value)
+    st32(w, keys + DK_INDEX, ins_slot, (n + 2).to_u32())
+    st(w, keys + DK_NENTRIES, n + 1)
+    st(w, keys + DK_USABLE, ld(w, keys + DK_USABLE) - 1)
+    st(w, d + DICT_USED, ld(w, d + DICT_USED) + 1)
+    if ld(w, d + DICT_VERSION) != 0 { dict_bump_version(w, d) }
+    if value.is_ptr() { dict_maybe_track_val(w, d, value) }
+    true
+}
+
 pub fn dict_set_hashed(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     value: Val) needs { Sys } fails { PyErr } {
     let lk = obj_lock(w, mut t, d)
-    let (e, lk2) = dict_find_held(w, mut t, d, key, hash, lk)?
+    let (e, slot, lk2) = dict_find_slot_held(w, mut t, d, key, hash, lk)?
     let old = if e != 0 {
         entry_swap(w, t, e, value)
     } else {
-        dict_append(w, mut t, d, key, hash, value)
+        dict_append_at(w, mut t, d, key, hash, value, slot, ld(w, d + DICT_KEYS) != 0)
         NULL
     }
     dict_maybe_track(w, d, key, value)
@@ -558,11 +736,13 @@ pub fn dict_set_str(w: World, mut t: Thread, d: u64, key: Val, value: Val)
     needs { Sys } {
     let hash = str_hash(w, key.bits)
     let lk = obj_lock(w, mut t, d)
-    let e = dict_find_str(w, d, key.bits, hash)
+    let keys = ld(w, d + DICT_KEYS)
+    let (e, slot) = if keys == 0 { (0u64, 0u64) }
+        else { dict_find_str_slot(w, keys, key.bits, hash) }
     let old = if e != 0 {
         entry_swap(w, t, e, value)
     } else {
-        dict_append(w, mut t, d, key, hash, value)
+        dict_append_at(w, mut t, d, key, hash, value, slot, keys != 0)
         NULL
     }
     dict_maybe_track(w, d, key, value)
@@ -582,11 +762,12 @@ pub fn dict_set_str_exact(w: World, mut t: Thread, d: u64, key: Val,
         obj_unlock(w, mut t, d, lk)
         return false
     }
-    let e = if keys == 0 { 0 } else { dict_find_str(w, d, key.bits, hash) }
+    let (e, slot) = if keys == 0 { (0u64, 0u64) }
+        else { dict_find_str_slot(w, keys, key.bits, hash) }
     let old = if e != 0 {
         entry_swap(w, t, e, value)
     } else {
-        dict_append(w, mut t, d, key, hash, value)
+        dict_append_at(w, mut t, d, key, hash, value, slot, keys != 0)
         NULL
     }
     dict_maybe_track(w, d, key, value)
@@ -648,7 +829,7 @@ pub fn dict_set_str_steal(w: World, mut t: Thread, d: u64, key: Val,
         let usable = ld(w, keys + DK_USABLE)
         if usable == 0 {
             let used = ld(w, d + DICT_USED)
-            let want = if used >= 50_000 { used * 2 } else { used * 3 }
+            let want = if used >= 50_000 { used * 4 } else { used * 3 }
             dict_resize(w, mut t, d, want)
             keys = ld(w, d + DICT_KEYS)
             empty_slot = dk_empty_slot(w, keys, hash)
@@ -808,10 +989,39 @@ pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
     dict_bump_version(w, d)
     obj_unlock(w, mut t, d, lk)
     let base = dk_entries(w, keys)
-    for j in 0..ld(w, keys + DK_NENTRIES) {
-        let e = base + j * E_WORDS
-        decref(w, mut t, ldv(w, e + E_KEY))
-        decref(w, mut t, ldv(w, e + E_VALUE))
+    let n = ld(w, keys + DK_NENTRIES)
+    if ld(w, G_THREADED) == 0 {
+        let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+        for j in 0..n {
+            let e = base + j * E_WORDS
+            let kb = m[e + E_KEY].load(.Relaxed)
+            if kb == 0 { continue }
+            let vb = m[e + E_VALUE].load(.Relaxed)
+            let kv = Val { bits: kb }
+            if kv.is_ptr() {
+                let r = m[kb + OB_REF].load(.Relaxed)
+                if r > 1 && r < IMMORTAL_REF {
+                    m[kb + OB_REF].store(r - 1, .Relaxed)
+                } else if r == 1 {
+                    decref(w, mut t, kv)
+                }
+            }
+            let vv = Val { bits: vb }
+            if vv.is_ptr() {
+                let r = m[vb + OB_REF].load(.Relaxed)
+                if r > 1 && r < IMMORTAL_REF {
+                    m[vb + OB_REF].store(r - 1, .Relaxed)
+                } else if r == 1 {
+                    decref(w, mut t, vv)
+                }
+            }
+        }
+    } else {
+        for j in 0..n {
+            let e = base + j * E_WORDS
+            decref(w, mut t, ldv(w, e + E_KEY))
+            decref(w, mut t, ldv(w, e + E_VALUE))
+        }
     }
     free_words(w, mut t, keys)
 }

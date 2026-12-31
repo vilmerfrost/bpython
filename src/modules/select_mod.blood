@@ -1178,15 +1178,51 @@ pub fn kev_richcmp(w: World, mut t: Thread, a: Val, b: Val, op: u64) -> Val
     if !is_exact(w, b, T_SELECT_KEVENT) { return NOTIMPL }
     let la = a.bits
     let lb = b.bits
-    let eq = ld(w, la + KEV_IDENT) == ld(w, lb + KEV_IDENT)
-        && ldi(w, la + KEV_FILTER) == ldi(w, lb + KEV_FILTER)
-        && ld(w, la + KEV_FLAGS) == ld(w, lb + KEV_FLAGS)
-        && ld(w, la + KEV_FFLAGS) == ld(w, lb + KEV_FFLAGS)
-        && ldi(w, la + KEV_DATA) == ldi(w, lb + KEV_DATA)
-        && ld(w, la + KEV_UDATA) == ld(w, lb + KEV_UDATA)
-    if op == CMP_EQ { return bool_val(eq) }
-    if op == CMP_NE { return bool_val(!eq) }
-    NOTIMPL
+    let cmp: i64 = 0
+    let a_id = ld(w, la + KEV_IDENT)
+    let b_id = ld(w, lb + KEV_IDENT)
+    if a_id != b_id {
+        cmp = if a_id < b_id { -1 } else { 1 }
+    } else {
+        let a_fi = ldi(w, la + KEV_FILTER)
+        let b_fi = ldi(w, lb + KEV_FILTER)
+        if a_fi != b_fi {
+            cmp = if a_fi < b_fi { -1 } else { 1 }
+        } else {
+            let a_fl = ld(w, la + KEV_FLAGS)
+            let b_fl = ld(w, lb + KEV_FLAGS)
+            if a_fl != b_fl {
+                cmp = if a_fl < b_fl { -1 } else { 1 }
+            } else {
+                let a_ff = ld(w, la + KEV_FFLAGS)
+                let b_ff = ld(w, lb + KEV_FFLAGS)
+                if a_ff != b_ff {
+                    cmp = if a_ff < b_ff { -1 } else { 1 }
+                } else {
+                    let a_da = ldi(w, la + KEV_DATA)
+                    let b_da = ldi(w, lb + KEV_DATA)
+                    if a_da != b_da {
+                        cmp = if a_da < b_da { -1 } else { 1 }
+                    } else {
+                        let a_ud = ld(w, la + KEV_UDATA)
+                        let b_ud = ld(w, lb + KEV_UDATA)
+                        if a_ud != b_ud {
+                            cmp = if a_ud < b_ud { -1 } else { 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match op {
+        CMP_LT => bool_val(cmp < 0),
+        CMP_LE => bool_val(cmp <= 0),
+        CMP_EQ => bool_val(cmp == 0),
+        CMP_NE => bool_val(cmp != 0),
+        CMP_GT => bool_val(cmp > 0),
+        CMP_GE => bool_val(cmp >= 0),
+        _ => NOTIMPL,
+    }
 }
 
 // @getter T_SELECT_KEVENT.ident

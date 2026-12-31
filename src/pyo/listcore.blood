@@ -119,6 +119,29 @@ pub fn list_new_untracked(w: World, mut t: Thread) -> Val needs { Sys } {
     ptr(a)
 }
 
+/// Pre-allocated exact `list` without GC tracking (caller tracks if needed).
+pub fn list_with_cap_untracked(w: World, mut t: Thread, cap: u64) -> Val
+    needs { Sys } {
+    let a = alloc_words_raw(w, mut t, PRE_GC, LIST_WORDS)
+    st(w, a - PRE_GC_NEXT, 0)
+    st(w, a - PRE_GC_PREV, 0)
+    st(w, a + OB_REF, 1)
+    st(w, a + OB_SHARED, 0)
+    st(w, a + OB_TYPE, T_LIST)
+    st(w, a + LIST_LEN, 0)
+    if cap == 0 {
+        st(w, a + LIST_CAP, 0)
+        st(w, a + LIST_BUF, 0)
+    } else if cap <= LIST_INLINE_CAP {
+        st(w, a + LIST_CAP, LIST_INLINE_CAP)
+        st(w, a + LIST_BUF, a + LIST_INLINE)
+    } else {
+        st(w, a + LIST_CAP, cap)
+        st(w, a + LIST_BUF, alloc_words_raw(w, mut t, PRE_PLAIN, cap))
+    }
+    ptr(a)
+}
+
 /// Appends an owned reference.
 pub fn list_push(w: World, mut t: Thread, l: u64, v: Val) needs { Sys } {
     if ld(w, G_THREADED) == 0 {
@@ -246,7 +269,26 @@ pub fn list_clear(w: World, mut t: Thread, l: u64) needs { Sys } {
         return
     }
     obj_unlock(w, mut t, l, lk)
-    for i in 0..n { decref(w, mut t, ldv(w, buf + i)) }
+    if ld(w, G_THREADED) == 0 {
+        let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+        for i in 0..n {
+            let b = m[buf + i].load(.Relaxed)
+            let v = Val { bits: b }
+            if !v.is_ptr() { continue }
+            let r = m[b + OB_REF].load(.Relaxed)
+            if r > 1 && r < IMMORTAL_REF {
+                m[b + OB_REF].store(r - 1, .Relaxed)
+            } else if r == 1 {
+                if m[b + OB_TYPE].load(.Relaxed) == T_STR {
+                    free_words(w, mut t, b)
+                } else {
+                    decref(w, mut t, v)
+                }
+            }
+        }
+    } else {
+        for i in 0..n { decref(w, mut t, ldv(w, buf + i)) }
+    }
     free_words(w, mut t, buf)
 }
 

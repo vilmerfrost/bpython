@@ -690,26 +690,30 @@ fn import_sys_hooks_modified(w: World, mut t: Thread) -> bool needs { Sys } {
 
 /// Bootstraps importlib while preserving any custom `meta_path`, `path_hooks`,
 /// or `path_importer_cache` already placed into `sys.__dict__` directly (e.g.
-/// `vars(sys)['meta_path'] = [F]`).
+/// `vars(sys)['meta_path'] = [F]` or `vars(sys)['meta_path'].append(F)`).
 pub fn importlib_bootstrap_preserving_user_hooks(w: World, mut t: Thread)
     needs { Sys } {
     if ld_acq(w, G_IMPORTLIB_READY) != 0 { return }
     if ld_acq(w, G_IMP_BOOT_OWNER) == t.tid { return }
     let sd = ld(w, G_SYS_DICT)
     let saved_mp = NULL
-    let mp_changed = false
+    let mp_mode: u8 = 0 // 0=unchanged, 1=replaced, 2=mutated in place
     let saved_ph = NULL
-    let ph_changed = false
+    let ph_mode: u8 = 0
     let saved_pic = NULL
-    let pic_changed = false
+    let pic_mode: u8 = 0
     if sd != 0 {
         let init_mp = ld(w, G_SYS_INIT_META_PATH)
         let mp = dict_get_str(w, t, sd, nm(w, S_META_PATH))
-        if init_mp != 0 && (mp.bits != init_mp
-            || (is_exact(w, mp, T_LIST) && list_len(w, mp.bits) > 0)) {
-            mp_changed = true
+        if init_mp != 0 && mp.bits != init_mp {
+            mp_mode = 1
             saved_mp = mp
-            // Restore a fresh empty list for _install to populate cleanly.
+            let fresh = list_new(w, mut t)
+            dict_set_str(w, mut t, sd, nm(w, S_META_PATH), fresh)
+            decref(w, mut t, fresh)
+        } else if init_mp != 0 && is_exact(w, mp, T_LIST) && list_len(w, mp.bits) > 0 {
+            mp_mode = 2
+            saved_mp = mp
             let fresh = list_new(w, mut t)
             dict_set_str(w, mut t, sd, nm(w, S_META_PATH), fresh)
             decref(w, mut t, fresh)
@@ -718,9 +722,14 @@ pub fn importlib_bootstrap_preserving_user_hooks(w: World, mut t: Thread)
         }
         let init_ph = ld(w, G_SYS_INIT_PATH_HOOKS)
         let ph = dict_get_str(w, t, sd, nm(w, S_PATH_HOOKS))
-        if init_ph != 0 && (ph.bits != init_ph
-            || (is_exact(w, ph, T_LIST) && list_len(w, ph.bits) > 0)) {
-            ph_changed = true
+        if init_ph != 0 && ph.bits != init_ph {
+            ph_mode = 1
+            saved_ph = ph
+            let fresh = list_new(w, mut t)
+            dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), fresh)
+            decref(w, mut t, fresh)
+        } else if init_ph != 0 && is_exact(w, ph, T_LIST) && list_len(w, ph.bits) > 0 {
+            ph_mode = 2
             saved_ph = ph
             let fresh = list_new(w, mut t)
             dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), fresh)
@@ -731,9 +740,14 @@ pub fn importlib_bootstrap_preserving_user_hooks(w: World, mut t: Thread)
         let init_pic = ld(w, G_SYS_INIT_PIC)
         let pic_k = str_new(w, mut t, "path_importer_cache")
         let pic = dict_get_str(w, t, sd, pic_k)
-        if init_pic != 0 && (pic.bits != init_pic
-            || (is_exact(w, pic, T_DICT) && dict_len(w, pic.bits) > 0)) {
-            pic_changed = true
+        if init_pic != 0 && pic.bits != init_pic {
+            pic_mode = 1
+            saved_pic = pic
+            let fresh = dict_new(w, mut t)
+            dict_set_str(w, mut t, sd, pic_k, fresh)
+            decref(w, mut t, fresh)
+        } else if init_pic != 0 && is_exact(w, pic, T_DICT) && dict_len(w, pic.bits) > 0 {
+            pic_mode = 2
             saved_pic = pic
             let fresh = dict_new(w, mut t)
             dict_set_str(w, mut t, sd, pic_k, fresh)
@@ -745,29 +759,86 @@ pub fn importlib_bootstrap_preserving_user_hooks(w: World, mut t: Thread)
     }
     importlib_ensure_bootstrapped(w, mut t)
     if sd != 0 {
-        if mp_changed {
+        if mp_mode == 1 {
             if saved_mp.bits == 0 {
                 let _ = dict_del_str(w, mut t, sd, nm(w, S_META_PATH))
             } else {
                 dict_set_str(w, mut t, sd, nm(w, S_META_PATH), saved_mp)
             }
             decref(w, mut t, saved_mp)
+        } else if mp_mode == 2 {
+            // User mutated the original sys.meta_path list in place before bootstrap;
+            // prepend the standard finders so built-in/frozen/path imports still work.
+            let boot_mp = dict_get_str(w, t, sd, nm(w, S_META_PATH))
+            if is_exact(w, boot_mp, T_LIST) {
+                let bn = list_len(w, boot_mp.bits)
+                let std_items: Vec<Val> = Vec.with_capacity(bn)
+                for i in 0..bn {
+                    std_items.push(newref(w, t, list_get(w, boot_mp.bits, i)))
+                }
+                list_splice(w, mut t, saved_mp.bits, 0, 0, std_items)
+            }
+            decref(w, mut t, boot_mp)
+            dict_set_str(w, mut t, sd, nm(w, S_META_PATH), saved_mp)
+            decref(w, mut t, saved_mp)
         }
-        if ph_changed {
+        if ph_mode == 1 {
             if saved_ph.bits == 0 {
                 let _ = dict_del_str(w, mut t, sd, nm(w, S_PATH_HOOKS))
             } else {
                 dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), saved_ph)
             }
             decref(w, mut t, saved_ph)
+        } else if ph_mode == 2 {
+            let boot_ph = dict_get_str(w, t, sd, nm(w, S_PATH_HOOKS))
+            if is_exact(w, boot_ph, T_LIST) {
+                let bn = list_len(w, boot_ph.bits)
+                let std_items: Vec<Val> = Vec.with_capacity(bn)
+                for i in 0..bn {
+                    std_items.push(newref(w, t, list_get(w, boot_ph.bits, i)))
+                }
+                list_splice(w, mut t, saved_ph.bits, 0, 0, std_items)
+            }
+            decref(w, mut t, boot_ph)
+            dict_set_str(w, mut t, sd, nm(w, S_PATH_HOOKS), saved_ph)
+            decref(w, mut t, saved_ph)
         }
-        if pic_changed {
+        if pic_mode == 1 {
             let pic_k = str_new(w, mut t, "path_importer_cache")
             if saved_pic.bits == 0 {
                 let _ = dict_del_str(w, mut t, sd, pic_k)
             } else {
                 dict_set_str(w, mut t, sd, pic_k, saved_pic)
             }
+            decref(w, mut t, pic_k)
+            decref(w, mut t, saved_pic)
+        } else if pic_mode == 2 {
+            let pic_k = str_new(w, mut t, "path_importer_cache")
+            let boot_pic = dict_get_str(w, t, sd, pic_k)
+            if is_exact(w, boot_pic, T_DICT) {
+                let bkeys = ld(w, boot_pic.bits + DICT_KEYS)
+                if bkeys != 0 {
+                    let bbase = dk_entries(w, bkeys)
+                    let bn = ld(w, bkeys + DK_NENTRIES)
+                    for i in 0..bn {
+                        let e = bbase + i * E_WORDS
+                        let ek = ldv(w, e + E_KEY)
+                        let ev = ldv(w, e + E_VALUE)
+                        if ek.bits != 0 && ev.bits != 0 {
+                            let has = try { dict_contains(w, mut t, saved_pic.bits, ek)? } catch {
+                                PyErr { .. } => { err_clear(w, mut t); true }
+                            }
+                            if !has {
+                                let _ = try { dict_set(w, mut t, saved_pic.bits, ek, ev)?; true } catch {
+                                    PyErr { .. } => { err_clear(w, mut t); false }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            decref(w, mut t, boot_pic)
+            dict_set_str(w, mut t, sd, pic_k, saved_pic)
             decref(w, mut t, pic_k)
             decref(w, mut t, saved_pic)
         }

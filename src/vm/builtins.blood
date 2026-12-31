@@ -814,7 +814,9 @@ pub fn site_helper_new(w: World, mut t: Thread, kind: u64) -> Val
 
 fn site_helper_real(w: World, mut t: Thread, kind: u64) -> Val
     needs { Sys } fails { PyErr } {
-    let site_m = import_module(w, mut t, "site")?
+    let site_m = try { import_module(w, mut t, "site")? } catch {
+        PyErr { .. } => { err_clear(w, mut t); return NONE }
+    }
     defer decref(w, mut t, site_m)
     let fn_name = if kind == SHK_HELP {
         "sethelper"
@@ -825,7 +827,9 @@ fn site_helper_real(w: World, mut t: Thread, kind: u64) -> Val
     }
     let fn_k = str_new(w, mut t, fn_name)
     defer decref(w, mut t, fn_k)
-    let fn_v = obj_getattr(w, mut t, site_m, fn_k)?
+    let fn_v = try { obj_getattr(w, mut t, site_m, fn_k)? } catch {
+        PyErr { .. } => { err_clear(w, mut t); return NONE }
+    }
     defer decref(w, mut t, fn_v)
     let r = call0(w, mut t, fn_v)?
     decref(w, mut t, r)
@@ -858,6 +862,9 @@ pub fn site_helper_repr(w: World, mut t: Thread, slf: Val) -> Val
     if kind == SHK_EXIT {
         return str_new(w, mut t, "Use exit() or Ctrl-D (i.e. EOF) to exit")
     }
+    if kind == SHK_LICENSE {
+        return str_new(w, mut t, "Type license() to see the full license text")
+    }
     if kind == SHK_CREDITS {
         return str_new(w, mut t,
             "    Thanks to CWI, CNRI, BeOpen, Zope Corporation, the Python Software\n    Foundation, and a cast of thousands for supporting Python\n    development.  See www.python.org for more information.")
@@ -869,7 +876,7 @@ pub fn site_helper_repr(w: World, mut t: Thread, slf: Val) -> Val
     }
     let real = site_helper_real(w, mut t, kind)?
     defer decref(w, mut t, real)
-    if real.bits == slf.bits {
+    if real.bits == slf.bits || real.bits == NONE.bits {
         return str_new(w, mut t, "Type license() to see the full license text")
     }
     obj_repr(w, mut t, real)?
@@ -880,9 +887,11 @@ pub fn site_helper_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     let kind = ld(w, slf.bits + SH_KIND)
     if kind == SHK_QUIT || kind == SHK_EXIT {
-        no_kwargs(w, mut t, args, if kind == SHK_QUIT { "quit" } else { "exit" })?
-        check_args(w, mut t, args, if kind == SHK_QUIT { "quit" } else { "exit" }, 0, 1)?
-        let code = if args.n == 1 { arg(w, args, 0) } else { NONE }
+        let fname = if kind == SHK_QUIT { "quit" } else { "exit" }
+        let names: [u64; 1] = [S_CODE]
+        let out: [Val; 1] = [NULL]
+        unpack_args(w, mut t, args, fname, names, 0, 1, 0, mut out)?
+        let code = if out[0].bits != 0 { out[0] } else { NONE }
         let stdin_v = sys_get(w, mut t, S_STDIN)
         if stdin_v.bits != 0 && stdin_v.bits != NONE.bits {
             let _ = try {
@@ -892,8 +901,7 @@ pub fn site_helper_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             } catch { PyErr { .. } => { err_clear(w, mut t); false } }
         }
         decref(w, mut t, stdin_v)
-        let tup = tuple1(w, mut t, newref(w, t, code))
-        let exc = exc_new(w, mut t, T_SYSTEM_EXIT, tup)
+        let exc = call1(w, mut t, ptr(T_SYSTEM_EXIT), code)?
         fail raise_obj(w, mut t, exc)
     }
     if kind == SHK_HELP {

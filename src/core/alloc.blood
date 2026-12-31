@@ -282,6 +282,7 @@ pub fn alloc_flush_thread(w: World, mut t: Thread) needs { Sys } {
     spin_unlock(w, G_GLOBAL_FREE_LOCK)
 }
 
+@inline
 fn take_block(w: World, mut t: Thread, c: u64) -> u64 needs { Sys } {
     let have = t.free[c].len()
     if have != 0 {
@@ -313,6 +314,7 @@ pub fn alloc_words(w: World, mut t: Thread, pre: u64, n: u64) -> u64
 
 /// As `alloc_words`, but zeros only the prefix words and leaves the `n`
 /// object words uninitialized for a caller that initializes them directly.
+@inline
 pub fn alloc_words_raw(w: World, mut t: Thread, pre: u64, n: u64) -> u64
     needs { Sys } {
     let total = pre + n
