@@ -395,13 +395,15 @@ Originally created by Jeff Garzik as
 
 Regenerate and verify tables under `src/gen/` and `src/ffi/frozen_stdlib.c`
 after adding a native function, static type, static name, or updating frozen
-stdlib modules:
+stdlib modules (`tools/gen_frozen.py --check` runs after
+`blood build --release` because it requires the built `./bpython` binary):
 
 ```sh
 python3.12 tools/gen.py                   # rewrite src/gen/
 python3.12 tools/gen.py --check           # fail if src/gen/ is stale
+blood build --release -o bpython          # build ./bpython before frozen check
 python3.12 tools/gen_frozen.py            # rebuild SHA-256 verified frozen stdlib (315 modules)
-python3.12 tools/gen_frozen.py --check    # fail if frozen_stdlib.c drifted
+python3.12 tools/gen_frozen.py --check    # fail if frozen_stdlib.c drifted (uses ./bpython)
 blood check && blood lint && blood test   # check, lint, and unit-test
 ```
 

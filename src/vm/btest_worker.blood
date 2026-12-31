@@ -9,11 +9,13 @@ namespace bpython
 
 const BTEST_WORKER_SRC: str = r#"
 import builtins
+import copyreg
 import gc
 import io
 import json
 import linecache
 import os
+import re
 import sys
 import time
 import traceback
@@ -45,10 +47,12 @@ _b_type = type
 _b_len = len
 _b_isinstance = isinstance
 _b_getattr = getattr
+_b_setattr = setattr
 _b_callable = callable
 _b_str = str
 _b_id = id
 _b_func_type = types.FunctionType
+_b_method_type = types.MethodType
 _b_classmethod = classmethod
 _b_staticmethod = staticmethod
 _b_dict_pop = dict.pop
@@ -58,6 +62,12 @@ _b_type_setattr = type.__setattr__
 _b_type_delattr = type.__delattr__
 _b_sys_modules = sys.modules
 _b_builtins = builtins
+_b_copyreg = copyreg
+_b_re = re
+_b_re_cache = _b_getattr(re, "_cache", None)
+_b_re_cache2 = _b_getattr(re, "_cache2", None)
+_b_re_compile_template = _b_getattr(re, "_compile_template", None)
+_b_re_compile_template_clear = _b_getattr(_b_re_compile_template, "cache_clear", None)
 _b_sys = sys
 _b_os = os
 _b_warnings = warnings
@@ -96,6 +106,7 @@ _boot_mod_dicts = {}
 _boot_mod_items = {}
 _boot_class_snaps = []
 _boot_func_snaps = []
+_boot_copyreg_snaps = []
 _boot_linecache_snap = {}
 _boot_linecache_items = ()
 _boot_json_enc_snap = {}
@@ -122,6 +133,14 @@ class _BtestResult(unittest.TestResult):
             "name": test.id(),
             "traceback": self._exc_info_to_string(err, test),
         })
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.failure_items.append({
+                "name": subtest.id(),
+                "traceback": self._exc_info_to_string(err, test),
+            })
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
@@ -183,7 +202,7 @@ def _restore_class_attrs(cls, saved, saved_items):
 def _restore_boot_objects():
     for cls, saved, saved_items in _boot_class_snaps:
         _restore_class_attrs(cls, saved, saved_items)
-    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items in _boot_func_snaps:
+    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items, orig_fd, orig_fd_items in _boot_func_snaps:
         if fn.__code__ is not orig_code:
             fn.__code__ = orig_code
         if fn.__defaults__ is not orig_defaults:
@@ -197,6 +216,28 @@ def _restore_boot_objects():
                 fn.__kwdefaults__ = _b_dict(orig_kw)
             else:
                 _restore_mod_dict(cur_kw, orig_kw, orig_kw_items)
+        cur_fd = fn.__dict__
+        if _b_len(cur_fd) != _b_len(orig_fd) or _b_len(orig_fd) != 0:
+            _restore_mod_dict(cur_fd, orig_fd, orig_fd_items)
+    for tname, tbl, tsnap, titems in _boot_copyreg_snaps:
+        if _b_getattr(_b_copyreg, tname, _b_SENTINEL) is not tbl:
+            _b_setattr(_b_copyreg, tname, tbl)
+        _restore_mod_dict(tbl, tsnap, titems)
+    if _b_re_cache is not None:
+        if _b_getattr(_b_re, "_cache", _b_SENTINEL) is not _b_re_cache:
+            _b_re._cache = _b_re_cache
+        if _b_isinstance(_b_re_cache, _b_dict) and _b_len(_b_re_cache) != 0:
+            _b_dict_clear(_b_re_cache)
+    if _b_re_cache2 is not None:
+        if _b_getattr(_b_re, "_cache2", _b_SENTINEL) is not _b_re_cache2:
+            _b_re._cache2 = _b_re_cache2
+        if _b_isinstance(_b_re_cache2, _b_dict) and _b_len(_b_re_cache2) != 0:
+            _b_dict_clear(_b_re_cache2)
+    if _b_callable(_b_re_compile_template_clear):
+        try:
+            _b_re_compile_template_clear()
+        except _b_Exception:
+            pass
     if _b_getattr(_b_unittest, "defaultTestLoader", _b_SENTINEL) is not _b_default_test_loader:
         _b_unittest.defaultTestLoader = _b_default_test_loader
     if _b_getattr(_b_unittest, "TestLoader", _b_SENTINEL) is not _b_test_loader_cls:
@@ -336,6 +377,33 @@ def _run_pytest_callable(fn, name, failures):
         return 0, 0, 1, 0
 
 
+def _hook_takes_arg(hook):
+    bound = 0
+    fn = hook
+    if _b_isinstance(fn, _b_method_type):
+        fn = fn.__func__
+        bound = 1
+    elif not _b_isinstance(fn, _b_func_type):
+        call_attr = _b_getattr(fn, "__call__", None)
+        if _b_isinstance(call_attr, _b_method_type):
+            fn = call_attr.__func__
+            bound = 1
+        elif _b_isinstance(call_attr, _b_func_type):
+            fn = call_attr
+    code = _b_getattr(fn, "__code__", None)
+    if code is None:
+        return True
+    if code.co_flags & 4:
+        return True
+    return code.co_argcount > bound
+
+
+def _call_xunit_hook(hook, arg):
+    if _hook_takes_arg(hook):
+        return hook(arg)
+    return hook()
+
+
 def _run_pytest_module(mod, mod_name):
     passed = 0
     failed = 0
@@ -356,100 +424,122 @@ def _run_pytest_module(mod, mod_name):
             if getattr(obj, "__module__", None) == mod_name:
                 funcs.append((attr_name, obj))
 
-    if tc_classes:
-        loader = _active_test_loader()
-        suite = _b_test_suite_cls()
-        for cls in tc_classes:
-            suite.addTests(loader.loadTestsFromTestCase(cls))
-        res = _BtestResult()
-        suite.run(res)
-        f_cnt = len(res.failures) + len(res.unexpectedSuccesses)
-        e_cnt = len(res.errors)
-        s_cnt = len(res.skipped)
-        p_cnt = res.testsRun - f_cnt - e_cnt - s_cnt
-        if p_cnt < 0:
-            p_cnt = 0
-        passed += p_cnt
-        failed += f_cnt
-        errors += e_cnt
-        skipped += s_cnt
-        failures.extend(res.failure_items)
-
-    setup_fn = getattr(mod, "setup_function", None)
-    teardown_fn = getattr(mod, "teardown_function", None)
-    for fn_name, fn in funcs:
-        full_name = f"{mod_name}.{fn_name}"
+    setup_mod = getattr(mod, "setup_module", None)
+    teardown_mod = getattr(mod, "teardown_module", None)
+    if callable(setup_mod):
         try:
-            if callable(setup_fn):
-                setup_fn(fn)
-            p, f, e, s = _run_pytest_callable(fn, full_name, failures)
-            passed += p
-            failed += f
-            errors += e
-            skipped += s
+            _call_xunit_hook(setup_mod, mod)
         except BaseException:
             errors += 1
-            failures.append({"name": full_name, "traceback": traceback.format_exc()})
-        finally:
-            if callable(teardown_fn):
-                try:
-                    teardown_fn(fn)
-                except BaseException:
-                    errors += 1
-                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
+            failures.append({"name": f"{mod_name}.setup_module", "traceback": _safe_format_exc()})
+            return passed, failed, errors, skipped, failures
 
-    for cls_name, cls in plain_classes:
-        setup_cls = getattr(cls, "setup_class", None)
-        teardown_cls = getattr(cls, "teardown_class", None)
-        if callable(setup_cls):
+    try:
+        if tc_classes:
+            loader = _active_test_loader()
+            suite = _b_test_suite_cls()
+            for cls in tc_classes:
+                suite.addTests(loader.loadTestsFromTestCase(cls))
+            res = _BtestResult()
+            suite.run(res)
+            f_cnt = len(res.failures) + len(res.unexpectedSuccesses)
+            e_cnt = len(res.errors)
+            s_cnt = len(res.skipped)
+            p_cnt = res.testsRun - f_cnt - e_cnt - s_cnt
+            if p_cnt < 0:
+                p_cnt = 0
+            passed += p_cnt
+            failed += f_cnt
+            errors += e_cnt
+            skipped += s_cnt
+            failures.extend(res.failure_items)
+
+        setup_fn = getattr(mod, "setup_function", None)
+        teardown_fn = getattr(mod, "teardown_function", None)
+        for fn_name, fn in funcs:
+            full_name = f"{mod_name}.{fn_name}"
+            sf_ok = False
             try:
-                setup_cls()
+                if callable(setup_fn):
+                    _call_xunit_hook(setup_fn, fn)
+                sf_ok = True
+                p, f, e, s = _run_pytest_callable(fn, full_name, failures)
+                passed += p
+                failed += f
+                errors += e
+                skipped += s
             except BaseException:
                 errors += 1
-                failures.append({"name": f"{mod_name}.{cls_name}", "traceback": traceback.format_exc()})
-                continue
-        try:
-            for meth_name in dir(cls):
-                if not meth_name.startswith("test_"):
-                    continue
-                raw_attr = getattr(cls, meth_name, None)
-                if not callable(raw_attr):
-                    continue
-                full_name = f"{mod_name}.{cls_name}.{meth_name}"
+                failures.append({"name": full_name, "traceback": _safe_format_exc()})
+            finally:
+                if sf_ok and callable(teardown_fn):
+                    try:
+                        _call_xunit_hook(teardown_fn, fn)
+                    except BaseException:
+                        errors += 1
+                        failures.append({"name": full_name, "traceback": _safe_format_exc()})
+
+        for cls_name, cls in plain_classes:
+            setup_cls = getattr(cls, "setup_class", None)
+            teardown_cls = getattr(cls, "teardown_class", None)
+            if callable(setup_cls):
                 try:
-                    inst = cls()
+                    _call_xunit_hook(setup_cls, cls)
                 except BaseException:
                     errors += 1
-                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
+                    failures.append({"name": f"{mod_name}.{cls_name}", "traceback": _safe_format_exc()})
                     continue
-                sm = getattr(inst, "setup_method", None)
-                tm = getattr(inst, "teardown_method", None)
-                bound = getattr(inst, meth_name)
-                try:
-                    if callable(sm):
-                        sm(bound)
-                    p, f, e, s = _run_pytest_callable(bound, full_name, failures)
-                    passed += p
-                    failed += f
-                    errors += e
-                    skipped += s
-                except BaseException:
-                    errors += 1
-                    failures.append({"name": full_name, "traceback": traceback.format_exc()})
-                finally:
-                    if callable(tm):
-                        try:
-                            tm(bound)
-                        except BaseException:
-                            errors += 1
-                            failures.append({"name": full_name, "traceback": traceback.format_exc()})
-        finally:
-            if callable(teardown_cls):
-                try:
-                    teardown_cls()
-                except BaseException:
-                    errors += 1
-                    failures.append({"name": f"{mod_name}.{cls_name}", "traceback": traceback.format_exc()})
+            try:
+                for meth_name in dir(cls):
+                    if not meth_name.startswith("test_"):
+                        continue
+                    raw_attr = getattr(cls, meth_name, None)
+                    if not callable(raw_attr):
+                        continue
+                    full_name = f"{mod_name}.{cls_name}.{meth_name}"
+                    try:
+                        inst = cls()
+                    except BaseException:
+                        errors += 1
+                        failures.append({"name": full_name, "traceback": _safe_format_exc()})
+                        continue
+                    sm = getattr(inst, "setup_method", None)
+                    tm = getattr(inst, "teardown_method", None)
+                    bound = getattr(inst, meth_name)
+                    sm_ok = False
+                    try:
+                        if callable(sm):
+                            _call_xunit_hook(sm, bound)
+                        sm_ok = True
+                        p, f, e, s = _run_pytest_callable(bound, full_name, failures)
+                        passed += p
+                        failed += f
+                        errors += e
+                        skipped += s
+                    except BaseException:
+                        errors += 1
+                        failures.append({"name": full_name, "traceback": _safe_format_exc()})
+                    finally:
+                        if sm_ok and callable(tm):
+                            try:
+                                _call_xunit_hook(tm, bound)
+                            except BaseException:
+                                errors += 1
+                                failures.append({"name": full_name, "traceback": _safe_format_exc()})
+            finally:
+                if callable(teardown_cls):
+                    try:
+                        _call_xunit_hook(teardown_cls, cls)
+                    except BaseException:
+                        errors += 1
+                        failures.append({"name": f"{mod_name}.{cls_name}", "traceback": _safe_format_exc()})
+    finally:
+        if callable(teardown_mod):
+            try:
+                _call_xunit_hook(teardown_mod, mod)
+            except BaseException:
+                errors += 1
+                failures.append({"name": f"{mod_name}.teardown_module", "traceback": _safe_format_exc()})
 
     return passed, failed, errors, skipped, failures
 
@@ -458,6 +548,7 @@ def _init_boot_snapshot():
     global _boot_linecache_items, _boot_json_enc_items, _boot_json_dec_items
     _boot_class_snaps.clear()
     _boot_func_snaps.clear()
+    _boot_copyreg_snaps.clear()
     seen_funcs = _b_set()
     for cls in (_b_test_loader_cls, _b_test_case_cls, _b_base_test_suite_cls,
                 _b_test_suite_cls, _b_test_result_cls, _b_test_runner_cls,
@@ -474,7 +565,15 @@ def _init_boot_snapshot():
                     kw = fn.__kwdefaults__
                     kw_snap = _b_dict(kw) if _b_isinstance(kw, _b_dict) else None
                     kw_items = _b_tuple(kw_snap.items()) if kw_snap is not None else None
-                    _boot_func_snaps.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items))
+                    fd = fn.__dict__
+                    fd_snap = _b_dict(fd) if _b_isinstance(fd, _b_dict) else {}
+                    fd_items = _b_tuple(fd_snap.items())
+                    _boot_func_snaps.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items, fd_snap, fd_items))
+    for tname in ("dispatch_table", "_extension_registry", "_inverted_registry", "_extension_cache"):
+        tbl = _b_getattr(_b_copyreg, tname, None)
+        if _b_isinstance(tbl, _b_dict):
+            tsnap = _b_dict(tbl)
+            _boot_copyreg_snaps.append((tname, tbl, tsnap, _b_tuple(tsnap.items())))
     _b_dict_clear(_boot_linecache_snap)
     _b_dict_update(_boot_linecache_snap, _b_linecache_cache)
     _boot_linecache_items = _b_tuple(_boot_linecache_snap.items())
@@ -652,41 +751,43 @@ def _handle_request(req, seq):
         mod = None
         try:
             _cleanup_modules(mod_name, pre_modules, extra_mod_dicts)
-            _restore_boot_objects()
             _b_sys.stdout = cap_out
             _b_sys.stderr = cap_err
-            if filepath:
-                _safe_linecache_pop(filepath)
+            try:
+                if _b_os.getcwd() != orig_cwd:
+                    _b_os.chdir(orig_cwd)
+            except _b_OSError:
+                pass
+            _b_sys.path[:] = orig_path
+            _b_sys.meta_path[:] = orig_meta_path
+            _b_sys.path_hooks[:] = orig_path_hooks
+            _restore_importer_cache(orig_pic)
+            _b_sys.argv[:] = orig_argv
+            _b_sys.warnoptions[:] = orig_warnoptions
+            xo = _b_sys._xoptions
+            if _b_isinstance(xo, _b_dict) and (_b_len(xo) != _b_len(orig_xoptions) or (_b_len(orig_xoptions) and xo != orig_xoptions)):
+                _b_dict_clear(xo)
+                if orig_xoptions:
+                    _b_dict_update(xo, orig_xoptions)
+            if _b_sys.getrecursionlimit() != orig_reclimit:
+                _b_sys.setrecursionlimit(orig_reclimit)
+            _b_warnings.filters[:] = orig_filters
+            if orig_oncereg is not None and _b_isinstance(_b_warnings_onceregistry, _b_dict):
+                if _b_len(_b_warnings_onceregistry) != _b_len(orig_oncereg) or (_b_len(orig_oncereg) and _b_warnings_onceregistry != orig_oncereg):
+                    _b_dict_clear(_b_warnings_onceregistry)
+                    if orig_oncereg:
+                        _b_dict_update(_b_warnings_onceregistry, orig_oncereg)
+            _restore_env(orig_env)
             if (seq & 7) == 0:
                 _collect()
+            _b_sys.stdout = cap_out
+            _b_sys.stderr = cap_err
+            _restore_boot_objects()
+            if filepath:
+                _safe_linecache_pop(filepath)
         finally:
             _b_sys.stdout = _proto_err
             _b_sys.stderr = _proto_err
-        try:
-            if _b_os.getcwd() != orig_cwd:
-                _b_os.chdir(orig_cwd)
-        except _b_OSError:
-            pass
-        _b_sys.path[:] = orig_path
-        _b_sys.meta_path[:] = orig_meta_path
-        _b_sys.path_hooks[:] = orig_path_hooks
-        _restore_importer_cache(orig_pic)
-        _b_sys.argv[:] = orig_argv
-        _b_sys.warnoptions[:] = orig_warnoptions
-        xo = _b_sys._xoptions
-        if _b_isinstance(xo, _b_dict) and (_b_len(xo) != _b_len(orig_xoptions) or (_b_len(orig_xoptions) and xo != orig_xoptions)):
-            _b_dict_clear(xo)
-            if orig_xoptions:
-                _b_dict_update(xo, orig_xoptions)
-        if _b_sys.getrecursionlimit() != orig_reclimit:
-            _b_sys.setrecursionlimit(orig_reclimit)
-        _b_warnings.filters[:] = orig_filters
-        if orig_oncereg is not None and _b_isinstance(_b_warnings_onceregistry, _b_dict):
-            if _b_len(_b_warnings_onceregistry) != _b_len(orig_oncereg) or (_b_len(orig_oncereg) and _b_warnings_onceregistry != orig_oncereg):
-                _b_dict_clear(_b_warnings_onceregistry)
-                if orig_oncereg:
-                    _b_dict_update(_b_warnings_onceregistry, orig_oncereg)
-        _restore_env(orig_env)
 
     duration_ms = round((_perf_counter() - t0) * 1000.0, 3)
     ok = (failed == 0 and errors == 0)
@@ -704,6 +805,59 @@ def _handle_request(req, seq):
     }
 
 
+def _error_response(req_id, name, msg):
+    return {
+        "id": req_id,
+        "ok": False,
+        "error": msg,
+        "passed": 0,
+        "failed": 0,
+        "errors": 1,
+        "skipped": 0,
+        "duration_ms": 0.0,
+        "stdout": "",
+        "stderr": "",
+        "failures": [{
+            "name": name,
+            "traceback": msg if msg.endswith("\n") else msg + "\n",
+        }],
+    }
+
+
+def _validate_request(req):
+    if "mode" in req:
+        mode = req["mode"]
+        if not _b_isinstance(mode, _b_str):
+            return f"TypeError: 'mode' must be a string, got {_b_type(mode).__name__}"
+        if mode not in ("unittest", "pytest", "exec"):
+            return f"ValueError: unknown mode {mode!r}, expected unittest, pytest or exec"
+    else:
+        mode = "unittest"
+    if "tests" in req:
+        tests = req["tests"]
+        if (mode != "unittest" or not _b_isinstance(tests, _b_list)
+                or not all(_b_isinstance(s, _b_str) and s for s in tests)):
+            return "ValueError: 'tests' must be a list of unittest names in unittest mode"
+    if "file" not in req or req["file"] is None:
+        return "ValueError: missing 'file' in worker request"
+    filepath = req["file"]
+    if not _b_isinstance(filepath, _b_str):
+        return f"TypeError: 'file' must be a string, got {_b_type(filepath).__name__}"
+    if not filepath:
+        return "ValueError: missing 'file' in worker request"
+    if "repo" in req and req["repo"] is not None and not _b_isinstance(req["repo"], _b_str):
+        return f"TypeError: 'repo' must be a string, got {_b_type(req['repo']).__name__}"
+    if "cwd" in req and req["cwd"] is not None and not _b_isinstance(req["cwd"], _b_str):
+        return f"TypeError: 'cwd' must be a string, got {_b_type(req['cwd']).__name__}"
+    if "sys_path" in req and req["sys_path"] is not None:
+        sp = req["sys_path"]
+        if not _b_isinstance(sp, _b_list) or not all(_b_isinstance(p, _b_str) for p in sp):
+            return "TypeError: 'sys_path' must be a list of strings"
+    if "env" in req and req["env"] is not None and not _b_isinstance(req["env"], _b_dict):
+        return f"TypeError: 'env' must be an object, got {_b_type(req['env']).__name__}"
+    return None
+
+
 def _worker_main():
     seq = 0
     for raw_line in _proto_in:
@@ -714,95 +868,85 @@ def _worker_main():
         try:
             req = _json_loads(line)
         except _b_Exception:
-            resp = {
-                "id": None,
-                "ok": False,
-                "passed": 0,
-                "failed": 0,
-                "errors": 1,
-                "skipped": 0,
-                "duration_ms": 0.0,
-                "stdout": "",
-                "stderr": "",
-                "failures": [{
-                    "name": "<protocol>",
-                    "traceback": _safe_format_exc(),
-                }],
-            }
+            resp = _error_response(None, "<protocol>", _safe_format_exc())
             _proto_out.write(_json_dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
         if not _b_isinstance(req, _b_dict):
-            resp = {
-                "id": None,
-                "ok": False,
-                "passed": 0,
-                "failed": 0,
-                "errors": 1,
-                "skipped": 0,
-                "duration_ms": 0.0,
-                "stdout": "",
-                "stderr": "",
-                "failures": [{
-                    "name": "<protocol>",
-                    "traceback": "ValueError: request must be a JSON object\n",
-                }],
-            }
+            resp = _error_response(None, "<protocol>", "ValueError: request must be a JSON object")
             _proto_out.write(_json_dumps(resp) + "\n")
             _proto_out.flush()
             continue
 
-        cmd = req.get("cmd")
-        if cmd == "quit":
-            for _rmod in _b_list(_runner_cache.values()):
-                _sd = _b_getattr(_rmod, "shutdown", None)
-                if _b_callable(_sd):
-                    try:
-                        _sd()
-                    except _b_BaseException:
-                        pass
-            break
-        if cmd == "ping":
-            _proto_out.write(_json_dumps({"id": req.get("id", seq), "ok": True, "pong": True, "runner_hook": True}) + "\n")
-            _proto_out.flush()
-            continue
+        req_id = req.get("id", seq)
+        try:
+            if "cmd" in req and req["cmd"] is not None:
+                cmd = req["cmd"]
+                if not _b_isinstance(cmd, _b_str):
+                    resp = _error_response(req_id, "<request>", f"TypeError: 'cmd' must be a string, got {_b_type(cmd).__name__}")
+                    _proto_out.write(_json_dumps(resp) + "\n")
+                    _proto_out.flush()
+                    continue
+                if cmd == "quit":
+                    for _rmod in _b_list(_runner_cache.values()):
+                        _sd = _b_getattr(_rmod, "shutdown", None)
+                        if _b_callable(_sd):
+                            try:
+                                _sd()
+                            except _b_BaseException:
+                                pass
+                    break
+                if cmd == "ping":
+                    _proto_out.write(_json_dumps({"id": req_id, "ok": True, "pong": True, "runner_hook": True}) + "\n")
+                    _proto_out.flush()
+                    continue
+                resp = _error_response(req_id, "<request>", f"ValueError: unknown cmd {cmd!r}")
+                _proto_out.write(_json_dumps(resp) + "\n")
+                _proto_out.flush()
+                continue
 
-        runner_name = req.get("runner")
-        if _b_isinstance(runner_name, _b_str) and runner_name:
-            try:
-                rmod = _runner_cache.get(runner_name)
-                if rmod is None:
+            if "runner" in req and req["runner"] is not None:
+                runner_name = req["runner"]
+                if not _b_isinstance(runner_name, _b_str):
+                    resp = _error_response(req_id, "<request>", f"TypeError: 'runner' must be a string, got {_b_type(runner_name).__name__}")
+                    _proto_out.write(_json_dumps(resp) + "\n")
+                    _proto_out.flush()
+                    continue
+                if runner_name:
                     rpath = req.get("runner_path")
-                    if _b_isinstance(rpath, _b_str) and rpath and rpath not in _b_sys.path:
-                        _b_sys.path.insert(0, rpath)
-                    rmod = __import__(runner_name, fromlist=["handle_request"])
-                    _runner_cache[runner_name] = rmod
-                resp = rmod.handle_request(req, seq)
-            except _b_BaseException:
-                resp = {
-                    "id": req.get("id", seq),
-                    "ok": False,
-                    "passed": 0,
-                    "failed": 0,
-                    "errors": 1,
-                    "skipped": 0,
-                    "duration_ms": 0.0,
-                    "stdout": "",
-                    "stderr": "",
-                    "failures": [{
-                        "name": "<runner>",
-                        "traceback": _safe_format_exc(),
-                    }],
-                }
-            finally:
-                _b_sys.stdout = _proto_err
-                _b_sys.stderr = _proto_err
-            _proto_out.write(_json_dumps(resp) + "\n")
-            _proto_out.flush()
-            continue
+                    if rpath is not None and not _b_isinstance(rpath, _b_str):
+                        resp = _error_response(req_id, "<request>", f"TypeError: 'runner_path' must be a string, got {_b_type(rpath).__name__}")
+                        _proto_out.write(_json_dumps(resp) + "\n")
+                        _proto_out.flush()
+                        continue
+                    try:
+                        rmod = _runner_cache.get(runner_name)
+                        if rmod is None:
+                            if rpath and rpath not in _b_sys.path:
+                                _b_sys.path.insert(0, rpath)
+                            rmod = __import__(runner_name, fromlist=["handle_request"])
+                            _runner_cache[runner_name] = rmod
+                        resp = rmod.handle_request(req, seq)
+                    except _b_BaseException:
+                        resp = _error_response(req_id, "<runner>", _safe_format_exc())
+                    finally:
+                        _b_sys.stdout = _proto_err
+                        _b_sys.stderr = _proto_err
+                    _proto_out.write(_json_dumps(resp) + "\n")
+                    _proto_out.flush()
+                    continue
 
-        resp = _handle_request(req, seq)
+            err_msg = _validate_request(req)
+            if err_msg is not None:
+                resp = _error_response(req_id, "<request>", err_msg)
+            else:
+                resp = _handle_request(req, seq)
+        except _b_Exception:
+            _b_sys.stdout = _proto_err
+            _b_sys.stderr = _proto_err
+            resp = _error_response(req_id, "<request>", _safe_format_exc())
+
         _proto_out.write(_json_dumps(resp) + "\n")
         _proto_out.flush()
 

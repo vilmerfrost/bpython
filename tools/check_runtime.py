@@ -416,6 +416,143 @@ class Runtime(unittest.TestCase):
         for idx in (6, 9):
             self.assertTrue(qa_rows[idx]["ok"], qa_rows[idx])
 
+        # Q4 regressions: copyreg/re/fn.__dict__/sys.path __del__ isolation,
+        # pytest xunit hooks, unittest subTest failure details, and malformed
+        # request field type resilience.
+        mut_reg = self.root / "mut_reg.py"
+        mut_reg.write_text(
+            "import copyreg, re, sys, unittest\n"
+            "copyreg.pickle(range, lambda r: (range, (0,)))\n"
+            "copyreg.add_extension('qa_mod', 'qa_sym', 241)\n"
+            "re._cache[(str, 'qa_poison', 0)] = 'POISON'\n"
+            "unittest.TestLoader.loadTestsFromModule.leaked_attr = 123\n"
+            "class EvilPath(str):\n"
+            "    def __del__(self):\n"
+            "        unittest.defaultTestLoader.testMethodPrefix = 'evil_'\n"
+            "sys.path.append(EvilPath('/tmp'))\n"
+        )
+        check_pickle = self.root / "test_pickle_iso.py"
+        check_pickle.write_text(
+            "import pickle, unittest\n"
+            "class P(unittest.TestCase):\n"
+            "    def test_range_not_poisoned(self):\n"
+            "        self.assertEqual(pickle.loads(pickle.dumps(range(5))), range(0))\n"
+        )
+        check_reg_probe = self.root / "reg_probe.py"
+        check_reg_probe.write_text(
+            "import copyreg, re, unittest\n"
+            "print(range in copyreg.dispatch_table,"
+            " ('qa_mod', 'qa_sym') in copyreg._extension_registry,"
+            " (str, 'qa_poison', 0) in re._cache,"
+            " hasattr(unittest.TestLoader.loadTestsFromModule, 'leaked_attr'),"
+            " unittest.defaultTestLoader.testMethodPrefix)\n"
+        )
+        setup_mod_fail = self.root / "test_setup_mod_fail.py"
+        setup_mod_fail.write_text(
+            "def setup_module(module):\n"
+            "    raise AssertionError('MUST_FAIL')\n"
+            "def test_a():\n"
+            "    print('SHOULD_NOT_RUN')\n"
+        )
+        teardown_mod_fail = self.root / "test_teardown_mod_fail.py"
+        teardown_mod_fail.write_text(
+            "def teardown_module(module):\n"
+            "    raise AssertionError('TEARDOWN_FAIL')\n"
+            "def test_a():\n"
+            "    pass\n"
+        )
+        xunit_hooks_ok = self.root / "test_xunit_hooks_ok.py"
+        xunit_hooks_ok.write_text(
+            "events = []\n"
+            "def setup_module():\n"
+            "    events.append('sm')\n"
+            "def teardown_module():\n"
+            "    events.append('tm')\n"
+            "    assert events == ['sm', 'sf', 'f', 'tf', 'sc', 'smeth', 'm', 'tmeth', 'tc', 'tm'], events\n"
+            "def setup_function():\n"
+            "    events.append('sf')\n"
+            "def teardown_function():\n"
+            "    events.append('tf')\n"
+            "def test_fn():\n"
+            "    events.append('f')\n"
+            "class TestPlain:\n"
+            "    def setup_class(cls):\n"
+            "        events.append('sc')\n"
+            "    def teardown_class(cls):\n"
+            "        events.append('tc')\n"
+            "    def setup_method(self):\n"
+            "        events.append('smeth')\n"
+            "    def teardown_method(self):\n"
+            "        events.append('tmeth')\n"
+            "    def test_m(self):\n"
+            "        events.append('m')\n"
+        )
+        subtest_fail = self.root / "test_subtest_fail.py"
+        subtest_fail.write_text(
+            "import unittest\n"
+            "class S(unittest.TestCase):\n"
+            "    def test_sub(self):\n"
+            "        with self.subTest(i=0):\n"
+            "            self.assertEqual(1, 1)\n"
+            "        with self.subTest(i=1):\n"
+            "            self.fail('SUBFAIL')\n"
+        )
+        q4_reqs = [
+            {"mode": "exec", "file": str(mut_reg)},
+            {"mode": "unittest", "file": str(check_pickle)},
+            {"mode": "pytest", "file": str(check_pickle)},
+            {"mode": "exec", "file": str(check_reg_probe)},
+            {"mode": "pytest", "file": str(setup_mod_fail)},
+            {"mode": "pytest", "file": str(teardown_mod_fail)},
+            {"mode": "pytest", "file": str(xunit_hooks_ok)},
+            {"mode": "unittest", "file": str(subtest_fail)},
+            {"mode": "pytest", "file": str(subtest_fail)},
+            {"file": 5},
+            {"mode": 5, "file": str(subtest_fail)},
+            {"cmd": 5},
+            {"env": 5, "file": str(subtest_fail)},
+            {"id": 2, "cmd": "ping"},
+        ]
+        q4_data = "".join(json.dumps(r) + "\n" for r in q4_reqs)
+        q4_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=q4_data).splitlines()]
+        self.assertEqual(len(q4_rows), len(q4_reqs))
+        self.assertTrue(q4_rows[0]["ok"], q4_rows[0])
+        for idx in (1, 2):
+            self.assertFalse(q4_rows[idx]["ok"], q4_rows[idx])
+            self.assertEqual((q4_rows[idx]["passed"], q4_rows[idx]["failed"], q4_rows[idx]["errors"]),
+                             (0, 1, 0), q4_rows[idx])
+        self.assertTrue(q4_rows[3]["ok"], q4_rows[3])
+        self.assertEqual(q4_rows[3]["stdout"].strip(), "False False False False test")
+        # setup_module failure skips tests and records error + traceback
+        self.assertFalse(q4_rows[4]["ok"], q4_rows[4])
+        self.assertEqual(q4_rows[4]["passed"], 0, q4_rows[4])
+        self.assertGreaterEqual(q4_rows[4]["errors"], 1, q4_rows[4])
+        self.assertNotIn("SHOULD_NOT_RUN", q4_rows[4]["stdout"])
+        self.assertTrue(any("MUST_FAIL" in f["traceback"] for f in q4_rows[4]["failures"]), q4_rows[4])
+        # teardown_module failure records error + traceback
+        self.assertFalse(q4_rows[5]["ok"], q4_rows[5])
+        self.assertGreaterEqual(q4_rows[5]["errors"], 1, q4_rows[5])
+        self.assertTrue(any("TEARDOWN_FAIL" in f["traceback"] for f in q4_rows[5]["failures"]), q4_rows[5])
+        # 0-arg and plain-class xunit hooks execute in exact lifecycle order
+        self.assertTrue(q4_rows[6]["ok"], q4_rows[6])
+        self.assertEqual((q4_rows[6]["passed"], q4_rows[6]["failed"], q4_rows[6]["errors"]),
+                         (2, 0, 0), q4_rows[6])
+        # subTest failure details populated in both unittest and pytest modes
+        for idx in (7, 8):
+            self.assertFalse(q4_rows[idx]["ok"], q4_rows[idx])
+            self.assertEqual((q4_rows[idx]["passed"], q4_rows[idx]["failed"], q4_rows[idx]["errors"]),
+                             (0, 1, 0), q4_rows[idx])
+            self.assertEqual(len(q4_rows[idx]["failures"]), 1, q4_rows[idx])
+            self.assertIn("(i=1)", q4_rows[idx]["failures"][0]["name"])
+            self.assertIn("SUBFAIL", q4_rows[idx]["failures"][0]["traceback"])
+        # Malformed field types emit clean JSON errors and keep worker alive for ping
+        for idx in (9, 10, 11, 12):
+            self.assertFalse(q4_rows[idx]["ok"], q4_rows[idx])
+            self.assertIn("error", q4_rows[idx])
+        self.assertEqual(q4_rows[13]["id"], 2)
+        self.assertTrue(q4_rows[13]["ok"])
+        self.assertTrue(q4_rows[13]["pong"])
+
 
 if __name__ == "__main__":
     unittest.main()
