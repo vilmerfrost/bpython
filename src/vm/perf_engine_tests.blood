@@ -1004,3 +1004,32 @@ ok = 1
         assert perf_eval_int(src, "ok")? == 1
     }
 }
+
+test "sqlite3 executemany refreshes native adapters after mid-row __conform__" {
+    provide { Sys } {
+        let src = r#"
+import _sqlite3
+c = _sqlite3.connect(":memory:")
+c.execute("create table mid(a, b)")
+class ConformReg:
+    def __conform__(self, proto):
+        _sqlite3.register_adapter(int, lambda n: n + 100)
+        return "x"
+class ConformUnreg:
+    def __conform__(self, proto):
+        _sqlite3.adapters.pop((int, _sqlite3.PrepareProtocol), None)
+        return "u"
+try:
+    c.executemany("insert into mid values(?,?)", [(ConformReg(), 7)])
+    assert c.execute("select a, b from mid").fetchone() == ("x", 107)
+    _sqlite3.adapters.pop((int, _sqlite3.PrepareProtocol), None)
+    c.execute("delete from mid")
+    c.executemany("insert into mid values(?,?)", [[ConformReg(), 9], [ConformUnreg(), 4]])
+    assert c.execute("select a, b from mid order by rowid").fetchall() == [("x", 109), ("u", 4)]
+finally:
+    _sqlite3.adapters.pop((int, _sqlite3.PrepareProtocol), None)
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}

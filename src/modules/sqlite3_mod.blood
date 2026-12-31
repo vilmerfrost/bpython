@@ -548,9 +548,12 @@ fn sql_has_native_adapters(w: World, mut t: Thread, ad: u64) -> bool
 
 /// Zero-allocation fast-path parameter binding when no custom SQLite
 /// adapters are registered for exact native types (`int`, `float`, `str`,
-/// `bytes`, `NoneType`). Falls back to `sql_bind_one` otherwise.
+/// `bytes`, `NoneType`). Falls back to `sql_bind_one` otherwise, refreshing
+/// the cached adapter version in case `__conform__` or a custom adapter
+/// mutated `sqlite3.adapters` mid-row.
 fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
-    has_adapters: bool, mut scratch: std.bytes.Bytes)
+    ad: u64, mut ad_ver: u64, mut has_adapters: bool,
+    mut scratch: std.bytes.Bytes)
     needs { Sys } fails { PyErr } {
     if !has_adapters {
         if val.is_int() {
@@ -600,10 +603,15 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
         }
     }
     sql_bind_one(w, mut t, stmt_h, idx, val)?
+    if ad != 0 && ld(w, ad + DICT_VERSION) != ad_ver {
+        ad_ver = ld(w, ad + DICT_VERSION)
+        has_adapters = sql_has_native_adapters(w, mut t, ad)
+    }
 }
 
 fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
-    nparam: i32, has_adapters: bool, mut scratch: std.bytes.Bytes)
+    nparam: i32, ad: u64, mut ad_ver: u64, mut has_adapters: bool,
+    mut scratch: std.bytes.Bytes)
     needs { Sys } fails { PyErr } {
     if params.bits == 0 || params.bits == NONE.bits {
         if nparam > 0 {
@@ -621,7 +629,7 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
         for i in 0..got {
             let pv = tuple_get(w, params.bits, i.to_u64())
             sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
-                has_adapters, mut scratch)?
+                ad, mut ad_ver, mut has_adapters, mut scratch)?
         }
         return
     }
@@ -634,7 +642,7 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
         for i in 0..got {
             let pv = list_get(w, params.bits, i.to_u64())
             sql_bind_one_fast(w, mut t, stmt_h, (i + 1).to_i32(), pv,
-                has_adapters, mut scratch)?
+                ad, mut ad_ver, mut has_adapters, mut scratch)?
         }
         return
     }
@@ -1913,8 +1921,8 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 }
             }
         }
-        sql_bind_params_fast(w, mut t, st_h, p, nparam, has_native_ad,
-            mut scratch)?
+        sql_bind_params_fast(w, mut t, st_h, p, nparam, ad, mut ad_ver,
+            mut has_native_ad, mut scratch)?
         if !threaded {
             let frc = SqlHost.stmt_step_fast(st_h, is_dml_i32, mut changes_acc)
             if frc == SQL_DONE { continue }
