@@ -357,6 +357,65 @@ class Runtime(unittest.TestCase):
             self.assertTrue(hard_rows[idx]["ok"], hard_rows[idx])
         self.assertEqual(hard_rows[7]["stdout"].strip(), "True False test test None")
 
+        # Same-module defaultTestLoader customization must take effect in both
+        # unittest and pytest modes while resetting cleanly before the next request;
+        # BaseTestSuite.__iter__ and TestLoader.getTestCaseNames.__code__ mutations
+        # must also be isolated across requests.
+        custom_prefix = self.root / "test_custom_prefix.py"
+        custom_prefix.write_text(
+            "import unittest\n"
+            "unittest.defaultTestLoader.testMethodPrefix = 'check_'\n"
+            "class Case(unittest.TestCase):\n"
+            "    def check_fail(self):\n"
+            "        self.fail('custom failed')\n"
+        )
+        custom_loader = self.root / "test_custom_loader.py"
+        custom_loader.write_text(
+            "import unittest\n"
+            "class MyLoader(unittest.TestLoader):\n"
+            "    testMethodPrefix = 'verify_'\n"
+            "unittest.defaultTestLoader = MyLoader()\n"
+            "class Case(unittest.TestCase):\n"
+            "    def verify_fail(self):\n"
+            "        self.fail('custom loader failed')\n"
+        )
+        mut_base_iter = self.root / "mut_base_iter.py"
+        mut_base_iter.write_text(
+            "import unittest.suite\n"
+            "unittest.suite.BaseTestSuite.__iter__ = lambda self: iter(())\n"
+        )
+        mut_code = self.root / "mut_code.py"
+        mut_code.write_text(
+            "import unittest\n"
+            "unittest.TestLoader.getTestCaseNames.__code__ = (lambda s, c: []).__code__\n"
+        )
+        qa_reqs = [
+            {"mode": "unittest", "file": str(custom_prefix)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "pytest", "file": str(custom_prefix)},
+            {"mode": "pytest", "file": str(red)},
+            {"mode": "unittest", "file": str(custom_loader)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "exec", "file": str(mut_base_iter)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "pytest", "file": str(red)},
+            {"mode": "exec", "file": str(mut_code)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "pytest", "file": str(red)},
+        ]
+        qa_data = "".join(json.dumps(r) + "\n" for r in qa_reqs)
+        qa_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=qa_data).splitlines()]
+        self.assertEqual(len(qa_rows), len(qa_reqs))
+        for idx in (0, 1, 2, 3, 4, 5, 7, 8, 10, 11):
+            self.assertFalse(qa_rows[idx]["ok"], qa_rows[idx])
+            self.assertEqual(
+                (qa_rows[idx]["passed"], qa_rows[idx]["failed"], qa_rows[idx]["errors"]),
+                (0, 1, 0),
+                qa_rows[idx],
+            )
+        for idx in (6, 9):
+            self.assertTrue(qa_rows[idx]["ok"], qa_rows[idx])
+
 
 if __name__ == "__main__":
     unittest.main()

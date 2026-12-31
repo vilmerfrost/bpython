@@ -47,6 +47,10 @@ _b_isinstance = isinstance
 _b_getattr = getattr
 _b_callable = callable
 _b_str = str
+_b_id = id
+_b_func_type = types.FunctionType
+_b_classmethod = classmethod
+_b_staticmethod = staticmethod
 _b_dict_pop = dict.pop
 _b_dict_clear = dict.clear
 _b_dict_update = dict.update
@@ -62,6 +66,7 @@ _b_linecache_cache = linecache.cache
 _b_unittest = unittest
 _b_test_loader_cls = unittest.TestLoader
 _b_test_case_cls = unittest.TestCase
+_b_base_test_suite_cls = unittest.suite.BaseTestSuite
 _b_test_suite_cls = unittest.TestSuite
 _b_test_result_cls = unittest.TestResult
 _b_test_runner_cls = unittest.TextTestRunner
@@ -90,6 +95,7 @@ _boot_modules = {}
 _boot_mod_dicts = {}
 _boot_mod_items = {}
 _boot_class_snaps = []
+_boot_func_snaps = []
 _boot_linecache_snap = {}
 _boot_linecache_items = ()
 _boot_json_enc_snap = {}
@@ -177,6 +183,24 @@ def _restore_class_attrs(cls, saved, saved_items):
 def _restore_boot_objects():
     for cls, saved, saved_items in _boot_class_snaps:
         _restore_class_attrs(cls, saved, saved_items)
+    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items in _boot_func_snaps:
+        if fn.__code__ is not orig_code:
+            fn.__code__ = orig_code
+        if fn.__defaults__ is not orig_defaults:
+            fn.__defaults__ = orig_defaults
+        if orig_kw is None:
+            if fn.__kwdefaults__ is not None:
+                fn.__kwdefaults__ = None
+        else:
+            cur_kw = fn.__kwdefaults__
+            if not _b_isinstance(cur_kw, _b_dict):
+                fn.__kwdefaults__ = _b_dict(orig_kw)
+            else:
+                _restore_mod_dict(cur_kw, orig_kw, orig_kw_items)
+    if _b_getattr(_b_unittest, "defaultTestLoader", _b_SENTINEL) is not _b_default_test_loader:
+        _b_unittest.defaultTestLoader = _b_default_test_loader
+    if _b_getattr(_b_unittest, "TestLoader", _b_SENTINEL) is not _b_test_loader_cls:
+        _b_unittest.TestLoader = _b_test_loader_cls
     ld = _b_default_test_loader.__dict__
     if (_b_type(_b_default_test_loader) is not _b_test_loader_cls
             or _b_len(ld) != 2
@@ -276,8 +300,13 @@ def _load_isolated_module(filepath, mod_name):
     return mod
 
 
+def _active_test_loader():
+    loader = _b_getattr(_b_unittest, "defaultTestLoader", None)
+    return _b_default_test_loader if loader is None else loader
+
+
 def _run_unittest_module(mod, tests):
-    loader = _b_test_loader_cls()
+    loader = _active_test_loader()
     suite = (loader.loadTestsFromModule(mod) if tests is None else
              loader.loadTestsFromNames(tests, mod))
     res = _BtestResult()
@@ -328,7 +357,7 @@ def _run_pytest_module(mod, mod_name):
                 funcs.append((attr_name, obj))
 
     if tc_classes:
-        loader = _b_test_loader_cls()
+        loader = _active_test_loader()
         suite = _b_test_suite_cls()
         for cls in tc_classes:
             suite.addTests(loader.loadTestsFromTestCase(cls))
@@ -428,11 +457,24 @@ def _run_pytest_module(mod, mod_name):
 def _init_boot_snapshot():
     global _boot_linecache_items, _boot_json_enc_items, _boot_json_dec_items
     _boot_class_snaps.clear()
-    for cls in (_b_test_loader_cls, _b_test_case_cls, _b_test_suite_cls,
-                _b_test_result_cls, _b_test_runner_cls, _b_test_text_result_cls,
+    _boot_func_snaps.clear()
+    seen_funcs = _b_set()
+    for cls in (_b_test_loader_cls, _b_test_case_cls, _b_base_test_suite_cls,
+                _b_test_suite_cls, _b_test_result_cls, _b_test_runner_cls,
+                _b_test_text_result_cls, _BtestResult,
                 _b_json_encoder_cls, _b_json_decoder_cls):
         csnap = _b_dict(cls.__dict__)
         _boot_class_snaps.append((cls, csnap, _b_tuple(csnap.items())))
+        for v in csnap.values():
+            fn = v.__func__ if _b_isinstance(v, (_b_classmethod, _b_staticmethod)) else v
+            if _b_isinstance(fn, _b_func_type):
+                fid = _b_id(fn)
+                if fid not in seen_funcs:
+                    seen_funcs.add(fid)
+                    kw = fn.__kwdefaults__
+                    kw_snap = _b_dict(kw) if _b_isinstance(kw, _b_dict) else None
+                    kw_items = _b_tuple(kw_snap.items()) if kw_snap is not None else None
+                    _boot_func_snaps.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items))
     _b_dict_clear(_boot_linecache_snap)
     _b_dict_update(_boot_linecache_snap, _b_linecache_cache)
     _boot_linecache_items = _b_tuple(_boot_linecache_snap.items())
