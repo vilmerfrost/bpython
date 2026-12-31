@@ -312,6 +312,51 @@ class Runtime(unittest.TestCase):
         self.assertEqual(iso_rows[1]["stdout"].strip(), "posix 5 False")
         self.assertEqual(iso_rows[3]["stdout"].strip(), "posix 5 False")
 
+        # Unittest loader instance & class mutation must never cause a false green,
+        # linecache.cache = None must not crash teardown, and sys.warnoptions must not leak.
+        red = self.root / "test_red_iso.py"
+        red.write_text("import unittest\nclass R(unittest.TestCase):\n"
+                       " def test_must_fail(self): self.fail('boom')\n")
+        prefix_inst = self.root / "prefix_inst.py"
+        prefix_inst.write_text("import unittest\n"
+                               "unittest.defaultTestLoader.testMethodPrefix = 'check_'\n")
+        prefix_cls = self.root / "prefix_cls.py"
+        prefix_cls.write_text("import unittest\n"
+                              "unittest.TestLoader.testMethodPrefix = 'check_'\n")
+        lc_none = self.root / "lc_none.py"
+        lc_none.write_text("import linecache\nlinecache.cache = None\nimport fractions\n")
+        warn_mut = self.root / "warn_mut.py"
+        warn_mut.write_text("import json, sys\n"
+                            "sys.warnoptions.append('ignore:qa_bp5')\n"
+                            "json._default_encoder.indent = 4\n")
+        state_probe = self.root / "state_probe.py"
+        state_probe.write_text("import json, linecache, sys, unittest\n"
+                               "print(isinstance(linecache.cache, dict),"
+                               " 'ignore:qa_bp5' in sys.warnoptions,"
+                               " unittest.defaultTestLoader.testMethodPrefix,"
+                               " unittest.TestLoader.testMethodPrefix,"
+                               " json._default_encoder.indent)\n")
+        hard_reqs = [
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "exec", "file": str(prefix_inst)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "exec", "file": str(prefix_cls)},
+            {"mode": "unittest", "file": str(red)},
+            {"mode": "exec", "file": str(lc_none)},
+            {"mode": "exec", "file": str(warn_mut)},
+            {"mode": "exec", "file": str(state_probe)},
+        ]
+        hard_data = "".join(json.dumps(r) + "\n" for r in hard_reqs)
+        hard_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=hard_data).splitlines()]
+        self.assertEqual(len(hard_rows), len(hard_reqs))
+        for idx in (0, 2, 4):
+            self.assertFalse(hard_rows[idx]["ok"], hard_rows[idx])
+            self.assertEqual((hard_rows[idx]["passed"], hard_rows[idx]["failed"], hard_rows[idx]["errors"]),
+                             (0, 1, 0), hard_rows[idx])
+        for idx in (1, 3, 5, 6, 7):
+            self.assertTrue(hard_rows[idx]["ok"], hard_rows[idx])
+        self.assertEqual(hard_rows[7]["stdout"].strip(), "True False test test None")
+
 
 if __name__ == "__main__":
     unittest.main()

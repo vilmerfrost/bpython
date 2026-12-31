@@ -40,17 +40,38 @@ _runner_cache = {}
 _b_dict = dict
 _b_list = list
 _b_tuple = tuple
+_b_set = set
+_b_type = type
 _b_len = len
 _b_isinstance = isinstance
 _b_getattr = getattr
 _b_callable = callable
 _b_str = str
+_b_dict_pop = dict.pop
+_b_dict_clear = dict.clear
+_b_dict_update = dict.update
+_b_type_setattr = type.__setattr__
+_b_type_delattr = type.__delattr__
 _b_sys_modules = sys.modules
 _b_builtins = builtins
 _b_sys = sys
 _b_os = os
 _b_warnings = warnings
 _b_linecache = linecache
+_b_linecache_cache = linecache.cache
+_b_unittest = unittest
+_b_test_loader_cls = unittest.TestLoader
+_b_test_case_cls = unittest.TestCase
+_b_test_suite_cls = unittest.TestSuite
+_b_test_result_cls = unittest.TestResult
+_b_test_runner_cls = unittest.TextTestRunner
+_b_test_text_result_cls = unittest.TextTestResult
+_b_default_test_loader = unittest.defaultTestLoader
+_b_json_encoder_cls = json.JSONEncoder
+_b_json_decoder_cls = json.JSONDecoder
+_b_json_default_encoder = json._default_encoder
+_b_json_default_decoder = json._default_decoder
+_b_warnings_onceregistry = getattr(warnings, "onceregistry", None)
 _b_SystemExit = SystemExit
 _b_BaseException = BaseException
 _b_Exception = Exception
@@ -58,14 +79,23 @@ _b_OSError = OSError
 _b_SENTINEL = object()
 _perf_counter = time.perf_counter
 _format_exc = traceback.format_exc
-_json_loads = json.loads
-_json_dumps = json.dumps
+_proto_json_encoder = json.JSONEncoder()
+_proto_json_decoder = json.JSONDecoder()
+_json_loads = _proto_json_decoder.decode
+_json_dumps = _proto_json_encoder.encode
 
 _stdlib_dir = os.path.dirname(os.path.abspath(os.__file__))
 _stdlib_prefix = _stdlib_dir + os.sep
 _boot_modules = {}
 _boot_mod_dicts = {}
 _boot_mod_items = {}
+_boot_class_snaps = []
+_boot_linecache_snap = {}
+_boot_linecache_items = ()
+_boot_json_enc_snap = {}
+_boot_json_enc_items = ()
+_boot_json_dec_snap = {}
+_boot_json_dec_items = ()
 
 
 class _BtestResult(unittest.TestResult):
@@ -112,6 +142,65 @@ def _restore_mod_dict(md, saved, saved_items):
             md[k] = v
 
 
+def _safe_linecache_pop(key):
+    lc_cache = _b_getattr(_b_linecache, "cache", None)
+    if _b_isinstance(lc_cache, _b_dict):
+        _b_dict_pop(lc_cache, key, None)
+    if lc_cache is not _b_linecache_cache:
+        _b_dict_pop(_b_linecache_cache, key, None)
+
+
+def _restore_class_attrs(cls, saved, saved_items):
+    cur = cls.__dict__
+    changed = _b_len(cur) != _b_len(saved)
+    if not changed:
+        for k, v in saved_items:
+            if cur.get(k, _b_SENTINEL) is not v:
+                changed = True
+                break
+    if not changed:
+        return
+    for k in _b_list(cur.keys()):
+        if k not in saved:
+            try:
+                _b_type_delattr(cls, k)
+            except _b_Exception:
+                pass
+    for k, v in saved_items:
+        if k not in cur or cur[k] is not v:
+            try:
+                _b_type_setattr(cls, k, v)
+            except _b_Exception:
+                pass
+
+
+def _restore_boot_objects():
+    for cls, saved, saved_items in _boot_class_snaps:
+        _restore_class_attrs(cls, saved, saved_items)
+    ld = _b_default_test_loader.__dict__
+    if (_b_type(_b_default_test_loader) is not _b_test_loader_cls
+            or _b_len(ld) != 2
+            or "errors" not in ld or "_loading_packages" not in ld
+            or _b_type(ld["errors"]) is not _b_list or _b_len(ld["errors"]) != 0
+            or _b_type(ld["_loading_packages"]) is not _b_set or _b_len(ld["_loading_packages"]) != 0):
+        if _b_type(_b_default_test_loader) is not _b_test_loader_cls:
+            _b_default_test_loader.__class__ = _b_test_loader_cls
+        _b_dict_clear(ld)
+        _b_test_loader_cls.__init__(_b_default_test_loader)
+    if _b_type(_b_json_default_encoder) is not _b_json_encoder_cls:
+        _b_json_default_encoder.__class__ = _b_json_encoder_cls
+    _restore_mod_dict(_b_json_default_encoder.__dict__, _boot_json_enc_snap, _boot_json_enc_items)
+    if _b_type(_b_json_default_decoder) is not _b_json_decoder_cls:
+        _b_json_default_decoder.__class__ = _b_json_decoder_cls
+    _restore_mod_dict(_b_json_default_decoder.__dict__, _boot_json_dec_snap, _boot_json_dec_items)
+    memo = _b_getattr(_b_json_default_decoder, "memo", None)
+    if _b_isinstance(memo, _b_dict) and _b_len(memo) != 0:
+        _b_dict_clear(memo)
+    if _b_getattr(_b_linecache, "cache", None) is not _b_linecache_cache:
+        _b_linecache.cache = _b_linecache_cache
+    _restore_mod_dict(_b_linecache_cache, _boot_linecache_snap, _boot_linecache_items)
+
+
 def _cleanup_modules(mod_name, pre_modules, extra_mod_dicts):
     b_snap = _boot_mod_dicts.get("builtins")
     if b_snap is not None:
@@ -127,7 +216,7 @@ def _cleanup_modules(mod_name, pre_modules, extra_mod_dicts):
         mod = mods.get(name)
         mf = _b_getattr(mod, "__file__", None)
         if _b_isinstance(mf, _b_str) and mf:
-            _b_linecache.cache.pop(mf, None)
+            _safe_linecache_pop(mf)
         mods.pop(name, None)
     for name, orig_mod in pre_modules.items():
         if name not in mods:
@@ -152,7 +241,7 @@ def _restore_importer_cache(orig_pic):
     pic = _b_sys.path_importer_cache
     for k in _b_list(pic.keys()):
         if k not in orig_pic:
-            pic.pop(k, None)
+            _b_dict_pop(pic, k, None)
         elif pic.get(k) is not orig_pic[k]:
             pic[k] = orig_pic[k]
     for k, v in orig_pic.items():
@@ -188,7 +277,7 @@ def _load_isolated_module(filepath, mod_name):
 
 
 def _run_unittest_module(mod, tests):
-    loader = unittest.defaultTestLoader
+    loader = _b_test_loader_cls()
     suite = (loader.loadTestsFromModule(mod) if tests is None else
              loader.loadTestsFromNames(tests, mod))
     res = _BtestResult()
@@ -239,8 +328,8 @@ def _run_pytest_module(mod, mod_name):
                 funcs.append((attr_name, obj))
 
     if tc_classes:
-        loader = unittest.defaultTestLoader
-        suite = unittest.TestSuite()
+        loader = _b_test_loader_cls()
+        suite = _b_test_suite_cls()
         for cls in tc_classes:
             suite.addTests(loader.loadTestsFromTestCase(cls))
         res = _BtestResult()
@@ -337,6 +426,22 @@ def _run_pytest_module(mod, mod_name):
 
 
 def _init_boot_snapshot():
+    global _boot_linecache_items, _boot_json_enc_items, _boot_json_dec_items
+    _boot_class_snaps.clear()
+    for cls in (_b_test_loader_cls, _b_test_case_cls, _b_test_suite_cls,
+                _b_test_result_cls, _b_test_runner_cls, _b_test_text_result_cls,
+                _b_json_encoder_cls, _b_json_decoder_cls):
+        csnap = _b_dict(cls.__dict__)
+        _boot_class_snaps.append((cls, csnap, _b_tuple(csnap.items())))
+    _b_dict_clear(_boot_linecache_snap)
+    _b_dict_update(_boot_linecache_snap, _b_linecache_cache)
+    _boot_linecache_items = _b_tuple(_boot_linecache_snap.items())
+    _b_dict_clear(_boot_json_enc_snap)
+    _b_dict_update(_boot_json_enc_snap, _b_json_default_encoder.__dict__)
+    _boot_json_enc_items = _b_tuple(_boot_json_enc_snap.items())
+    _b_dict_clear(_boot_json_dec_snap)
+    _b_dict_update(_boot_json_dec_snap, _b_json_default_decoder.__dict__)
+    _boot_json_dec_items = _b_tuple(_boot_json_dec_snap.items())
     mods = _b_dict(_b_sys_modules)
     _boot_modules.clear()
     _boot_modules.update(mods)
@@ -376,7 +481,12 @@ def _handle_request(req, seq):
     orig_env = _b_dict(_b_os.environ)
     orig_cwd = _b_os.getcwd()
     orig_argv = _b_sys.argv[:]
+    orig_warnoptions = _b_sys.warnoptions[:]
+    orig_xoptions = _b_dict(_b_sys._xoptions)
+    orig_reclimit = _b_sys.getrecursionlimit()
     orig_filters = _b_warnings.filters[:]
+    orig_oncereg = (_b_dict(_b_warnings_onceregistry)
+                    if _b_isinstance(_b_warnings_onceregistry, _b_dict) else None)
     pre_modules = _b_dict(_b_sys_modules)
     extra_mod_dicts = {}
     for name, m in pre_modules.items():
@@ -500,10 +610,11 @@ def _handle_request(req, seq):
         mod = None
         try:
             _cleanup_modules(mod_name, pre_modules, extra_mod_dicts)
+            _restore_boot_objects()
             _b_sys.stdout = cap_out
             _b_sys.stderr = cap_err
             if filepath:
-                _b_linecache.cache.pop(filepath, None)
+                _safe_linecache_pop(filepath)
             if (seq & 7) == 0:
                 _collect()
         finally:
@@ -519,7 +630,20 @@ def _handle_request(req, seq):
         _b_sys.path_hooks[:] = orig_path_hooks
         _restore_importer_cache(orig_pic)
         _b_sys.argv[:] = orig_argv
+        _b_sys.warnoptions[:] = orig_warnoptions
+        xo = _b_sys._xoptions
+        if _b_isinstance(xo, _b_dict) and (_b_len(xo) != _b_len(orig_xoptions) or (_b_len(orig_xoptions) and xo != orig_xoptions)):
+            _b_dict_clear(xo)
+            if orig_xoptions:
+                _b_dict_update(xo, orig_xoptions)
+        if _b_sys.getrecursionlimit() != orig_reclimit:
+            _b_sys.setrecursionlimit(orig_reclimit)
         _b_warnings.filters[:] = orig_filters
+        if orig_oncereg is not None and _b_isinstance(_b_warnings_onceregistry, _b_dict):
+            if _b_len(_b_warnings_onceregistry) != _b_len(orig_oncereg) or (_b_len(orig_oncereg) and _b_warnings_onceregistry != orig_oncereg):
+                _b_dict_clear(_b_warnings_onceregistry)
+                if orig_oncereg:
+                    _b_dict_update(_b_warnings_onceregistry, orig_oncereg)
         _restore_env(orig_env)
 
     duration_ms = round((_perf_counter() - t0) * 1000.0, 3)

@@ -381,7 +381,7 @@ pub fn weakref_callbacks_run(w: World, mut t: Thread, refs: [u64])
             let r = try { call1(w, mut t, cb, wr)? } catch {
                 PyErr { .. } => {
                     err_unraisable_obj(w, mut t, "in weakref callback",
-                        true, cb)
+                        false, cb)
                     NULL
                 }
             }
