@@ -670,6 +670,39 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
     sql_bind_params(w, mut t, stmt_h, params)?
 }
 
+fn sql_bind_param_key(w: World, mut t: Thread, stmt_h: u64, idx: i32) -> str
+    needs { Sys } fails { PyErr } {
+    let small: [u8; 256] = [0u8; 256]
+    let nlen = SqlHost.bind_name(stmt_h, idx, mut small)
+    if nlen <= 1 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Binding $idx has no name, but you supplied a dictionary (which has only names).")
+    }
+    let full = nlen.to_u64()
+    if full <= 256 {
+        let pfx = small[0]
+        if pfx != 58u8 && pfx != 64u8 && pfx != 36u8 && pfx != 63u8 {
+            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                "Binding $idx has no name, but you supplied a dictionary (which has only names).")
+        }
+        return std.text.from_utf8_lossy(small[1..full])
+    }
+    let big: Vec<u8> = Vec.filled(full, 0u8)
+    let got = SqlHost.bind_name(stmt_h, idx, mut big)
+    if got <= 1 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Binding $idx has no name, but you supplied a dictionary (which has only names).")
+    }
+    let got_u = got.to_u64()
+    let end = if got_u <= big.len() { got_u } else { big.len() }
+    let pfx = big[0]
+    if pfx != 58u8 && pfx != 64u8 && pfx != 36u8 && pfx != 63u8 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "Binding $idx has no name, but you supplied a dictionary (which has only names).")
+    }
+    std.text.from_utf8_lossy(big[1..end])
+}
+
 fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
     needs { Sys } fails { PyErr } {
     let nparam = SqlHost.bind_count(stmt_h)
@@ -681,32 +714,32 @@ fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
         return
     }
     if has_flag(w, params, TPF_DICT) {
+        let exact_dict = obj_type(w, params.bits) == T_DICT
         for idx in 1..=nparam {
-            let nb: Vec<u8> = Vec.with_capacity(256)
-            for _ in 0..256 { nb.push(0) }
-            let nbb = std.bytes.Bytes.from_vec(move nb)
-            let nlen = SqlHost.bind_name(stmt_h, idx, mut nbb.slice_mut(0, 256))
-            if nlen <= 1 {
-                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "Binding $idx has no name, but you supplied a dictionary (which has only names).")
-            }
-            let nv: [u8] = nbb.view_of()
-            if nv[0] != 58u8 && nv[0] != 64u8 && nv[0] != 36u8 && nv[0] != 63u8 {
-                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "Binding $idx has no name, but you supplied a dictionary (which has only names).")
-            }
-            let kname = std.text.from_utf8_lossy(nv[1..nlen.to_u64()])
+            let kname = sql_bind_param_key(w, mut t, stmt_h, idx)?
             let kv = str_new(w, mut t, kname)
             defer decref(w, mut t, kv)
-            let pv = dict_get(w, mut t, params.bits, kv)?
-            if pv.bits == 0 {
-                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "You did not supply a value for binding parameter :$kname.")
+            let pv = if exact_dict {
+                let got = dict_get(w, mut t, params.bits, kv)?
+                if got.bits == 0 {
+                    fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                        "You did not supply a value for binding parameter :$kname.")
+                }
+                got
+            } else {
+                try { obj_getitem(w, mut t, params, kv)? } catch {
+                    PyErr { .. } => {
+                        if err_is(w, t, T_KEY_ERROR) {
+                            err_clear(w, mut t)
+                            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                                "You did not supply a value for binding parameter :$kname.")
+                        }
+                        fail PyErr {}
+                    }
+                }
             }
-            let ok = try { sql_bind_one(w, mut t, stmt_h, idx, pv)?; true }
-                catch { PyErr { .. } => { decref(w, mut t, pv); fail PyErr {} } }
-            let _ = ok
-            decref(w, mut t, pv)
+            defer decref(w, mut t, pv)
+            sql_bind_one(w, mut t, stmt_h, idx, pv)?
         }
         return
     }

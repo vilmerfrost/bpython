@@ -1173,3 +1173,141 @@ ok = 1
         assert perf_eval_int(src_parity, "ok")? == 1
     }
 }
+
+test "sqlite3 named params: long >=256B names and dict subclass __missing__/__getitem__ hooks" {
+    provide { Sys } {
+        let src = r#"
+import _sqlite3
+import _collections
+
+c = _sqlite3.connect(":memory:")
+
+# 1. Exact QA repro: 256-byte param name must NOT truncate to 255 bytes
+k255 = "a" * 255
+k256 = k255 + "b"
+for pfx in (":", "@", "$"):
+    assert c.execute("select " + pfx + k256, {k255: 1, k256: 2}).fetchone() == (2,)
+
+# 2. Arbitrarily long ASCII (1000B, 10000B) and multi-byte UTF-8 param names in execute & executemany
+k1000 = "p" * 1000
+k10000 = "q" * 10000
+ku = "é" * 200  # 400 UTF-8 bytes
+assert c.execute(
+    f"select :{k1000}, @{k1000}x, ${k1000}y, :{k10000}, @{ku}",
+    {k1000: 10, k1000 + "x": 20, k1000 + "y": 30, k10000: 40, ku: 50},
+).fetchone() == (10, 20, 30, 40, 50)
+
+# Missing long param reports the full untruncated parameter name in ProgrammingError
+for pfx in (":", "@", "$"):
+    try:
+        c.execute("select " + pfx + k256, {k255: 1})
+        assert False, "expected ProgrammingError for missing 256B key"
+    except _sqlite3.ProgrammingError as e:
+        assert str(e) == f"You did not supply a value for binding parameter :{k256}.", str(e)
+
+c.execute("create table long_np(a, b, c)")
+cur = c.executemany(
+    f"insert into long_np values (:{k256}, @{k1000}, ${ku})",
+    [
+        {k255: -1, k256: 1, k1000: 2, ku: 3},
+        {k255: -2, k256: 4, k1000: 5, ku: 6},
+    ],
+)
+assert cur.rowcount == 2
+assert c.execute("select a, b, c from long_np order by rowid").fetchall() == [
+    (1, 2, 3),
+    (4, 5, 6),
+]
+
+# 3. dict subclass __missing__, custom __getitem__, and _collections.defaultdict
+class MissingDict(dict):
+    def __missing__(self, key):
+        return f"m:{key}"
+
+class SubGetDict(dict):
+    def __getitem__(self, key):
+        return f"g:{key}"
+
+dd = _collections.defaultdict(lambda: 77)
+
+for pfx in (":", "@", "$"):
+    assert c.execute(f"select {pfx}x", MissingDict()).fetchone() == ("m:x",)
+    assert c.execute(f"select {pfx}x", MissingDict(x=99)).fetchone() == (99,)
+    assert c.execute(f"select {pfx}x", SubGetDict()).fetchone() == ("g:x",)
+    assert c.execute(f"select {pfx}x", SubGetDict(x=1)).fetchone() == ("g:x",)
+    assert c.execute(f"select {pfx}x", dd).fetchone() == (77,)
+
+# executemany with dict subclasses across :, @, $
+c.execute("create table sub_np(a, b, c)")
+cur2 = c.executemany(
+    "insert into sub_np values (:a, @b, $c)",
+    [
+        MissingDict(a=1),
+        SubGetDict(),
+        _collections.defaultdict(lambda: 9, b=8),
+    ],
+)
+assert cur2.rowcount == 3
+assert c.execute("select a, b, c from sub_np order by rowid").fetchall() == [
+    (1, "m:b", "m:c"),
+    ("g:a", "g:b", "g:c"),
+    (9, 8, 9),
+]
+
+# 4. Exception propagation vs KeyError -> ProgrammingError conversion
+class SubKeyError(KeyError):
+    pass
+
+class RaiseKeyErr(dict):
+    def __missing__(self, key):
+        raise KeyError(key)
+
+class RaiseSubKeyErr(dict):
+    def __missing__(self, key):
+        raise SubKeyError(key)
+
+class RaiseGetItemKeyErr(dict):
+    def __getitem__(self, key):
+        raise KeyError(key)
+
+class PlainSubDict(dict):
+    pass
+
+class RaiseZero(dict):
+    def __missing__(self, key):
+        return 1 / 0
+
+class RaiseValueErr(dict):
+    def __getitem__(self, key):
+        raise ValueError("custom-boom")
+
+for cls in (RaiseKeyErr, RaiseSubKeyErr, RaiseGetItemKeyErr, PlainSubDict):
+    for pfx in (":", "@", "$"):
+        for use_many in (False, True):
+            try:
+                if use_many:
+                    c.executemany(f"insert into sub_np values ({pfx}x, 0, 0)", [cls()])
+                else:
+                    c.execute(f"select {pfx}x", cls())
+                assert False, f"expected ProgrammingError for {cls.__name__}"
+            except _sqlite3.ProgrammingError as e:
+                assert str(e) == "You did not supply a value for binding parameter :x.", str(e)
+                assert e.__context__ is None and e.__cause__ is None
+
+for cls, exc_t in ((RaiseZero, ZeroDivisionError), (RaiseValueErr, ValueError)):
+    for pfx in (":", "@", "$"):
+        for use_many in (False, True):
+            try:
+                if use_many:
+                    c.executemany(f"insert into sub_np values ({pfx}x, 0, 0)", [cls()])
+                else:
+                    c.execute(f"select {pfx}x", cls())
+                assert False, f"expected {exc_t.__name__} for {cls.__name__}"
+            except exc_t:
+                pass
+
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}

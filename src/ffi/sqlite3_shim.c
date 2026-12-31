@@ -1096,8 +1096,9 @@ int32_t bp_sql_bind_name(uint64_t stmt_h, int32_t idx, uint8_t *buf, size_t cap)
     const char *nm = sqlite3_bind_parameter_name(s->stmt, idx);
     if (!nm) return -1;
     size_t n = strlen(nm);
-    if (n > cap) n = cap;
-    if (n > 0 && buf) memcpy(buf, nm, n);
+    if (n > (size_t)INT32_MAX) return -1;
+    size_t copy = n < cap ? n : cap;
+    if (copy > 0 && buf) memcpy(buf, nm, copy);
     return (int32_t)n;
 }
 
