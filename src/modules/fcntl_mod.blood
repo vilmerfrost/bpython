@@ -139,6 +139,13 @@ shareable extern service FcntlRaw {
     fn libm_tan(x: f64) -> f64 = "bp_tan"
     fn libm_tanh(x: f64) -> f64 = "bp_tanh"
     fn libm_hypot(x: f64, y: f64) -> f64 = "bp_hypot"
+    fn libm_asin(x: f64) -> f64 = "bp_asin"
+    fn libm_acos(x: f64) -> f64 = "bp_acos"
+    fn libm_atan(x: f64) -> f64 = "bp_atan"
+    fn libm_fma(a: f64, b: f64, c: f64) -> f64 = "bp_fma"
+    fn clock_res(kind: i32) -> f64 = "bp_clock_res"
+    fn strerror(code: i32, mut buf: [u8]) -> i32 = "bp_strerror"
+    fn strsignal(sig: i32, mut buf: [u8]) -> i32 = "bp_strsignal"
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64 = "bp_frozen_len"
     fn frozen_len_checked(name: [u8], raw: [u8]) -> i64 = "bp_frozen_len_checked"
     fn frozen_copy(name: [u8], mut out: [u8]) -> i64 = "bp_frozen_copy"
@@ -284,6 +291,13 @@ pub shareable service FcntlHost default FcntlHost.Live {
     fn libm_tan(x: f64) -> f64
     fn libm_tanh(x: f64) -> f64
     fn libm_hypot(x: f64, y: f64) -> f64
+    fn libm_asin(x: f64) -> f64
+    fn libm_acos(x: f64) -> f64
+    fn libm_atan(x: f64) -> f64
+    fn libm_fma(a: f64, b: f64, c: f64) -> f64
+    fn clock_res(kind: i32) -> f64
+    fn strerror(code: i32, mut buf: [u8]) -> i32
+    fn strsignal(sig: i32, mut buf: [u8]) -> i32
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64
     fn frozen_len_checked(name: [u8], raw: [u8]) -> i64
     fn frozen_copy(name: [u8], mut out: [u8]) -> i64
@@ -569,6 +583,17 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
     fn libm_tan(x: f64) -> f64 { FcntlRaw.libm_tan(x) }
     fn libm_tanh(x: f64) -> f64 { FcntlRaw.libm_tanh(x) }
     fn libm_hypot(x: f64, y: f64) -> f64 { FcntlRaw.libm_hypot(x, y) }
+    fn libm_asin(x: f64) -> f64 { FcntlRaw.libm_asin(x) }
+    fn libm_acos(x: f64) -> f64 { FcntlRaw.libm_acos(x) }
+    fn libm_atan(x: f64) -> f64 { FcntlRaw.libm_atan(x) }
+    fn libm_fma(a: f64, b: f64, c: f64) -> f64 { FcntlRaw.libm_fma(a, b, c) }
+    fn clock_res(kind: i32) -> f64 { FcntlRaw.clock_res(kind) }
+    fn strerror(code: i32, mut buf: [u8]) -> i32 {
+        FcntlRaw.strerror(code, mut buf)
+    }
+    fn strsignal(sig: i32, mut buf: [u8]) -> i32 {
+        FcntlRaw.strsignal(sig, mut buf)
+    }
     fn frozen_len(name: [u8], expect_src_len: u64) -> i64 {
         FcntlRaw.frozen_len(name, expect_src_len)
     }

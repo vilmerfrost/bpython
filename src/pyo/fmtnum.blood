@@ -157,12 +157,14 @@ pub fn fmt_precision_room(w: World, mut t: Thread, x: f64, kind: u32,
     if fixed || alt { str_check_room(w, mut t, precision.to_u64(), 0x7F)? }
 }
 
+pub const FMT_FLOAT_PREC_MAX: i64 = FMT_INT_MAX - 1024
+
 /// The digits of a float for a parsed spec: the text `float_to_text`
 /// gives for the spec's type and precision, with `%` appended for the
 /// percent type.
 fn fmt_float_digits(w: World, mut t: Thread, x: f64, f: FmtSpec,
     repr_flags: u64) -> str needs { Sys } fails { PyErr } {
-    if f.precision > FMT_INT_MAX {
+    if f.precision > FMT_FLOAT_PREC_MAX {
         fail value_error(w, mut t, "precision too big")
     }
     let flags: u64 = if f.alt { FMT_ALT } else { 0 }
@@ -302,7 +304,7 @@ fn fmt_part_write(w: World, a: u64, at: u64, p: FmtPart, l: FmtLayout)
 /// zero, which is then left out.
 pub fn fmt_complex_spec(w: World, mut t: Thread, re: f64, im: f64,
     f: FmtSpec) -> Val needs { Sys } fails { PyErr } {
-    if f.precision > FMT_INT_MAX {
+    if f.precision > FMT_FLOAT_PREC_MAX {
         fail value_error(w, mut t, "precision too big")
     }
     if f.fill == '0' {

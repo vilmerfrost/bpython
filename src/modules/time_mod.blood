@@ -238,8 +238,9 @@ pub fn time_tzset(w: World, mut t: Thread, slf: Val) -> Val
 // ---- civil calendar conversions ----------------------------------------
 
 fn time_raise_eoverflow(w: World, mut t: Thread) -> PyErr needs { Sys } {
-    let msg = str_new(w, mut t, "Value too large for defined data type")
-    let exc = try { call2(w, mut t, ptr(T_OS_ERROR), imm(TM_EOVERFLOW), msg)? }
+    let code: i64 = if FcntlHost.is_darwin() != 0 { 84 } else { TM_EOVERFLOW }
+    let msg = str_new(w, mut t, posix_errno_text(code))
+    let exc = try { call2(w, mut t, ptr(T_OS_ERROR), imm(code), msg)? }
         catch {
             PyErr { .. } => {
                 decref(w, mut t, msg)
@@ -300,7 +301,8 @@ fn time_now_secs() -> i64 needs { Sys } {
 
 fn time_gmtime_tm(w: World, mut t: Thread, secs: i64) -> TimeTm
     needs { Sys } fails { PyErr } {
-    time_secs_to_tm(w, mut t, secs, 0, "GMT", 0)?
+    let zone = if FcntlHost.is_darwin() != 0 { "UTC" } else { "GMT" }
+    time_secs_to_tm(w, mut t, secs, 0, zone, 0)?
 }
 
 fn time_localtime_tm(w: World, mut t: Thread, secs: i64) -> TimeTm
@@ -321,7 +323,12 @@ fn time_localtime_tm(w: World, mut t: Thread, secs: i64) -> TimeTm
             } else { "" }
             (out2[0], out2[1], zn)
         },
-        Result.Err(_) => { fail time_raise_eoverflow(w, mut t) }
+        Result.Err(std.os.Errno { code }) => {
+            if code != 0i32 {
+                fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL)
+            }
+            fail time_raise_eoverflow(w, mut t)
+        }
     }
     let local_secs = try { secs.checked_add(gmtoff)? } catch {
         std.Overflow { .. } => { fail time_raise_eoverflow(w, mut t) }
@@ -612,25 +619,30 @@ pub fn time_get_clock_info(w: World, mut t: Thread, slf: Val, args: Args)
         }
     }
     let name = str_text(w, v.bits)
+    let is_mac = FcntlHost.is_darwin() != 0
     if name == "time" {
         return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_REALTIME)",
-            false, true, 1e-9)
+            false, true, FcntlHost.clock_res(0i32))
     }
     if name == "monotonic" {
-        return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_MONOTONIC)",
-            true, false, 1e-9)
+        let imp = if is_mac { "mach_absolute_time()" } else { "clock_gettime(CLOCK_MONOTONIC)" }
+        return time_clock_ns_obj(w, mut t, imp,
+            true, false, FcntlHost.clock_res(1i32))
     }
     if name == "perf_counter" {
-        return time_clock_ns_obj(w, mut t, "clock_gettime(CLOCK_MONOTONIC)",
-            true, false, 1e-9)
+        let imp = if is_mac { "mach_absolute_time()" } else { "clock_gettime(CLOCK_MONOTONIC)" }
+        return time_clock_ns_obj(w, mut t, imp,
+            true, false, FcntlHost.clock_res(1i32))
     }
     if name == "process_time" {
         return time_clock_ns_obj(w, mut t,
-            "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", true, false, 1e-9)
+            "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)", true, false,
+            FcntlHost.clock_res(2i32))
     }
     if name == "thread_time" {
         return time_clock_ns_obj(w, mut t,
-            "clock_gettime(CLOCK_THREAD_CPUTIME_ID)", true, false, 1e-9)
+            "clock_gettime(CLOCK_THREAD_CPUTIME_ID)", true, false,
+            FcntlHost.clock_res(3i32))
     }
     fail value_error(w, mut t, "unknown clock")
 }
@@ -820,6 +832,18 @@ fn time_pad3(n: i64) -> str {
     }
 }
 
+fn time_pad4(n: i64) -> str {
+    if n >= 0 && n < 10 {
+        "000$n"
+    } else if n >= 0 && n < 100 {
+        "00$n"
+    } else if n >= 0 && n < 1000 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
 fn time_format_asctime(w: World, mut t: Thread, tm: TimeTm) -> Val
     needs { Sys } {
     let wd = TM_WDAY_SHORT[tm.wday.to_u64()]
@@ -987,6 +1011,7 @@ fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
     let c_wday = (tm.wday + 1) % 7
     let h12 = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 }
     let y2 = ((tm.year % 100) + 100) % 100
+    let is_mac = FcntlHost.is_darwin() != 0
     match spec {
         '%' => out.push('%'),
         'a' => time_push_str(mut out, TM_WDAY_SHORT[tm.wday.to_u64()], upper),
@@ -1004,9 +1029,14 @@ fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
             let hh = time_pad2(tm.hour)
             let mm = time_pad2(tm.min)
             let ss = time_pad2(tm.sec)
-            time_push_str(mut out, "$wd $mo $dd $hh:$mm:$ss ${tm.year}", upper)
+            let yr = if is_mac { time_pad4(tm.year) } else { "${tm.year}" }
+            time_push_str(mut out, "$wd $mo $dd $hh:$mm:$ss $yr", upper)
         },
-        'C' => seq_push_text(mut out, "${std.i64.div_floor(tm.year, 100)}"),
+        'C' => {
+            let cent = std.i64.div_floor(tm.year, 100)
+            let cs = if is_mac { time_pad2(cent) } else { "$cent" }
+            seq_push_text(mut out, cs)
+        },
         'd' => seq_push_text(mut out, time_fmt_num(tm.mday, 2, pad)),
         'D' => {
             let mm = time_pad2(tm.mon)
@@ -1021,11 +1051,13 @@ fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
         'F' => {
             let mm = time_pad2(tm.mon)
             let dd = time_pad2(tm.mday)
-            seq_push_text(mut out, "${tm.year}-$mm-$dd")
+            let yr = if is_mac { time_pad4(tm.year) } else { "${tm.year}" }
+            seq_push_text(mut out, "$yr-$mm-$dd")
         },
         'G' => {
             let (iy, _) = time_iso_year_week(tm)
-            seq_push_text(mut out, "$iy")
+            let ys = if is_mac { time_pad4(iy) } else { "$iy" }
+            seq_push_text(mut out, ys)
         },
         'g' => {
             let (iy, _) = time_iso_year_week(tm)
@@ -1084,9 +1116,12 @@ fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
         'X' => seq_push_text(mut out,
             "${time_pad2(tm.hour)}:${time_pad2(tm.min)}:${time_pad2(tm.sec)}"),
         'y' => seq_push_text(mut out, time_fmt_num(y2, 2, pad)),
-        'Y' => seq_push_text(mut out, "${tm.year}"),
+        'Y' => {
+            let yr = if is_mac { time_pad4(tm.year) } else { "${tm.year}" }
+            seq_push_text(mut out, yr)
+        },
         'z' => {
-            if tm.has_gmtoff {
+            if tm.has_gmtoff && FcntlHost.is_darwin() == 0 {
                 seq_push_text(mut out, time_fmt_gmtoff(tm.gmtoff))
             } else if tm.isdst >= 0 {
                 let off = if tm.isdst > 0 && tz.daylight != 0 {
@@ -1110,7 +1145,7 @@ fn time_strftime_dir(w: World, mut t: Thread, tm: TimeTm, tz: TimeTzInfo,
             }
         },
         _ => {
-            out.push('%')
+            if FcntlHost.is_darwin() == 0 { out.push('%') }
             out.push(spec)
         },
     }
@@ -1496,25 +1531,10 @@ fn time_strptime_fallback(w: World, mut t: Thread, args: Args) -> Val
     time_tm_to_struct(w, mut t, tm)
 }
 
-fn time_check_stray_pct(w: World, mut t: Thread, args: Args)
-    needs { Sys } fails { PyErr } {
-    if args.n != 2 { return }
-    let fval = arg(w, args, 1)
-    if !has_flag(w, fval, TPF_STR) { return }
-    let fmt = str_text(w, fval.bits)
-    let n = fmt.len()
-    let pcts: u64 = 0
-    while pcts < n && fmt.byte(n - 1 - pcts) == '%' { pcts += 1 }
-    if (pcts & 1) != 0 {
-        fail value_error(w, mut t, "stray % in format '$fmt'")
-    }
-}
-
 // @func time.strptime
 pub fn time_strptime(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     needs { Sys } fails { PyErr } {
     no_kwargs(w, mut t, args, "strptime")?
-    time_check_stray_pct(w, mut t, args)?
     let mod_v = try { import_module(w, mut t, "_strptime")? } catch {
         PyErr { .. } => {
             if !err_is(w, t, T_IMPORT_ERROR)

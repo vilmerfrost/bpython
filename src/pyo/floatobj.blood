@@ -244,7 +244,7 @@ fn float_pow_finite(w: World, mut t: Thread, x: f64, y: f64) -> f64
 pub fn float_range_error(w: World, mut t: Thread) -> PyErr needs { Sys } {
     let args = tuple_alloc(w, mut t, 2)
     tuple_put(w, args, 0, imm(34))
-    tuple_put(w, args, 1, str_new(w, mut t, "Numerical result out of range"))
+    tuple_put(w, args, 1, str_new(w, mut t, posix_errno_text(34)))
     let e = exc_new(w, mut t, T_OVERFLOW_ERROR, ptr(args))
     raise_obj(w, mut t, e)
 }

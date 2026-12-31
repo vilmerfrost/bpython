@@ -330,6 +330,9 @@ pub fn pct_float_text(w: World, mut t: Thread, v: Val, arg: PctArg,
     }
     let x = as_f64(w, mut t, v)?
     let prec = if arg.prec < 0 { 6 } else { arg.prec }
+    if prec > FMT_FLOAT_PREC_MAX {
+        fail value_error(w, mut t, "precision too big")
+    }
     let alt = (arg.flags & PCT_ALT) != 0
     fmt_precision_room(w, mut t, x, arg.ch, prec, alt)?
     let flags: u64 = if alt { FMT_ALT } else { 0 }

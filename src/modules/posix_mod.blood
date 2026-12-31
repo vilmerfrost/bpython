@@ -29,9 +29,16 @@ fn posix_iokind_errno(kind: std.sys.IoKind) -> i64 needs { Sys } {
 }
 
 /// Human-readable message for POSIX errno `code`.
-pub fn posix_errno_text(code: i64) -> str {
-    if code == 0 { return "Success" }
+pub fn posix_errno_text(code: i64) -> str needs { Sys } {
+    if code == 0 {
+        return if FcntlHost.is_darwin() != 0 { "Undefined error: 0" } else { "Success" }
+    }
     if code >= -2147483648 && code <= 2147483647 {
+        let buf: [u8; 256] = [0u8; 256]
+        let n = FcntlHost.strerror(code.to_i32(), mut buf)
+        if n > 0 {
+            return std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        }
         return (std.os.Errno { code: code.to_i32() }).message()
     }
     "Unknown error $code"
@@ -3014,6 +3021,17 @@ pub fn posix_modinit(w: World, mut t: Thread, d: u64)
     }
     dict_put_text(w, mut t, d, "pathconf_names", pcn)
     posix_add_consts(w, mut t, d)
+    if FcntlHost.is_darwin() != 0 {
+        let drop_names: [str; 4] = [
+            "sched_getaffinity", "sched_setaffinity",
+            "sched_getparam", "sched_setparam",
+        ]
+        for dn in drop_names {
+            let dk = str_new(w, mut t, dn)
+            let _ = dict_del_str(w, mut t, d, dk)
+            decref(w, mut t, dk)
+        }
+    }
     let all = posix_build_all(w, mut t, d)
     dict_put_text(w, mut t, d, "__all__", all)
 }

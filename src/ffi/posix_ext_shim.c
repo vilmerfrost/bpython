@@ -1356,10 +1356,12 @@ int32_t bp_localtime_off(int64_t secs, int64_t *out2, size_t ocap,
     time_t t = (time_t)secs;
     struct tm tm;
     bp_env_lock();
+    errno = 0;
     struct tm *res = localtime_r(&t, &tm);
     if (res == NULL) {
+        int saved_err = errno;
         bp_env_unlock();
-        errno = EOVERFLOW;
+        errno = (saved_err != 0) ? saved_err : EINVAL;
         return -1;
     }
     if (out2 != NULL && ocap >= 2) {

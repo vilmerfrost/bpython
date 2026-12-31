@@ -126,6 +126,10 @@ pub fn module_getattro(w: World, mut t: Thread, m: Val, name: Val) -> Val
                 || str_is(w, name.bits, "path_importer_cache")) {
             importlib_bootstrap_preserving_user_hooks(w, mut t)
         }
+    } else if m.bits == ld(w, G_MAIN_MOD) && ld_acq(w, G_MAIN_LOADER_KIND) != 0
+        && is_exact(w, name, T_STR) && str_is(w, name.bits, "__loader__") {
+        importlib_bootstrap_preserving_user_hooks(w, mut t)
+        main_materialize_loader(w, mut t)
     }
     let v = generic_getattr_ex(w, mut t, m, name, true)?
     if v.bits != 0 { return v }
@@ -171,6 +175,9 @@ pub fn module_setattro(w: World, mut t: Thread, m: Val, name: Val, v: Val)
             || str_is(w, name.bits, "path_hooks")
             || str_is(w, name.bits, "path_importer_cache")) {
         importlib_bootstrap_preserving_user_hooks(w, mut t)
+    } else if m.bits == ld(w, G_MAIN_MOD) && ld_acq(w, G_MAIN_LOADER_KIND) != 0
+        && is_exact(w, name, T_STR) && str_is(w, name.bits, "__loader__") {
+        st_rel(w, G_MAIN_LOADER_KIND, 0)
     }
     generic_setattr(w, mut t, m, name, v)?
 }

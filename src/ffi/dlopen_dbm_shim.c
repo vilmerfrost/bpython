@@ -15,6 +15,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <ndbm.h>
+#endif
 
 /* Standard gdbm / ndbm datum ABI on 64-bit Linux (x86_64 & aarch64). */
 typedef struct {
@@ -551,7 +554,7 @@ typedef int (*fn_dbm_error)(void *);
 typedef int (*fn_dbm_clearerr)(void *);
 
 static pthread_mutex_t g_ndbm_load_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_ndbm_state = 0; /* 0=unloaded, 1=ok, -1=failed */
+static int g_ndbm_state = 0; /* 0=unloaded, 1=dlopen ok, 2=apple sys ndbm, -1=failed */
 static void *g_ndbm_so = NULL;
 static fn_dbm_open p_dbm_open = NULL;
 static fn_dbm_close p_dbm_close = NULL;
@@ -580,7 +583,13 @@ static int bp_ndbm_load_locked(void) {
         h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
         if (h != NULL) { break; }
     }
-    if (h == NULL) { return 0; }
+    if (h == NULL) {
+#ifdef __APPLE__
+        return 2; /* Use built-in macOS libSystem <ndbm.h> */
+#else
+        return 0;
+#endif
+    }
     BP_LOAD_SYM(h, p_dbm_open, "dbm_open");
     BP_LOAD_SYM(h, p_dbm_close, "dbm_close");
     BP_LOAD_SYM(h, p_dbm_fetch, "dbm_fetch");
@@ -597,11 +606,127 @@ static int bp_ndbm_load_locked(void) {
 int32_t bp_ndbm_init(void) {
     pthread_mutex_lock(&g_ndbm_load_mu);
     if (g_ndbm_state == 0) {
-        g_ndbm_state = bp_ndbm_load_locked() ? 1 : -1;
+        int r = bp_ndbm_load_locked();
+        g_ndbm_state = (r > 0) ? r : -1;
     }
-    int ok = (g_ndbm_state == 1);
+    int ok = (g_ndbm_state > 0);
     pthread_mutex_unlock(&g_ndbm_load_mu);
     return ok ? 1 : 0;
+}
+
+static void *bp_ndbm_call_open(const char *path, int oflags, int perm) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        return (void *)dbm_open(path, oflags, (mode_t)perm);
+    }
+#endif
+    return p_dbm_open(path, oflags, perm);
+}
+
+static void bp_ndbm_call_close(void *dbf) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        dbm_close((DBM *)dbf);
+        return;
+    }
+#endif
+    p_dbm_close(dbf);
+}
+
+static bp_datum bp_ndbm_call_fetch(void *dbf, const uint8_t *key, size_t klen) {
+    bp_datum out;
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        datum kd;
+        kd.dptr = (klen > 0) ? (void *)(uintptr_t)key : (void *)"";
+        kd.dsize = klen;
+        datum vd = dbm_fetch((DBM *)dbf, kd);
+        out.dptr = (char *)vd.dptr;
+        out.dsize = (int)vd.dsize;
+        return out;
+    }
+#endif
+    bp_datum kd;
+    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
+    kd.dsize = (int)klen;
+    return p_dbm_fetch(dbf, kd);
+}
+
+static int bp_ndbm_call_store(void *dbf, const uint8_t *key, size_t klen,
+    const uint8_t *val, size_t vlen, int flags) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        datum kd;
+        kd.dptr = (klen > 0) ? (void *)(uintptr_t)key : (void *)"";
+        kd.dsize = klen;
+        datum vd;
+        vd.dptr = (vlen > 0) ? (void *)(uintptr_t)val : (void *)"";
+        vd.dsize = vlen;
+        return dbm_store((DBM *)dbf, kd, vd, flags);
+    }
+#endif
+    bp_datum kd;
+    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
+    kd.dsize = (int)klen;
+    bp_datum vd;
+    vd.dptr = (vlen > 0) ? (char *)(uintptr_t)val : "";
+    vd.dsize = (int)vlen;
+    return p_dbm_store(dbf, kd, vd, flags);
+}
+
+static int bp_ndbm_call_delete(void *dbf, const uint8_t *key, size_t klen) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        datum kd;
+        kd.dptr = (klen > 0) ? (void *)(uintptr_t)key : (void *)"";
+        kd.dsize = klen;
+        return dbm_delete((DBM *)dbf, kd);
+    }
+#endif
+    bp_datum kd;
+    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
+    kd.dsize = (int)klen;
+    return p_dbm_delete(dbf, kd);
+}
+
+static bp_datum bp_ndbm_call_firstkey(void *dbf) {
+    bp_datum out;
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        datum kd = dbm_firstkey((DBM *)dbf);
+        out.dptr = (char *)kd.dptr;
+        out.dsize = (int)kd.dsize;
+        return out;
+    }
+#endif
+    return p_dbm_firstkey(dbf);
+}
+
+static bp_datum bp_ndbm_call_nextkey(void *dbf) {
+    bp_datum out;
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) {
+        datum kd = dbm_nextkey((DBM *)dbf);
+        out.dptr = (char *)kd.dptr;
+        out.dsize = (int)kd.dsize;
+        return out;
+    }
+#endif
+    return p_dbm_nextkey(dbf);
+}
+
+static int bp_ndbm_call_error(void *dbf) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) { return dbm_error((DBM *)dbf); }
+#endif
+    return p_dbm_error(dbf);
+}
+
+static void bp_ndbm_call_clearerr(void *dbf) {
+#ifdef __APPLE__
+    if (g_ndbm_state == 2) { (void)dbm_clearerr((DBM *)dbf); return; }
+#endif
+    (void)p_dbm_clearerr(dbf);
 }
 
 typedef struct {
@@ -615,7 +740,7 @@ typedef struct {
 uint64_t bp_ndbm_open(const uint8_t *path, size_t plen, int32_t mode_code,
     int32_t perm, int32_t *err_out, size_t ecap) {
     if (err_out != NULL && ecap >= 1) { err_out[0] = 0; }
-    if (g_ndbm_state != 1) { return 0; }
+    if (g_ndbm_state <= 0) { return 0; }
     int oflags = O_RDONLY;
     if (mode_code == 1) { oflags = O_RDWR; }
     else if (mode_code == 2) { oflags = O_RDWR | O_CREAT; }
@@ -630,7 +755,7 @@ uint64_t bp_ndbm_open(const uint8_t *path, size_t plen, int32_t mode_code,
     pstr[plen] = '\0';
 
     errno = 0;
-    void *dbf = p_dbm_open(pstr, oflags, (int)perm);
+    void *dbf = bp_ndbm_call_open(pstr, oflags, (int)perm);
     int serr = errno;
     free(pstr);
     if (dbf == NULL) {
@@ -639,7 +764,7 @@ uint64_t bp_ndbm_open(const uint8_t *path, size_t plen, int32_t mode_code,
     }
     bp_ndbm_handle *h = (bp_ndbm_handle *)malloc(sizeof(bp_ndbm_handle));
     if (h == NULL) {
-        p_dbm_close(dbf);
+        bp_ndbm_call_close(dbf);
         if (err_out != NULL && ecap >= 1) { err_out[0] = ENOMEM; }
         return 0;
     }
@@ -655,7 +780,7 @@ void bp_ndbm_close(uint64_t hid) {
     bp_ndbm_handle *h = (bp_ndbm_handle *)(uintptr_t)hid;
     pthread_mutex_lock(&h->mu);
     if (!h->closed && h->dbf != NULL) {
-        p_dbm_close(h->dbf);
+        bp_ndbm_call_close(h->dbf);
         h->dbf = NULL;
         h->closed = 1;
     }
@@ -667,7 +792,7 @@ void bp_ndbm_free(uint64_t hid) {
     bp_ndbm_handle *h = (bp_ndbm_handle *)(uintptr_t)hid;
     pthread_mutex_lock(&h->mu);
     if (!h->closed && h->dbf != NULL) {
-        p_dbm_close(h->dbf);
+        bp_ndbm_call_close(h->dbf);
         h->dbf = NULL;
         h->closed = 1;
     }
@@ -695,10 +820,7 @@ int64_t bp_ndbm_fetch(uint64_t hid, const uint8_t *key, size_t klen,
         pthread_mutex_unlock(&h->mu);
         return -2;
     }
-    bp_datum kd;
-    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
-    kd.dsize = (int)klen;
-    bp_datum vd = p_dbm_fetch(h->dbf, kd);
+    bp_datum vd = bp_ndbm_call_fetch(h->dbf, key, klen);
     if (vd.dptr == NULL) {
         pthread_mutex_unlock(&h->mu);
         return -1;
@@ -731,15 +853,10 @@ int32_t bp_ndbm_store(uint64_t hid, const uint8_t *key, size_t klen,
         pthread_mutex_unlock(&h->mu);
         return -3;
     }
-    bp_datum kd;
-    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
-    kd.dsize = (int)klen;
-    bp_datum vd;
-    vd.dptr = (vlen > 0) ? (char *)(uintptr_t)val : "";
-    vd.dsize = (int)vlen;
-    int rc = p_dbm_store(h->dbf, kd, vd, replace ? BP_DBM_REPLACE : BP_DBM_INSERT);
+    int rc = bp_ndbm_call_store(h->dbf, key, klen, val, vlen,
+        replace ? BP_DBM_REPLACE : BP_DBM_INSERT);
     if (rc < 0) {
-        p_dbm_clearerr(h->dbf);
+        bp_ndbm_call_clearerr(h->dbf);
         pthread_mutex_unlock(&h->mu);
         return -3;
     }
@@ -760,13 +877,10 @@ int32_t bp_ndbm_delete(uint64_t hid, const uint8_t *key, size_t klen) {
         pthread_mutex_unlock(&h->mu);
         return -3;
     }
-    bp_datum kd;
-    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
-    kd.dsize = (int)klen;
-    int rc = p_dbm_delete(h->dbf, kd);
+    int rc = bp_ndbm_call_delete(h->dbf, key, klen);
     if (rc < 0) {
-        int err = p_dbm_error(h->dbf);
-        p_dbm_clearerr(h->dbf);
+        int err = bp_ndbm_call_error(h->dbf);
+        bp_ndbm_call_clearerr(h->dbf);
         pthread_mutex_unlock(&h->mu);
         return (err != 0) ? -3 : -1;
     }
@@ -782,10 +896,7 @@ int32_t bp_ndbm_exists(uint64_t hid, const uint8_t *key, size_t klen) {
         pthread_mutex_unlock(&h->mu);
         return -2;
     }
-    bp_datum kd;
-    kd.dptr = (klen > 0) ? (char *)(uintptr_t)key : "";
-    kd.dsize = (int)klen;
-    bp_datum vd = p_dbm_fetch(h->dbf, kd);
+    bp_datum vd = bp_ndbm_call_fetch(h->dbf, key, klen);
     int res = (vd.dptr != NULL) ? 1 : 0;
     pthread_mutex_unlock(&h->mu);
     return res;
@@ -809,7 +920,7 @@ int64_t bp_ndbm_all_keys(uint64_t hid, uint64_t *out_big, size_t bcap) {
         pthread_mutex_unlock(&h->mu);
         return -3;
     }
-    bp_datum k = p_dbm_firstkey(h->dbf);
+    bp_datum k = bp_ndbm_call_firstkey(h->dbf);
     while (k.dptr != NULL) {
         size_t kl = (k.dsize > 0) ? (size_t)k.dsize : 0;
         size_t need = len + 4u + kl;
@@ -832,7 +943,7 @@ int64_t bp_ndbm_all_keys(uint64_t hid, uint64_t *out_big, size_t bcap) {
             memcpy(buf + len, k.dptr, kl);
             len += kl;
         }
-        k = p_dbm_nextkey(h->dbf);
+        k = bp_ndbm_call_nextkey(h->dbf);
     }
     pthread_mutex_unlock(&h->mu);
     if (len == 0) {
@@ -859,10 +970,10 @@ int64_t bp_ndbm_count(uint64_t hid) {
         return -2;
     }
     int64_t n = 0;
-    bp_datum k = p_dbm_firstkey(h->dbf);
+    bp_datum k = bp_ndbm_call_firstkey(h->dbf);
     while (k.dptr != NULL) {
         n++;
-        k = p_dbm_nextkey(h->dbf);
+        k = bp_ndbm_call_nextkey(h->dbf);
     }
     pthread_mutex_unlock(&h->mu);
     return n;
@@ -876,7 +987,7 @@ int32_t bp_ndbm_nonempty(uint64_t hid) {
         pthread_mutex_unlock(&h->mu);
         return -2;
     }
-    bp_datum k = p_dbm_firstkey(h->dbf);
+    bp_datum k = bp_ndbm_call_firstkey(h->dbf);
     int res = (k.dptr != NULL) ? 1 : 0;
     pthread_mutex_unlock(&h->mu);
     return res;

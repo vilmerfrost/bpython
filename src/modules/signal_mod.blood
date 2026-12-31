@@ -193,8 +193,12 @@ fn siginfo_make(w: World, mut t: Thread, raw: [i64]) -> Val needs { Sys } {
 
 // ---- signal delivery & SignalWatcher pump ------------------------------
 
-fn sig_is_valid(sig: i64) -> bool {
-    sig >= 1 && sig < SIG_NSIG
+fn sig_nsig() -> i64 needs { Sys } {
+    if FcntlHost.is_darwin() != 0 { 32 } else { SIG_NSIG }
+}
+
+fn sig_is_valid(sig: i64) -> bool needs { Sys } {
+    sig >= 1 && sig < sig_nsig()
 }
 
 fn sig_write_wakeup_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
@@ -221,7 +225,7 @@ fn sig_write_wakeup_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
 }
 
 fn sig_mark_pending_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
-    if sig < 1 || sig >= SIG_NSIG { return }
+    if sig < 1 || sig >= sig_nsig() { return }
     let bit: u64 = 1 << (sig - 1).to_u64()
     let _ = mem_or(w, G_SIG_PENDING, bit)
     let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
@@ -234,8 +238,8 @@ fn sig_mark_pending_t(w: World, mut t: Thread, sig: i64) needs { Sys } {
 
 /// Checks how `sig` is currently handled without allocating: returns
 /// `0` for SIG_DFL, `1` for SIG_IGN, `2` for a Python callable handler.
-fn sig_disposition_kind(w: World, sig: i64) -> u64 {
-    if sig < 1 || sig >= SIG_NSIG { return 0 }
+fn sig_disposition_kind(w: World, sig: i64) -> u64 needs { Sys } {
+    if sig < 1 || sig >= sig_nsig() { return 0 }
     let tbl = ld_acq(w, G_SIG_TABLE)
     if tbl == 0 {
         return if sig == SIG_SIGINT { 2 } else { 0 }
@@ -592,6 +596,12 @@ pub fn signal_strsignal(w: World, mut t: Thread, slf: Val, sig_v: Val) -> Val
     let sig = mod_as_i32(w, mut t, sig_v)?.to_i64()
     if !sig_is_valid(sig) {
         fail value_error(w, mut t, "signal number out of range")
+    }
+    if FcntlHost.is_darwin() != 0 {
+        let buf: [u8; 128] = [0u8; 128]
+        let n = FcntlHost.strsignal(sig.to_i32(), mut buf)
+        if n <= 0 { return NONE }
+        return str_new(w, mut t, std.text.from_utf8_lossy(buf[0..n.to_u64()]))
     }
     let s = sig_name_text(sig)
     if s.len() == 0 { return NONE }

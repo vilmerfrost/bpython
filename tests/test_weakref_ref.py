@@ -137,8 +137,13 @@ print(k1 == k2, ref(c) == k1)
 def shape(text):
     out = []
     for word in text.split(" "):
-        out.append("ADDR" + word[word.index("x") + 13:]
-                   if word.startswith("0x") else word)
+        if word.startswith("0x"):
+            i = 2
+            while i < len(word) and word[i] in "0123456789abcdefABCDEF":
+                i += 1
+            out.append("ADDR" + word[i:])
+        else:
+            out.append(word)
     return " ".join(out)
 
 

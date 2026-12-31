@@ -355,21 +355,21 @@ pub fn math_tan(w: World, mut t: Thread, slf: Val, a: Val) -> Val
 pub fn math_asin(w: World, mut t: Thread, slf: Val, a: Val) -> Val
     needs { Sys } fails { PyErr } {
     let x = as_f64(w, mut t, a)?
-    math_finish1(w, mut t, x, std.f64.asin(x), false)?
+    math_finish1(w, mut t, x, FcntlHost.libm_asin(x), false)?
 }
 
 // @func1 math.acos
 pub fn math_acos(w: World, mut t: Thread, slf: Val, a: Val) -> Val
     needs { Sys } fails { PyErr } {
     let x = as_f64(w, mut t, a)?
-    math_finish1(w, mut t, x, std.f64.acos(x), false)?
+    math_finish1(w, mut t, x, FcntlHost.libm_acos(x), false)?
 }
 
 // @func1 math.atan
 pub fn math_atan(w: World, mut t: Thread, slf: Val, a: Val) -> Val
     needs { Sys } fails { PyErr } {
     let x = as_f64(w, mut t, a)?
-    math_finish1(w, mut t, x, std.f64.atan(x), false)?
+    math_finish1(w, mut t, x, FcntlHost.libm_atan(x), false)?
 }
 
 // @func math.atan2

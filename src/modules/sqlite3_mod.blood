@@ -519,6 +519,10 @@ fn sql_bind_one(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val)
             "Error binding parameter $idx: type '${tname(w, v)}' is not supported")
     }
     if rc != SQL_OK {
+        if rc == 21i32 {
+            fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                "bad parameter or other API misuse")
+        }
         fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
             "Error binding parameter $idx")
     }
@@ -576,21 +580,36 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
     needs { Sys } fails { PyErr } {
     if !has_adapters {
         if val.is_int() {
-            if SqlHost.bind_i64(stmt_h, idx, val.int()) != SQL_OK {
+            let brc = SqlHost.bind_i64(stmt_h, idx, val.int())
+            if brc != SQL_OK {
+                if brc == 21i32 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "bad parameter or other API misuse")
+                }
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
             }
             return
         }
         if val.bits == NONE.bits {
-            if SqlHost.bind_null(stmt_h, idx) != SQL_OK {
+            let brc = SqlHost.bind_null(stmt_h, idx)
+            if brc != SQL_OK {
+                if brc == 21i32 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "bad parameter or other API misuse")
+                }
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
             }
             return
         }
         if val.is_float() || is_exact(w, val, T_FLOAT) {
-            if SqlHost.bind_f64(stmt_h, idx, float_val(w, val)) != SQL_OK {
+            let brc = SqlHost.bind_f64(stmt_h, idx, float_val(w, val))
+            if brc != SQL_OK {
+                if brc == 21i32 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "bad parameter or other API misuse")
+                }
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
             }
@@ -605,7 +624,12 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
                 codec_check_text(w, mut t, val.bits)?
                 str_utf8(w, val.bits, mut scratch)
             }
-            if SqlHost.bind_text(stmt_h, idx, scratch.view_of()) != SQL_OK {
+            let brc = SqlHost.bind_text(stmt_h, idx, scratch.view_of())
+            if brc != SQL_OK {
+                if brc == 21i32 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "bad parameter or other API misuse")
+                }
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
             }
@@ -614,7 +638,12 @@ fn sql_bind_one_fast(w: World, mut t: Thread, stmt_h: u64, idx: i32, val: Val,
         if is_exact(w, val, T_BYTES) {
             scratch.clear()
             bytes_out_all(w, val.bits, mut scratch)
-            if SqlHost.bind_blob(stmt_h, idx, scratch.view_of()) != SQL_OK {
+            let brc = SqlHost.bind_blob(stmt_h, idx, scratch.view_of())
+            if brc != SQL_OK {
+                if brc == 21i32 {
+                    fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
+                        "bad parameter or other API misuse")
+                }
                 fail raise_msg(w, mut t, T_SQLITE_INTERFACE_ERROR,
                     "Error binding parameter $idx")
             }
@@ -720,7 +749,16 @@ fn sql_bind_params(w: World, mut t: Thread, stmt_h: u64, params: Val)
             let kv = str_new(w, mut t, kname)
             defer decref(w, mut t, kv)
             let pv = if exact_dict {
-                let got = dict_get(w, mut t, params.bits, kv)?
+                let got = try { dict_get(w, mut t, params.bits, kv)? } catch {
+                    PyErr { .. } => {
+                        if err_is(w, t, T_KEY_ERROR) {
+                            err_clear(w, mut t)
+                            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+                                "You did not supply a value for binding parameter :$kname.")
+                        }
+                        fail PyErr {}
+                    }
+                }
                 if got.bits == 0 {
                     fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
                         "You did not supply a value for binding parameter :$kname.")
@@ -1874,16 +1912,18 @@ pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     set_slot(w, mut t, a + SQLCUR_DESC, desc)
 
     let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+    let is_dml = SqlHost.stmt_readonly(st_h) == 0 && sql_is_dml_prefix(sql_s)
     if rc == SQL_ROW {
         st(w, a + SQLCUR_STMT, st_h)
         st(w, a + SQLCUR_HAS_ROW, 1)
-        sti(w, a + SQLCUR_ROWCOUNT, -1)
+        sti(w, a + SQLCUR_ROWCOUNT, if is_dml { 0 } else { -1 })
     } else if rc == SQL_DONE {
-        let ro = SqlHost.stmt_readonly(st_h) != 0
-        if !ro && SqlHost.col_count(st_h) == 0 {
+        if is_dml {
             sti(w, a + SQLCUR_ROWCOUNT, SqlHost.changes(h))
-            let lid = int_from_i64(w, mut t, SqlHost.last_insert_rowid(h))
-            set_slot(w, mut t, a + SQLCUR_LASTROWID, lid)
+            if SqlHost.col_count(st_h) == 0 {
+                let lid = int_from_i64(w, mut t, SqlHost.last_insert_rowid(h))
+                set_slot(w, mut t, a + SQLCUR_LASTROWID, lid)
+            }
         }
         SqlHost.stmt_finalize(st_h)
     } else {
@@ -1925,15 +1965,23 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         sti(w, a + SQLCUR_ROWCOUNT, 0)
         return newref(w, t, slf)
     }
-    defer SqlHost.stmt_finalize(st_h)
+    let kept_stmt = false
+    defer {
+        if !kept_stmt { SqlHost.stmt_finalize(st_h) }
+    }
     if tail >= 0 && sql_has_non_ws(sql_bs.view_of(), tail.to_u64()) {
         fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
             "You can only execute one statement at a time.")
     }
+    if SqlHost.stmt_readonly(st_h) != 0 {
+        fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
+            "executemany() can only execute DML statements.")
+    }
 
     sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?
     let changes_acc: [i64; 1] = [0i64]
-    let is_dml = SqlHost.stmt_readonly(st_h) == 0 && SqlHost.col_count(st_h) == 0
+    let is_dml = sql_is_dml_prefix(sql_s)
+    let has_cols = SqlHost.col_count(st_h) > 0
     let is_dml_i32 = if is_dml { 1i32 } else { 0i32 }
     let nparam = SqlHost.bind_count(st_h)
     let scratch = std.bytes.Bytes.with_capacity(64)
@@ -1942,6 +1990,8 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let base_adapted: u64 = ld_acq(w, G_SQL_BASE_TYPE_ADAPTED)
     let has_native_ad = sql_has_native_adapters(w, mut t, ad)
     let row_idx: u64 = 0
+    let has_row = false
+    let desc_built = false
     loop {
         let p = iter_next(w, mut t, it)?
         if p.bits == 0 { break }
@@ -1956,7 +2006,7 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         let threaded = ld_acq(w, G_THREADED) != 0
         // Ultra-fast 1-integer-param path: single C FFI call for bind+step+changes+reset.
-        if nparam == 1 && !has_native_ad && !threaded {
+        if !has_cols && nparam == 1 && !has_native_ad && !threaded {
             let fast_v = NULL
             if is_exact(w, p, T_TUPLE) && tuple_len(w, p.bits) == 1 {
                 fast_v = tuple_get(w, p.bits, 0)
@@ -1972,8 +2022,11 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                         "Error binding parameter 1")
                 }
                 if frc == SQL_ROW {
-                    fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                        "executemany() can only execute DML statements.")
+                    let desc = sql_build_description(w, mut t, ca, st_h)
+                    set_slot(w, mut t, a + SQLCUR_DESC, desc)
+                    desc_built = true
+                    has_row = true
+                    continue
                 }
                 if frc != -2 {
                     fail sql_raise_conn_err(w, mut t, h, frc)
@@ -1982,29 +2035,48 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         }
         sql_bind_params_fast(w, mut t, st_h, p, nparam, ad, mut ad_ver,
             mut base_adapted, mut has_native_ad, mut scratch)?
-        if !threaded {
+        if !has_cols && !threaded {
             let frc = SqlHost.stmt_step_fast(st_h, is_dml_i32, mut changes_acc)
             if frc == SQL_DONE { continue }
             if frc == SQL_ROW {
-                fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                    "executemany() can only execute DML statements.")
+                let desc = sql_build_description(w, mut t, ca, st_h)
+                set_slot(w, mut t, a + SQLCUR_DESC, desc)
+                desc_built = true
+                has_row = true
+                continue
             }
             if frc != -2 {
                 fail sql_raise_conn_err(w, mut t, h, frc)
             }
         }
+        if has_cols && !desc_built {
+            let desc = sql_build_description(w, mut t, ca, st_h)
+            set_slot(w, mut t, a + SQLCUR_DESC, desc)
+            desc_built = true
+        }
         let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
         if rc == SQL_ROW {
-            fail raise_msg(w, mut t, T_SQLITE_PROGRAMMING_ERROR,
-                "executemany() can only execute DML statements.")
+            if !desc_built {
+                let desc = sql_build_description(w, mut t, ca, st_h)
+                set_slot(w, mut t, a + SQLCUR_DESC, desc)
+                desc_built = true
+            }
+            has_row = true
+            continue
         }
         if rc != SQL_DONE {
             fail sql_raise_conn_err(w, mut t, h, rc)
         }
+        has_row = false
         if is_dml {
             changes_acc[0] += SqlHost.changes(h)
         }
         let _ = SqlHost.stmt_reset(st_h)
+    }
+    if has_row {
+        kept_stmt = true
+        st(w, a + SQLCUR_STMT, st_h)
+        st(w, a + SQLCUR_HAS_ROW, 1)
     }
     sti(w, a + SQLCUR_ROWCOUNT, if is_dml { changes_acc[0] } else { -1 })
     newref(w, t, slf)
@@ -2069,6 +2141,10 @@ fn sql_cur_fetch_one_raw(w: World, mut t: Thread, slf: Val) -> Val
     if rc == SQL_ROW {
         st(w, a + SQLCUR_HAS_ROW, 1)
     } else if rc == SQL_DONE {
+        let cur_rc = ldi(w, a + SQLCUR_ROWCOUNT)
+        if cur_rc >= 0 {
+            sti(w, a + SQLCUR_ROWCOUNT, cur_rc + SqlHost.changes(h))
+        }
         sql_cur_finalize_stmt(w, a)
     } else {
         sql_cur_finalize_stmt(w, a)

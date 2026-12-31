@@ -176,8 +176,8 @@ pub fn socket_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "AF_UNIX", imm(AF_UNIX))
     dict_put_text(w, mut t, d, "AF_INET", imm(AF_INET))
     dict_put_text(w, mut t, d, "AF_INET6", imm(if is_mac { 30 } else { AF_INET6 }))
+    dict_put_text(w, mut t, d, "AF_DECnet", imm(12))
     if !is_mac {
-        dict_put_text(w, mut t, d, "AF_DECnet", imm(12))
         dict_put_text(w, mut t, d, "AF_CAN", imm(29))
         dict_put_text(w, mut t, d, "AF_ALG", imm(38))
         dict_put_text(w, mut t, d, "AF_VSOCK", imm(40))
@@ -1240,8 +1240,8 @@ pub fn socket_socketpair_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
         if fam == AF_INET || fam == sock_af_inet6() {
             fail io_os_error_errno(w, mut t, 95, "Operation not supported", NULL)
         }
-        fail io_os_error_errno(w, mut t, 97,
-            "Address family not supported by protocol", NULL)
+        let eaf: i64 = if FcntlHost.is_darwin() != 0 { 47 } else { 97 }
+        fail io_os_error_errno(w, mut t, eaf, posix_errno_text(eaf), NULL)
     }
     let base_type = stype & 0xff
     if base_type != SOCK_STREAM {
@@ -1385,8 +1385,8 @@ pub fn sock_init(w: World, mut t: Thread, slf: Val, args: Args)
                 fail posix_raise_errno(w, mut t, code.to_i64(), NULL, NULL),
         }
     } else {
-        fail io_os_error_errno(w, mut t, 97,
-            "Address family not supported by protocol", NULL)
+        let eaf: i64 = if FcntlHost.is_darwin() != 0 { 47 } else { 97 }
+        fail io_os_error_errno(w, mut t, eaf, posix_errno_text(eaf), NULL)
     }
     }
 

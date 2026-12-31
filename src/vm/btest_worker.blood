@@ -81,16 +81,43 @@ def _is_warm_stdlib(mod):
     return False
 
 
-def _cleanup_modules(mod_name, pre_keys):
-    sys.modules.pop(mod_name, None)
-    if len(sys.modules) == len(pre_keys):
-        return
-    for name in list(sys.modules.keys()):
-        if name in pre_keys or name in _base_modules:
+def _cleanup_modules(mod_name, pre_modules):
+    mods = sys.modules
+    if mod_name not in pre_modules:
+        mods.pop(mod_name, None)
+    for name in list(mods.keys()):
+        if name in pre_modules:
+            if mods.get(name) is not pre_modules[name]:
+                mods[name] = pre_modules[name]
             continue
-        mod = sys.modules.get(name)
+        if name in _base_modules:
+            continue
+        mod = mods.get(name)
         if not _is_warm_stdlib(mod):
-            sys.modules.pop(name, None)
+            mf = getattr(mod, "__file__", None)
+            if isinstance(mf, str) and mf:
+                linecache.cache.pop(mf, None)
+            mods.pop(name, None)
+    for name, orig_mod in pre_modules.items():
+        if name not in mods:
+            mods[name] = orig_mod
+
+
+def _restore_importer_cache(orig_pic):
+    pic = sys.path_importer_cache
+    for k in list(pic.keys()):
+        if k not in orig_pic:
+            if not (isinstance(k, str) and k.startswith(_stdlib_prefix)):
+                pic.pop(k, None)
+        elif pic.get(k) is not orig_pic[k]:
+            pic[k] = orig_pic[k]
+    for k, v in orig_pic.items():
+        if k not in pic:
+            pic[k] = v
+        elif not (isinstance(k, str) and k.startswith(_stdlib_prefix)):
+            inv = getattr(v, "invalidate_caches", None)
+            if callable(inv):
+                inv()
 
 
 def _restore_env(orig_env):
@@ -276,14 +303,18 @@ def _handle_request(req, seq):
     req_cwd = req.get("cwd")
 
     orig_path = sys.path[:]
+    orig_meta_path = sys.meta_path[:]
+    orig_path_hooks = sys.path_hooks[:]
+    orig_pic = dict(sys.path_importer_cache)
     orig_env = dict(os.environ)
     orig_cwd = os.getcwd()
     orig_argv = sys.argv[:]
     orig_filters = warnings.filters[:]
-    pre_modules = set(sys.modules.keys())
+    pre_modules = dict(sys.modules)
 
     cap_out = io.StringIO()
     cap_err = io.StringIO()
+    mod = None
     passed = 0
     failed = 0
     errors = 0
@@ -389,6 +420,7 @@ def _handle_request(req, seq):
     finally:
         sys.stdout = cap_out
         sys.stderr = cap_err
+        mod = None
         try:
             _cleanup_modules(mod_name, pre_modules)
             if filepath:
@@ -404,6 +436,9 @@ def _handle_request(req, seq):
         except OSError:
             pass
         sys.path[:] = orig_path
+        sys.meta_path[:] = orig_meta_path
+        sys.path_hooks[:] = orig_path_hooks
+        _restore_importer_cache(orig_pic)
         sys.argv[:] = orig_argv
         warnings.filters[:] = orig_filters
         _restore_env(orig_env)

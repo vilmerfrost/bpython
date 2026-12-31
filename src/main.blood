@@ -457,6 +457,28 @@ fn main_make_loader(w: World, mut t: Thread, kind: u8, file_val: Val) -> Val
     }
 }
 
+/// Upgrades `__main__.__loader__` once lazy importlib bootstrap completes,
+/// provided user code has not already replaced `__loader__`.
+pub fn main_materialize_loader(w: World, mut t: Thread) needs { Sys } {
+    let pending = ld_acq(w, G_MAIN_LOADER_KIND)
+    if pending == 0 { return }
+    st_rel(w, G_MAIN_LOADER_KIND, 0)
+    let m = ld(w, G_MAIN_MOD)
+    if m == 0 { return }
+    let d = module_dict(w, mut t, m)
+    let cur = dict_get_str(w, t, d, nm(w, SD_LOADER))
+    let still_none = cur.bits == 0 || cur.bits == NONE.bits
+    decref(w, mut t, cur)
+    if !still_none { return }
+    let fk = str_new(w, mut t, "__file__")
+    let fv = dict_get_str(w, t, d, fk)
+    decref(w, mut t, fk)
+    let ldr_fv = if fv.bits != 0 { fv } else { str_new(w, mut t, "") }
+    defer decref(w, mut t, ldr_fv)
+    let ldr = main_make_loader(w, mut t, (pending - 1).to_u8(), ldr_fv)
+    dict_put_text(w, mut t, d, "__loader__", ldr)
+}
+
 /// Creates `__main__` module with `__loader__`, `__file__`, `__cached__`,
 /// `__builtins__`, and runs `code` inside it.
 fn run_main_code_val(w: World, mut t: Thread, code: Val, file_val: Val,
@@ -464,6 +486,7 @@ fn run_main_code_val(w: World, mut t: Thread, code: Val, file_val: Val,
     let m = module_new_text(w, mut t, "__main__")
     let d = module_dict(w, mut t, m.bits)
     dict_put_text(w, mut t, ld(w, G_SYS_MODULES), "__main__", m)
+    st(w, G_MAIN_MOD, m.bits)
     let ldr_fv = if file_val.bits != 0 {
         newref(w, t, file_val)
     } else {
@@ -471,6 +494,11 @@ fn run_main_code_val(w: World, mut t: Thread, code: Val, file_val: Val,
     }
     defer decref(w, mut t, ldr_fv)
     let ldr = main_make_loader(w, mut t, loader_kind, ldr_fv)
+    if ldr.bits == NONE.bits && ld_acq(w, G_IMPORTLIB_READY) == 0 {
+        st_rel(w, G_MAIN_LOADER_KIND, loader_kind.to_u64() + 1)
+    } else {
+        st_rel(w, G_MAIN_LOADER_KIND, 0)
+    }
     dict_put_text(w, mut t, d, "__loader__", ldr)
     if file_val.bits != 0 {
         dict_put_text(w, mut t, d, "__file__", newref(w, t, file_val))

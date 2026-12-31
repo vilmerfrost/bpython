@@ -185,9 +185,16 @@ pub fn complex_truediv(w: World, mut t: Thread, a: Val, b: Val) -> Val
 
 // ---- power -------------------------------------------------------------
 
+fn complex_prod_fma(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64)
+    needs { Sys } {
+    (FcntlHost.libm_fma(ar, br, -(ai * bi)),
+     FcntlHost.libm_fma(ar, bi, ai * br))
+}
+
 /// A complex number to a small non-negative whole power by repeated
 /// squaring, CPython's `c_powu`.
-fn complex_powu(xr: f64, xi: f64, n: u64) -> (f64, f64) {
+fn complex_powu(xr: f64, xi: f64, n: u64) -> (f64, f64) needs { Sys } {
+    let use_fma = FcntlHost.is_darwin() != 0
     let rr = 1.0
     let ri = 0.0
     let pr = xr
@@ -195,12 +202,20 @@ fn complex_powu(xr: f64, xi: f64, n: u64) -> (f64, f64) {
     let mask: u64 = 1
     while n >= mask {
         if (n & mask) != 0 {
-            let (re, im) = complex_prod(rr, ri, pr, pi)
+            let (re, im) = if use_fma {
+                complex_prod_fma(rr, ri, pr, pi)
+            } else {
+                complex_prod(rr, ri, pr, pi)
+            }
             rr = re
             ri = im
         }
         mask <<= 1
-        let (re, im) = complex_prod(pr, pi, pr, pi)
+        let (re, im) = if use_fma {
+            complex_prod_fma(pr, pi, pr, pi)
+        } else {
+            complex_prod(pr, pi, pr, pi)
+        }
         pr = re
         pi = im
     }
@@ -209,7 +224,7 @@ fn complex_powu(xr: f64, xi: f64, n: u64) -> (f64, f64) {
 
 /// A complex number to a small whole power, CPython's `c_powi`. The
 /// flag is true for zero to a negative power.
-fn complex_powi(xr: f64, xi: f64, n: i64) -> (f64, f64, bool) {
+fn complex_powi(xr: f64, xi: f64, n: i64) -> (f64, f64, bool) needs { Sys } {
     if n > 0 {
         let (re, im) = complex_powu(xr, xi, n.to_u64())
         return (re, im, false)

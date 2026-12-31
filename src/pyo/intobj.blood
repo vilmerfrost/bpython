@@ -491,28 +491,8 @@ fn int_pow_plain(w: World, mut t: Thread, a: Val, b: Val) -> Val
     int_from_big(w, mut t, big_pow(base, e.to_u64()))
 }
 
-/// `x ** y` for an integral nonzero `x` and a negative integral `y`,
-/// rounded correctly from the exact rational value. CPython returns
-/// libm's `pow`, which on rare operands is one ulp away from this.
-fn int_pow_recip(x: f64, y: f64) -> f64 {
-    let e = 0.0 - y
-    let odd = e < 9007199254740992.0 && (e.to_u64() & 1) != 0
-    let neg = x < 0.0 && odd
-    let base = big_abs(big_from_f64(x))
-    if base.mag.len() == 1 && base.mag[0] == 1 {
-        return if neg { -1.0 } else { 1.0 }
-    }
-    // base ** e is at least 2 ** ((bits - 1) * e); past 2 ** 1075 the
-    // reciprocal rounds to zero.
-    let r: f64 = 0.0
-    if e <= 1075.0 && (mag_bits(base.mag) - 1) * e.to_u64() <= 1075 {
-        r = big_true_div(big_from_u64(1), big_pow(base, e.to_u64())).0
-    }
-    if neg { -r } else { r }
-}
-
 /// `a ** b` for a negative `b` and no modulus: a float, computed as
-/// CPython's float power computes it from the operands as floats.
+/// CPython's float power computes it from the operands as floats via libm `pow`.
 fn int_pow_float(w: World, mut t: Thread, a: Val, b: Val) -> Val
     needs { Sys } fails { PyErr } {
     let x = int_to_f64(w, mut t, a)?
@@ -521,7 +501,12 @@ fn int_pow_float(w: World, mut t: Thread, a: Val, b: Val) -> Val
         fail zero_division(w, mut t,
             "0.0 cannot be raised to a negative power")
     }
-    float_new(w, mut t, int_pow_recip(x, y))
+    let e = 0.0 - y
+    let odd = e < 9007199254740992.0 && (e.to_u64() & 1) != 0
+    let neg = x < 0.0 && odd
+    let base = x.abs()
+    let r = if base == 1.0 { 1.0 } else { FcntlHost.libm_pow(base, y) }
+    float_new(w, mut t, if neg { -r } else { r })
 }
 
 /// `pow(a, b, c)` for immediates with `b >= 0` and `c > 0`.

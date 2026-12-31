@@ -19,6 +19,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #ifdef __APPLE__
+#include <mach/mach_time.h>
 #include <sys/event.h>
 #include <uuid/uuid.h>
 #endif
@@ -487,6 +488,63 @@ static const bp_errno_kv g_bp_errnos[] = {
     {"ETIME", ETIME},
 #endif
     {"ENOTRECOVERABLE", ENOTRECOVERABLE}, {"EOWNERDEAD", EOWNERDEAD},
+#ifdef EAUTH
+    {"EAUTH", EAUTH},
+#endif
+#ifdef EBADARCH
+    {"EBADARCH", EBADARCH},
+#endif
+#ifdef EBADEXEC
+    {"EBADEXEC", EBADEXEC},
+#endif
+#ifdef EBADMACHO
+    {"EBADMACHO", EBADMACHO},
+#endif
+#ifdef EBADRPC
+    {"EBADRPC", EBADRPC},
+#endif
+#ifdef EDEVERR
+    {"EDEVERR", EDEVERR},
+#endif
+#ifdef EFTYPE
+    {"EFTYPE", EFTYPE},
+#endif
+#ifdef ENEEDAUTH
+    {"ENEEDAUTH", ENEEDAUTH},
+#endif
+#ifdef ENOATTR
+    {"ENOATTR", ENOATTR},
+#endif
+#ifdef ENOPOLICY
+    {"ENOPOLICY", ENOPOLICY},
+#endif
+#ifdef ENOTCAPABLE
+    {"ENOTCAPABLE", ENOTCAPABLE},
+#endif
+#ifdef EPROCLIM
+    {"EPROCLIM", EPROCLIM},
+#endif
+#ifdef EPROCUNAVAIL
+    {"EPROCUNAVAIL", EPROCUNAVAIL},
+#endif
+#ifdef EPROGMISMATCH
+    {"EPROGMISMATCH", EPROGMISMATCH},
+#endif
+#ifdef EPROGUNAVAIL
+    {"EPROGUNAVAIL", EPROGUNAVAIL},
+#endif
+#ifdef EPWROFF
+    {"EPWROFF", EPWROFF},
+#endif
+#ifdef EQFULL
+    {"EQFULL", EQFULL},
+#endif
+#ifdef ERPCMISMATCH
+    {"ERPCMISMATCH", ERPCMISMATCH},
+#endif
+#ifdef ESHLIBVERS
+    {"ESHLIBVERS", ESHLIBVERS},
+#endif
 };
 
 int32_t bp_errno_const_count(void) {
@@ -1345,6 +1403,64 @@ double bp_sinh(double x) { return sinh(x); }
 double bp_tan(double x) { return tan(x); }
 double bp_tanh(double x) { return tanh(x); }
 double bp_hypot(double x, double y) { return hypot(x, y); }
+double bp_asin(double x) { return asin(x); }
+double bp_acos(double x) { return acos(x); }
+double bp_atan(double x) { return atan(x); }
+double bp_fma(double a, double b, double c) { return fma(a, b, c); }
+
+/* Thread-safe OS strerror(code) into caller buffer; returns byte length or -1. */
+int32_t bp_strerror(int32_t code, uint8_t *buf, size_t cap) {
+    if (buf == NULL || cap == 0) { return -1; }
+    char tmp[256];
+    tmp[0] = '\0';
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *msg = strerror_r((int)code, tmp, sizeof(tmp));
+    if (msg == NULL) { return -1; }
+#else
+    if (strerror_r((int)code, tmp, sizeof(tmp)) != 0 && tmp[0] == '\0') {
+        return -1;
+    }
+    const char *msg = tmp;
+#endif
+    size_t n = strlen(msg);
+    if (n > cap) { n = cap; }
+    if (n > 0) { memcpy(buf, msg, n); }
+    return (int32_t)n;
+}
+
+/* OS strsignal(sig) into caller buffer; returns byte length or -1 if NULL. */
+int32_t bp_strsignal(int32_t sig, uint8_t *buf, size_t cap) {
+    if (buf == NULL || cap == 0) { return -1; }
+    const char *msg = strsignal((int)sig);
+    if (msg == NULL) { return -1; }
+    size_t n = strlen(msg);
+    if (n > cap) { n = cap; }
+    if (n > 0) { memcpy(buf, msg, n); }
+    return (int32_t)n;
+}
+
+/* Platform clock resolution for time.get_clock_info():
+ * kind 0=time, 1=monotonic/perf_counter, 2=process_time, 3=thread_time. */
+double bp_clock_res(int32_t kind) {
+#ifdef __APPLE__
+    if (kind == 1) {
+        mach_timebase_info_data_t tb;
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom != 0) {
+            return (double)tb.numer / (double)tb.denom * 1e-9;
+        }
+        return 1e-9;
+    }
+#endif
+    clockid_t cid = CLOCK_REALTIME;
+    if (kind == 1) { cid = CLOCK_MONOTONIC; }
+    else if (kind == 2) { cid = CLOCK_PROCESS_CPUTIME_ID; }
+    else if (kind == 3) { cid = CLOCK_THREAD_CPUTIME_ID; }
+    struct timespec ts;
+    if (clock_getres(cid, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+    return 1e-9;
+}
 
 /* Native Darwin kqueue/kevent bridge (ENOSYS on Linux). */
 int32_t bp_kqueue(void) {

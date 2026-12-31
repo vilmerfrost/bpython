@@ -1006,6 +1006,7 @@ pub fn importlib_ensure_bootstrapped(w: World, mut t: Thread) needs { Sys } {
             st_rel(w, G_IMP_BOOT_LOCK, 0)
             let wn = ld_acq(w, G_IMP_BOOT_WAITERS)
             if wn > 0 { world_imp_wake(w, wn) }
+            main_materialize_loader(w, mut t)
             return
         }
         let _ = mem_add(w, G_IMP_BOOT_WAITERS, 1)

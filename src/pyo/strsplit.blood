@@ -332,6 +332,13 @@ fn str_join_stream(w: World, mut t: Thread, sep: Val, iterable: Val) -> Val
             first_single = NULL
             let tn = tname(w, x)
             decref(w, mut t, x)
+            // Match CPython's PySequence_Fast ordering: exhaust the rest of the
+            // iterator first so any iterator exception wins over TypeError.
+            loop {
+                let nx = iter_next(w, mut t, it)?
+                if nx.bits == 0 { break }
+                decref(w, mut t, nx)
+            }
             fail type_error2(w, mut t, "sequence item $count: expected str ",
                 "instance, $tn found")
         }
