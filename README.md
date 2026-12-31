@@ -360,6 +360,13 @@ methods, send names relative to the loaded module.
 Omit `tests` to run the whole module. Only unittest accepts this field.
 Send `{"cmd": "quit"}` or close stdin (EOF) for a clean exit (`0`).
 
+In `pytest` mode, the worker supports `unittest.TestCase` subclasses, plain
+`Test*` classes, `test*` functions and methods, xunit setup/teardown hooks,
+and skips raised via `unittest.SkipTest` or `_pytest.outcomes.Skipped`
+(`pytest.skip`, including module-level `allow_module_level=True`). Unhandled
+`pytestmark` decorators (such as `parametrize` or `xfail`) and `async def`
+test functions fail loudly as errors instead of passing silently.
+
 Response (one JSON object per line on stdout):
 
 ```json

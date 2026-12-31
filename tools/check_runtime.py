@@ -806,6 +806,183 @@ class Runtime(unittest.TestCase):
                          (0, 2, 0, 0), qa_rows[2])
         self.assertEqual(len(qa_rows[2]["failures"]), 2, qa_rows[2])
 
+        # Cold Stress #6 regressions:
+        # 1) Async test functions (and coroutine-returning sync wrappers) must error, never pass
+        test_async = self.root / "test_async_repro.py"
+        test_async.write_text(
+            "async def test_x():\n"
+            "    assert False\n"
+            "class TestAsync:\n"
+            "    async def test_meth(self):\n"
+            "        assert False\n"
+            "def test_coro_ret():\n"
+            "    async def inner():\n"
+            "        assert False\n"
+            "    return inner()\n"
+        )
+        # 2) Pytest default python_functions = test* (camelCase/bare test names collected; helpers untouched)
+        test_camel = self.root / "test_camel_repro.py"
+        test_camel.write_text(
+            "def testBug():\n"
+            "    assert False\n"
+            "def helper():\n"
+            "    assert False\n"
+            "class Helper:\n"
+            "    def testIgnored(self):\n"
+            "        assert False\n"
+            "class TestCamel:\n"
+            "    def testMethodBug(self):\n"
+            "        assert False\n"
+            "    def helper(self):\n"
+            "        assert False\n"
+        )
+        # 3) Only unittest.SkipTest or exact _pytest.outcomes.Skipped counts as skip
+        (self.root / "_pytest_helpers.py").write_text(
+            "class Skipped(Exception):\n"
+            "    pass\n"
+        )
+        test_fake_skip = self.root / "test_fake_pytest_skip.py"
+        test_fake_skip.write_text(
+            "import _pytest_helpers\n"
+            "def test_not_skip():\n"
+            "    raise _pytest_helpers.Skipped('user exception')\n"
+        )
+        # 4) Unhandled pytestmark on function, plain class, module, or TestCase errors loudly
+        test_mark_fn = self.root / "test_mark_fn.py"
+        test_mark_fn.write_text(
+            "class _Mark:\n"
+            "    def __init__(self, name):\n"
+            "        self.name = name\n"
+            "def test_val(x=1):\n"
+            "    assert x == 1\n"
+            "test_val.pytestmark = [_Mark('parametrize')]\n"
+        )
+        test_mark_cls = self.root / "test_mark_cls.py"
+        test_mark_cls.write_text(
+            "class _Mark:\n"
+            "    def __init__(self, name):\n"
+            "        self.name = name\n"
+            "class TestMarked:\n"
+            "    pytestmark = [_Mark('xfail')]\n"
+            "    def test_ok(self):\n"
+            "        pass\n"
+        )
+        test_mark_mod = self.root / "test_mark_mod.py"
+        test_mark_mod.write_text(
+            "class _Mark:\n"
+            "    def __init__(self, name):\n"
+            "        self.name = name\n"
+            "pytestmark = [_Mark('usefixtures')]\n"
+            "def test_ok():\n"
+            "    pass\n"
+        )
+        # 5) Module-level skip (unittest.SkipTest and _pytest.outcomes.Skipped with allow_module_level)
+        test_mod_skip_ut = self.root / "test_mod_skip_ut.py"
+        test_mod_skip_ut.write_text(
+            "import unittest\n"
+            "raise unittest.SkipTest('module skipped')\n"
+        )
+        test_mod_skip_pt = self.root / "test_mod_skip_pt.py"
+        test_mod_skip_pt.write_text(
+            "import sys, types\n"
+            "po = types.ModuleType('_pytest.outcomes')\n"
+            "class Skipped(BaseException):\n"
+            "    def __init__(self, msg='', allow_module_level=False):\n"
+            "        super().__init__(msg)\n"
+            "        self.allow_module_level = allow_module_level\n"
+            "po.Skipped = Skipped\n"
+            "sys.modules['_pytest.outcomes'] = po\n"
+            "raise Skipped('no', allow_module_level=True)\n"
+        )
+        test_mod_skip_disallowed = self.root / "test_mod_skip_disallowed.py"
+        test_mod_skip_disallowed.write_text(
+            "import sys, types\n"
+            "po = types.ModuleType('_pytest.outcomes')\n"
+            "class Skipped(BaseException):\n"
+            "    def __init__(self, msg='', allow_module_level=False):\n"
+            "        super().__init__(msg)\n"
+            "        self.allow_module_level = allow_module_level\n"
+            "po.Skipped = Skipped\n"
+            "sys.modules['_pytest.outcomes'] = po\n"
+            "raise Skipped('no', allow_module_level=False)\n"
+        )
+        # 6) Cross-request __annotations__ and mutable dict default isolation on boot functions
+        mut_ann = self.root / "mut_ann.py"
+        mut_ann.write_text(
+            "import json\n"
+            "json.dumps.__annotations__['mark'] = 1\n"
+            "json.decoder.py_scanstring.__defaults__[1]['mark'] = 'X'\n"
+        )
+        check_ann = self.root / "check_ann.py"
+        check_ann.write_text(
+            "import json\n"
+            "print('mark' in json.dumps.__annotations__,"
+            " 'mark' in json.decoder.py_scanstring.__defaults__[1])\n"
+        )
+        test_ann_no_leak = self.root / "test_ann_no_leak.py"
+        test_ann_no_leak.write_text(
+            "import json\n"
+            "def test_must_not_see_ann_leak():\n"
+            "    assert json.dumps.__annotations__.get('mark') == 1\n"
+        )
+
+        cs6_reqs = [
+            {"mode": "pytest", "file": str(test_async)},
+            {"mode": "pytest", "file": str(test_camel)},
+            {"mode": "pytest", "file": str(test_fake_skip)},
+            {"mode": "pytest", "file": str(test_mark_fn)},
+            {"mode": "pytest", "file": str(test_mark_cls)},
+            {"mode": "pytest", "file": str(test_mark_mod)},
+            {"mode": "pytest", "file": str(test_mod_skip_ut)},
+            {"mode": "pytest", "file": str(test_mod_skip_pt)},
+            {"mode": "pytest", "file": str(test_mod_skip_disallowed)},
+            {"mode": "exec", "file": str(mut_ann)},
+            {"mode": "exec", "file": str(check_ann)},
+            {"mode": "pytest", "file": str(test_ann_no_leak)},
+        ]
+        cs6_data = "".join(json.dumps(r) + "\n" for r in cs6_reqs)
+        cs6_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=cs6_data).splitlines()]
+        self.assertEqual(len(cs6_rows), len(cs6_reqs))
+        # 1) Async test functions fail loudly as errors
+        self.assertFalse(cs6_rows[0]["ok"], cs6_rows[0])
+        self.assertEqual((cs6_rows[0]["passed"], cs6_rows[0]["failed"], cs6_rows[0]["errors"], cs6_rows[0]["skipped"]),
+                         (0, 0, 3, 0), cs6_rows[0])
+        for item in cs6_rows[0]["failures"]:
+            self.assertIn("async test functions require pytest-asyncio/anyio", item["traceback"])
+        # 2) test* function and method collection
+        self.assertFalse(cs6_rows[1]["ok"], cs6_rows[1])
+        self.assertEqual((cs6_rows[1]["passed"], cs6_rows[1]["failed"], cs6_rows[1]["errors"], cs6_rows[1]["skipped"]),
+                         (0, 2, 0, 0), cs6_rows[1])
+        fail_names = [f["name"] for f in cs6_rows[1]["failures"]]
+        self.assertTrue(any(n.endswith(".testBug") for n in fail_names), fail_names)
+        self.assertTrue(any(n.endswith(".TestCamel.testMethodBug") for n in fail_names), fail_names)
+        # 3) _pytest_helpers.Skipped must error, not skip
+        self.assertFalse(cs6_rows[2]["ok"], cs6_rows[2])
+        self.assertEqual((cs6_rows[2]["passed"], cs6_rows[2]["failed"], cs6_rows[2]["errors"], cs6_rows[2]["skipped"]),
+                         (0, 0, 1, 0), cs6_rows[2])
+        # 4) Unhandled pytestmark errors loudly on fn/class/module
+        for idx, expected_mark in ((3, "parametrize"), (4, "xfail"), (5, "usefixtures")):
+            self.assertFalse(cs6_rows[idx]["ok"], cs6_rows[idx])
+            self.assertEqual((cs6_rows[idx]["passed"], cs6_rows[idx]["failed"], cs6_rows[idx]["errors"], cs6_rows[idx]["skipped"]),
+                             (0, 0, 1, 0), cs6_rows[idx])
+            self.assertIn(expected_mark, cs6_rows[idx]["failures"][0]["traceback"])
+        # 5) Module-level skips
+        for idx in (6, 7):
+            self.assertTrue(cs6_rows[idx]["ok"], cs6_rows[idx])
+            self.assertEqual((cs6_rows[idx]["passed"], cs6_rows[idx]["failed"], cs6_rows[idx]["errors"], cs6_rows[idx]["skipped"]),
+                             (0, 0, 0, 1), cs6_rows[idx])
+            self.assertEqual(cs6_rows[idx]["failures"], [])
+        self.assertFalse(cs6_rows[8]["ok"], cs6_rows[8])
+        self.assertEqual((cs6_rows[8]["passed"], cs6_rows[8]["failed"], cs6_rows[8]["errors"], cs6_rows[8]["skipped"]),
+                         (0, 0, 1, 0), cs6_rows[8])
+        # 6) __annotations__ and mutable dict default isolation
+        self.assertTrue(cs6_rows[9]["ok"], cs6_rows[9])
+        self.assertTrue(cs6_rows[10]["ok"], cs6_rows[10])
+        self.assertEqual(cs6_rows[10]["stdout"].strip(), "False False")
+        self.assertFalse(cs6_rows[11]["ok"], cs6_rows[11])
+        self.assertEqual((cs6_rows[11]["passed"], cs6_rows[11]["failed"], cs6_rows[11]["errors"], cs6_rows[11]["skipped"]),
+                         (0, 1, 0, 0), cs6_rows[11])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,8 @@ _b_str = str
 _b_id = id
 _b_func_type = types.FunctionType
 _b_method_type = types.MethodType
+_b_coroutine_type = types.CoroutineType
+_b_async_gen_type = types.AsyncGeneratorType
 _b_classmethod = classmethod
 _b_staticmethod = staticmethod
 _b_property = property
@@ -259,11 +261,17 @@ def _restore_class_attrs(cls, saved, saved_items):
 
 
 def _restore_func_snaps(snaps):
-    for fn, orig_code, orig_defaults, orig_kw, orig_kw_items, orig_fd, orig_fd_items, orig_fd_len in snaps:
+    for (fn, orig_code, orig_defaults, def_dicts, orig_kw, orig_kw_items, kw_dicts,
+         orig_fd, orig_fd_items, orig_fd_len,
+         orig_ann_obj, orig_ann, orig_ann_items, orig_ann_len) in snaps:
         if fn.__code__ is not orig_code:
             fn.__code__ = orig_code
         if fn.__defaults__ is not orig_defaults:
             fn.__defaults__ = orig_defaults
+        if def_dicts is not None:
+            for d, dsnap, ditems, dlen in def_dicts:
+                if _b_len(d) != dlen or dlen:
+                    _restore_mod_dict(d, dsnap, ditems)
         if orig_kw is None:
             if fn.__kwdefaults__ is not None:
                 fn.__kwdefaults__ = None
@@ -273,9 +281,22 @@ def _restore_func_snaps(snaps):
                 fn.__kwdefaults__ = _b_dict(orig_kw)
             else:
                 _restore_mod_dict(cur_kw, orig_kw, orig_kw_items)
+            if kw_dicts is not None:
+                for v, vsnap, vitems, vlen in kw_dicts:
+                    if _b_len(v) != vlen or vlen:
+                        _restore_mod_dict(v, vsnap, vitems)
         cur_fd = fn.__dict__
         if _b_len(cur_fd) != orig_fd_len or orig_fd_len:
             _restore_mod_dict(cur_fd, orig_fd, orig_fd_items)
+        cur_ann = fn.__annotations__
+        if orig_ann_obj is not None:
+            if cur_ann is not orig_ann_obj:
+                fn.__annotations__ = orig_ann_obj
+                cur_ann = orig_ann_obj
+            if _b_len(cur_ann) != orig_ann_len or orig_ann_len:
+                _restore_mod_dict(cur_ann, orig_ann, orig_ann_items)
+        elif not _b_isinstance(cur_ann, _b_dict) or _b_len(cur_ann) != 0:
+            fn.__annotations__ = {}
 
 
 def _restore_boot_objects():
@@ -427,16 +448,90 @@ def _run_unittest_module(mod, tests):
 def _is_skip_exc(exc):
     if _b_isinstance(exc, _b_skip_test_cls):
         return True
-    po = _b_sys_modules.get("_pytest.outcomes")
-    if po is not None:
-        ps = _b_getattr(po, "Skipped", None)
-        if _b_isinstance(ps, _b_type) and _b_isinstance(exc, ps):
+    outcomes = _b_sys_modules.get("_pytest.outcomes")
+    if outcomes is not None:
+        cls = _b_getattr(outcomes, "Skipped", None)
+        if _b_isinstance(cls, _b_type) and _b_isinstance(exc, cls):
             return True
-    et = _b_type(exc)
-    if et.__name__ == "Skipped":
-        em = _b_getattr(et, "__module__", "")
-        if _b_isinstance(em, _b_str) and em.startswith("_pytest"):
+    return False
+
+
+def _is_module_skip_exc(exc):
+    if _b_isinstance(exc, _b_skip_test_cls):
+        return True
+    outcomes = _b_sys_modules.get("_pytest.outcomes")
+    if outcomes is not None:
+        cls = _b_getattr(outcomes, "Skipped", None)
+        if _b_isinstance(cls, _b_type) and _b_isinstance(exc, cls):
+            return True if _b_getattr(exc, "allow_module_level", True) else False
+    return False
+
+
+def _collect_marks_from_raw(raw, out):
+    if raw is None:
+        return
+    seq = raw if _b_isinstance(raw, (_b_list, _b_tuple)) else (raw,)
+    for m in seq:
+        if m is None:
+            continue
+        mname = _b_getattr(m, "name", None)
+        if not _b_isinstance(mname, _b_str) or not mname:
+            inner = _b_getattr(m, "mark", None)
+            mname = _b_getattr(inner, "name", None) if inner is not None else None
+        if not _b_isinstance(mname, _b_str) or not mname:
+            mname = _b_type(m).__name__
+        if mname not in out:
+            out.append(mname)
+
+
+def _extract_pytestmarks(obj):
+    marks = []
+    seen = _b_set()
+    cur = obj
+    while cur is not None:
+        cid = _b_id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        if _b_isinstance(cur, _b_method_type):
+            cur = cur.__func__
+            continue
+        if _b_isinstance(cur, _b_type):
+            for base in cur.__mro__:
+                _collect_marks_from_raw(base.__dict__.get("pytestmark"), marks)
+            break
+        _collect_marks_from_raw(_b_getattr(cur, "pytestmark", None), marks)
+        cur = _b_getattr(cur, "__wrapped__", None)
+    return marks
+
+
+def _is_async_callable(fn):
+    seen = _b_set()
+    cur = fn
+    while cur is not None:
+        cid = _b_id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        if _b_isinstance(cur, _b_method_type):
+            cur = cur.__func__
+            continue
+        code = _b_getattr(cur, "__code__", None)
+        if code is not None and (code.co_flags & 0x380):
             return True
+        if _b_type(cur).__name__ == "partial":
+            cur = _b_getattr(cur, "func", None)
+            continue
+        wrapped = _b_getattr(cur, "__wrapped__", None)
+        if wrapped is not None:
+            cur = wrapped
+            continue
+        if not _b_isinstance(cur, _b_func_type):
+            call_attr = _b_getattr(cur, "__call__", None)
+            if call_attr is not None and call_attr is not cur:
+                cur = call_attr
+                continue
+        break
     return False
 
 
@@ -449,10 +544,10 @@ def _collect_plain_class_methods(cls):
             if name in seen:
                 continue
             seen.add(name)
-            if not name.startswith("test_"):
+            if not name.startswith("test"):
                 continue
             raw_attr = _b_getattr(cls, name, None)
-            if _b_callable(raw_attr):
+            if _b_callable(raw_attr) and not _b_isinstance(raw_attr, _b_type):
                 names.append(name)
         if names:
             groups.append(names)
@@ -463,9 +558,21 @@ def _collect_plain_class_methods(cls):
 
 
 def _run_pytest_callable(fn, name, failures):
+    marks = _extract_pytestmarks(fn)
+    if marks:
+        failures.append({
+            "name": name,
+            "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(marks)}\n",
+        })
+        return 0, 0, 1, 0
+    if _is_async_callable(fn):
+        failures.append({
+            "name": name,
+            "traceback": "RuntimeError: async test functions require pytest-asyncio/anyio\n",
+        })
+        return 0, 0, 1, 0
     try:
-        fn()
-        return 1, 0, 0, 0
+        res = fn()
     except _b_BaseException as exc:
         if _is_skip_exc(exc):
             return 0, 0, 0, 1
@@ -474,6 +581,20 @@ def _run_pytest_callable(fn, name, failures):
             return 0, 1, 0, 0
         failures.append({"name": name, "traceback": _safe_format_exc()})
         return 0, 0, 1, 0
+    if _b_isinstance(res, _b_coroutine_type) or _b_isinstance(res, _b_async_gen_type):
+        if _b_isinstance(res, _b_coroutine_type):
+            close = _b_getattr(res, "close", None)
+            if _b_callable(close):
+                try:
+                    close()
+                except _b_BaseException:
+                    pass
+        failures.append({
+            "name": name,
+            "traceback": "RuntimeError: async test functions require pytest-asyncio/anyio\n",
+        })
+        return 0, 0, 1, 0
+    return 1, 0, 0, 0
 
 
 def _hook_takes_arg(hook):
@@ -510,6 +631,15 @@ def _run_pytest_module(mod, mod_name):
     skipped = 0
     failures = []
 
+    mod_marks = _extract_pytestmarks(mod)
+    if mod_marks:
+        errors += 1
+        failures.append({
+            "name": mod_name,
+            "traceback": f"RuntimeError: unsupported pytest mark(s) on module: {', '.join(mod_marks)}\n",
+        })
+        return passed, failed, errors, skipped, failures
+
     items = []
     for attr_name, obj in _b_list(mod.__dict__.items()):
         if _b_isinstance(obj, _b_type) and _b_getattr(obj, "__module__", None) == mod_name:
@@ -522,7 +652,7 @@ def _run_pytest_module(mod, mod_name):
                 meth_names = _collect_plain_class_methods(obj)
                 if meth_names:
                     items.append(("plain", attr_name, obj, meth_names))
-        elif attr_name.startswith("test_") and _b_callable(obj):
+        elif attr_name.startswith("test") and _b_callable(obj) and not _b_isinstance(obj, _b_type):
             if _b_getattr(obj, "__module__", None) == mod_name:
                 items.append(("func", attr_name, obj, None))
 
@@ -555,7 +685,33 @@ def _run_pytest_module(mod, mod_name):
                 loader = _active_test_loader()
                 suite = _b_test_suite_cls()
                 for tc_cls in obj:
-                    suite.addTests(loader.loadTestsFromTestCase(tc_cls))
+                    cls_marks = _extract_pytestmarks(tc_cls)
+                    if cls_marks:
+                        errors += 1
+                        failures.append({
+                            "name": f"{mod_name}.{tc_cls.__name__}",
+                            "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(cls_marks)}\n",
+                        })
+                        continue
+                    tc_names = loader.getTestCaseNames(tc_cls)
+                    has_marked = False
+                    for mname in tc_names:
+                        if _extract_pytestmarks(_b_getattr(tc_cls, mname, None)):
+                            has_marked = True
+                            break
+                    if not has_marked:
+                        suite.addTests(loader.loadTestsFromTestCase(tc_cls))
+                    else:
+                        for mname in tc_names:
+                            m_marks = _extract_pytestmarks(_b_getattr(tc_cls, mname, None))
+                            if m_marks:
+                                errors += 1
+                                failures.append({
+                                    "name": f"{mod_name}.{tc_cls.__name__}.{mname}",
+                                    "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(m_marks)}\n",
+                                })
+                            else:
+                                suite.addTest(tc_cls(mname))
                 res = _BtestResult()
                 suite.run(res)
                 p_cnt, f_cnt, e_cnt, s_cnt = res.counts()
@@ -566,6 +722,21 @@ def _run_pytest_module(mod, mod_name):
                 failures.extend(res.failure_items)
             elif kind == "func":
                 full_name = f"{mod_name}.{item_name}"
+                fn_marks = _extract_pytestmarks(obj)
+                if fn_marks:
+                    errors += 1
+                    failures.append({
+                        "name": full_name,
+                        "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(fn_marks)}\n",
+                    })
+                    continue
+                if _is_async_callable(obj):
+                    errors += 1
+                    failures.append({
+                        "name": full_name,
+                        "traceback": "RuntimeError: async test functions require pytest-asyncio/anyio\n",
+                    })
+                    continue
                 sf_ok = False
                 try:
                     if _b_callable(setup_fn):
@@ -593,6 +764,14 @@ def _run_pytest_module(mod, mod_name):
                 cls_name = item_name
                 cls = obj
                 meth_names = extra
+                cls_marks = _extract_pytestmarks(cls)
+                if cls_marks:
+                    errors += 1
+                    failures.append({
+                        "name": f"{mod_name}.{cls_name}",
+                        "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(cls_marks)}\n",
+                    })
+                    continue
                 setup_cls = _b_getattr(cls, "setup_class", None)
                 teardown_cls = _b_getattr(cls, "teardown_class", None)
                 if _b_callable(setup_cls):
@@ -608,6 +787,22 @@ def _run_pytest_module(mod, mod_name):
                 try:
                     for meth_name in meth_names:
                         full_name = f"{mod_name}.{cls_name}.{meth_name}"
+                        raw_meth = _b_getattr(cls, meth_name, None)
+                        meth_marks = _extract_pytestmarks(raw_meth)
+                        if meth_marks:
+                            errors += 1
+                            failures.append({
+                                "name": full_name,
+                                "traceback": f"RuntimeError: unsupported pytest mark(s): {', '.join(meth_marks)}\n",
+                            })
+                            continue
+                        if _is_async_callable(raw_meth):
+                            errors += 1
+                            failures.append({
+                                "name": full_name,
+                                "traceback": "RuntimeError: async test functions require pytest-asyncio/anyio\n",
+                            })
+                            continue
                         try:
                             inst = cls()
                         except _b_BaseException:
@@ -665,13 +860,38 @@ def _collect_func_snap(fn, seen_funcs, out_funcs):
     if fid in seen_funcs:
         return
     seen_funcs.add(fid)
+    defs = fn.__defaults__
+    def_dicts = None
+    if _b_isinstance(defs, _b_tuple):
+        for d in defs:
+            if _b_isinstance(d, _b_dict):
+                if def_dicts is None:
+                    def_dicts = []
+                dsnap = _b_dict(d)
+                def_dicts.append((d, dsnap, _b_tuple(dsnap.items()), _b_len(dsnap)))
     kw = fn.__kwdefaults__
     kw_snap = _b_dict(kw) if _b_isinstance(kw, _b_dict) else None
     kw_items = _b_tuple(kw_snap.items()) if kw_snap is not None else None
+    kw_dicts = None
+    if kw_snap is not None:
+        for v in kw_snap.values():
+            if _b_isinstance(v, _b_dict):
+                if kw_dicts is None:
+                    kw_dicts = []
+                vsnap = _b_dict(v)
+                kw_dicts.append((v, vsnap, _b_tuple(vsnap.items()), _b_len(vsnap)))
     fd = fn.__dict__
     fd_snap = _b_dict(fd) if _b_isinstance(fd, _b_dict) else {}
     fd_items = _b_tuple(fd_snap.items())
-    out_funcs.append((fn, fn.__code__, fn.__defaults__, kw_snap, kw_items, fd_snap, fd_items, _b_len(fd_snap)))
+    ann = _b_getattr(fn, "__annotations__", None)
+    ann_obj = ann if _b_isinstance(ann, _b_dict) else None
+    ann_snap = _b_dict(ann_obj) if ann_obj is not None else {}
+    ann_items = _b_tuple(ann_snap.items())
+    out_funcs.append((
+        fn, fn.__code__, defs, def_dicts, kw_snap, kw_items, kw_dicts,
+        fd_snap, fd_items, _b_len(fd_snap),
+        ann_obj, ann_snap, ann_items, _b_len(ann_snap),
+    ))
     wrapped = _b_getattr(fn, "__wrapped__", None)
     if _b_isinstance(wrapped, _b_func_type):
         _collect_func_snap(wrapped, seen_funcs, out_funcs)
@@ -911,13 +1131,24 @@ def _handle_request(req, seq):
         elif mode == "pytest":
             try:
                 mod = _load_isolated_module(filepath, mod_name)
-                passed, failed, errors, skipped, failures = _run_pytest_module(mod, mod_name)
-            except _b_BaseException:
-                errors = 1
-                failures.append({
-                    "name": filepath,
-                    "traceback": _safe_format_exc(),
-                })
+            except _b_BaseException as exc:
+                if _is_module_skip_exc(exc):
+                    skipped = 1
+                else:
+                    errors = 1
+                    failures.append({
+                        "name": filepath,
+                        "traceback": _safe_format_exc(),
+                    })
+            else:
+                try:
+                    passed, failed, errors, skipped, failures = _run_pytest_module(mod, mod_name)
+                except _b_BaseException:
+                    errors = 1
+                    failures.append({
+                        "name": filepath,
+                        "traceback": _safe_format_exc(),
+                    })
         else:
             try:
                 mod = _load_isolated_module(filepath, mod_name)
