@@ -281,7 +281,9 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
             let unp_n = nxt >> 8
             let tp = obj_type(w, it.bits)
             if tp == T_ENUMERATE && unp_n == 2 {
-                if jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ENUM_LIST)? {
+                if (ld(w, ev.instr + ev.ipc + 1) & FOR_CACHE_NO_JIT) == 0
+                    && (ld(w, it.bits + OB_SHARED) & OBF_ITER_NO_JIT) == 0
+                    && jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ENUM_LIST)? {
                     return
                 }
                 let a = it.bits
@@ -307,12 +309,42 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                     return
                 }
             } else if tp == T_ZIP && ld(w, it.bits + ZIP_STRICT) == 0 {
-                if unp_n == 2 && jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ZIP_LIST2)? {
+                if unp_n == 2
+                    && (ld(w, ev.instr + ev.ipc + 1) & FOR_CACHE_NO_JIT) == 0
+                    && (ld(w, it.bits + OB_SHARED) & OBF_ITER_NO_JIT) == 0
+                    && jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_ZIP_LIST2)? {
                     return
                 }
                 let iters = ldv(w, it.bits + ZIP_ITERS)
                 if iters.bits != 0 && tuple_len(w, iters.bits) == unp_n
                     && unp_n >= 2 && unp_n <= 4 {
+                    if unp_n == 2 {
+                        let it0 = tuple_get(w, iters.bits, 0)
+                        let it1 = tuple_get(w, iters.bits, 1)
+                        if it0.is_ptr() && it1.is_ptr()
+                            && obj_type(w, it0.bits) == T_LIST_ITER
+                            && obj_type(w, it1.bits) == T_LIST_ITER {
+                            let x0 = listiter_next(w, mut t, it0)
+                            if x0.bits == 0 {
+                                let _ = pop(w, mut ev)
+                                decref(w, mut t, it)
+                                ev.pc += arg + 2
+                                return
+                            }
+                            let x1 = listiter_next(w, mut t, it1)
+                            if x1.bits == 0 {
+                                decref(w, mut t, x0)
+                                let _ = pop(w, mut ev)
+                                decref(w, mut t, it)
+                                ev.pc += arg + 2
+                                return
+                            }
+                            push(w, mut ev, x1)
+                            push(w, mut ev, x0)
+                            ev.pc += 3
+                            return
+                        }
+                    }
                     incref(w, t, iters)
                     let vals: [Val; 4] = [NULL, NULL, NULL, NULL]
                     let got: u64 = 0
@@ -379,21 +411,28 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
         if tp == T_RANGE_ITER {
             if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
                 && ld(w, it.bits + RANGEITER_LEN) >= JIT_MIN_RANGE_LEN {
-                if ld(w, ev.instr + ev.ipc + 1) == OP_CACHE
+                let fc = ld(w, ev.instr + ev.ipc + 1)
+                if (fc & FOR_CACHE_NO_JIT) == 0
+                    && (ld(w, it.bits + OB_SHARED) & OBF_ITER_NO_JIT) == 0
                     && jit_try_run_range_loop(w, mut t, mut ev, arg)? {
                     return
                 }
-                if jit_try_run_dict_range_loop(w, mut t, mut ev, arg)? {
+                if (fc & FOR_CACHE_NO_DICT_RANGE) == 0
+                    && jit_try_run_dict_range_loop(w, mut t, mut ev, arg)? {
                     return
                 }
             }
             rangeiter_next(w, mut t, it)
         } else if tp == T_LIST_ITER && ld(w, G_THREADED) == 0 {
             if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0 {
-                if jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_LIST)? {
+                let fc = ld(w, ev.instr + ev.ipc + 1)
+                if (fc & FOR_CACHE_NO_JIT) == 0
+                    && (ld(w, it.bits + OB_SHARED) & OBF_ITER_NO_JIT) == 0
+                    && jit_try_run_seq_loop(w, mut t, mut ev, arg, JLK_LIST)? {
                     return
                 }
-                if jit_try_run_dict_list_loop(w, mut t, mut ev, arg)? {
+                if (fc & FOR_CACHE_NO_DICT_LIST) == 0
+                    && jit_try_run_dict_list_loop(w, mut t, mut ev, arg)? {
                     return
                 }
             }
@@ -1500,7 +1539,7 @@ pub fn op_build_map(w: World, mut t: Thread, mut ev: Eval, n: u64)
     let d = dict_new(w, mut t)
     if n == 0 {
         let hint = comp_iter_hint(w, ev)
-        if hint > 3 && hint <= 1_000_000
+        if hint > 3 && hint <= 65_536
             && hint * 6 < (heap_room(w) >> 2) {
             dict_reserve(w, mut t, d.bits, hint)
         }

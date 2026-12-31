@@ -421,3 +421,305 @@ ok = dict_checks()
         assert v.bits != 0 && v.is_int() && v.int() == 1
     }
 }
+
+test "round4 blockers 1-4, 6, 7: zip alias, reentrant __del__, slot alias, reentrant __eq__, mixed loops" {
+    provide { Sys } {
+        let src = r#"
+# Blocker 1: zip(it, it) must not alias the same list iterator
+it = iter([1, 2] * 300)
+assert sum(a * b for a, b in zip(it, it)) == 600
+
+# Blocker 2a: __del__ calling L.clear() during jit_dict list loop
+L = [f"k{i}" for i in range(400)]
+class ClearListBomb:
+    def __del__(self):
+        L.clear()
+d_l = {"k0": ClearListBomb()}
+k_last = None
+for k_last in L:
+    d_l[k_last] = 1
+assert k_last == "k0" and len(L) == 0 and len(d_l) == 1
+
+# Blocker 2b: __del__ inserting into d during jit_dict list and range loops
+def test_del_insert():
+    L2 = [f"k{i}" for i in range(400)]
+    d2 = {}
+    class InsBomb:
+        def __del__(self):
+            d2["injected"] = 999
+    d2["k5"] = InsBomb()
+    for k in L2:
+        d2[k] = 1
+    assert len(d2) == 401 and d2["injected"] == 999
+
+    d3 = {}
+    class InsBombR:
+        def __del__(self):
+            d3["injected"] = 888
+    d3[5] = InsBombR()
+    for i in range(400):
+        d3[i] = 1
+    assert len(d3) == 401 and d3["injected"] == 888
+
+test_del_insert()
+
+# Blocker 2c: __del__ clearing d during jit_dict list and range loops
+def test_del_clear():
+    L3 = [f"k{i}" for i in range(400)]
+    d4 = {}
+    class ClrBomb:
+        def __del__(self):
+            d4.clear()
+    d4["k5"] = ClrBomb()
+    for k in L3:
+        d4[k] = 1
+    assert len(d4) == 394 and ("k0" not in d4) and ("k5" not in d4) and ("k6" in d4)
+
+    d5 = {}
+    class ClrBombR:
+        def __del__(self):
+            d5.clear()
+    d5[5] = ClrBombR()
+    for i in range(400):
+        d5[i] = 1
+    assert len(d5) == 394 and (0 not in d5) and (5 not in d5) and (6 in d5)
+
+test_del_clear()
+
+# Blocker 3: aliased loop variable slots must not enter jit_dict
+def test_slot_alias():
+    d = {}
+    got_te = False
+    try:
+        for d in range(300):
+            d[d] = 1
+    except TypeError:
+        got_te = True
+    assert got_te and d == 0
+
+    d_ones = {i: 1 for i in range(300)}
+    for i in range(300):
+        i += d_ones[i]
+    assert i == 300
+
+test_slot_alias()
+
+# Blocker 4: huge range does not upfront-OOM before break/iteration
+d_huge = {}
+for i in range(1 << 49):
+    d_huge[i] = 1
+    if i >= 500:
+        break
+assert len(d_huge) == 501
+
+# Blocker 6: key remains findable when re-entrant __eq__ fills remembered dummy slot
+d_eq = {}
+class ReEqKey:
+    def __init__(self, tag, trigger=False):
+        self.tag = tag
+        self.trigger = trigger
+    def __hash__(self):
+        return 42
+    def __eq__(self, other):
+        if self.trigger and isinstance(other, ReEqKey) and other.tag == "B":
+            d_eq[ReEqKey("C")] = 3
+        return self.tag == other.tag
+
+k0 = ReEqKey("Z")
+d_eq[k0] = 0
+kA = ReEqKey("A", trigger=True)
+d_eq[kA] = 1
+del d_eq[k0]
+kB = ReEqKey("B")
+d_eq[kB] = 2
+assert (kA in d_eq) and (kB in d_eq) and (ReEqKey("C") in d_eq) and len(d_eq) == 3 and d_eq[kB] == 2
+
+# Blocker 7: mixed-type enumerate, zip, and bool/int lists compute exact results
+mx_e = [i if (i & 1) == 0 else float(i) for i in range(1000)]
+s_me = 0.0
+for idx, v in enumerate(mx_e):
+    s_me += v
+assert abs(s_me - 499500.0) < 1e-6
+
+mx_z = [float(i) if (i & 1) == 0 else i for i in range(1000)]
+s_mz = 0.0
+for a, b in zip(mx_e, mx_z):
+    s_mz += a + b
+assert abs(s_mz - 999000.0) < 1e-6
+
+mx_b = [True if (i & 1) == 0 else i for i in range(1000)]
+s_mb = 0
+for x in mx_b:
+    s_mb += x
+assert s_mb == sum(mx_b)
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+test "round4 phase2: FP-pinned JIT (including s=0 promotion), str dict lookup, exact SWAR JSON, SIMD regex" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        builtins_init(w, mut t)
+        let src = r#"
+# Float loop starting with integer s = 0 must JIT-compile after iter 0 promotion!
+def float_s0_fn(n):
+    s = 0
+    for i in range(n):
+        x = i * 0.001
+        s += x * x - x * 0.5 + 1.0
+    return s
+
+def float_f0_fn(n):
+    s = 0.0
+    for i in range(n):
+        x = i * 0.001
+        s += x * x - x * 0.5 + 1.0
+    return s
+
+r_s0 = float_s0_fn(2000)
+r_f0 = float_f0_fn(2000)
+assert isinstance(r_s0, float) and abs(r_s0 - r_f0) < 1e-9
+
+# Float division by 0.0 raises ZeroDivisionError; NaN division/truthiness exact
+def float_edge():
+    z_err = False
+    try:
+        a = 1.0
+        for i in range(400):
+            d = 0.0 if i == 350 else 2.0
+            a = a / d
+    except ZeroDivisionError:
+        z_err = True
+    assert z_err
+    nan = float('nan')
+    nz = 0
+    tn = 0
+    nt = 0
+    for i in range(400):
+        v = -0.0 if (i & 1) == 0 else nan
+        if v:
+            tn += 1
+        if not v:
+            nt += 1
+        if (1.0 / nan) != (1.0 / nan):
+            nz += 1
+    assert tn == 200 and nt == 200 and nz == 400
+    # 6 float vars to exercise both FP regs and spills
+    a0, a1, a2, a3, a4, a5 = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0
+    for i in range(400):
+        t0 = a0 + 0.25
+        a0 = a1 - 0.125
+        a1 = a2 + 0.5
+        a2 = a3 * 1.0
+        a3 = a4 - 0.25
+        a4 = a5 + 0.125
+        a5 = t0
+    assert abs((a0 + a1 + a2 + a3 + a4 + a5) - (21.0 + 400 * 0.5)) < 1e-6
+
+float_edge()
+
+# String-key dict lookup sum (local & global) + KeyError deopt
+G_STR_DICT = {f"k{i}": i for i in range(600)}
+def str_lookup_checks():
+    ks = [f"k{i}" for i in range(600)]
+    d_loc = {k: i * 2 for i, k in enumerate(ks)}
+    s1 = 0
+    for k in ks:
+        s1 += d_loc[k]
+    assert s1 == 600 * 599
+    s2 = 0
+    for k in ks:
+        s2 += G_STR_DICT[k]
+    assert s2 == 600 * 599 // 2
+    # Missing key still raises KeyError
+    ks_bad = ks + ["missing_key"]
+    got_ke = False
+    try:
+        for k in ks_bad:
+            s2 += d_loc[k]
+    except KeyError:
+        got_ke = True
+    assert got_ke
+    # Non-int value deopts cleanly to float sum
+    d_mix = dict(d_loc)
+    d_mix["k300"] = 1.5
+    s3 = 0
+    for k in ks:
+        s3 += d_mix[k]
+    assert abs(s3 - (600 * 599 - 600 + 1.5)) < 1e-9
+
+str_lookup_checks()
+
+# Exact IEEE-754 halfway & SWAR 8/4-digit JSON float cases + mixed array rewind
+class Ctx:
+    strict = True
+    object_hook = None
+    object_pairs_hook = None
+    parse_float = float
+    parse_int = int
+    parse_constant = None
+    memo = {}
+scan = make_scanner(Ctx())
+def jloads(s):
+    v, end = scan(s, 0)
+    assert end == len(s)
+    return v
+
+exact_cases = [
+    ("0.0", 0.0),
+    ("-0.0", -0.0),
+    ("12345678.12345678", 12345678.12345678),
+    ("1234.5678", 1234.5678),
+    ("0.00000001", 1e-8),
+    ("0.0000000012345678", 1.2345678e-9),
+    ("9007199254740992.0", 9007199254740992.0),
+    ("9007199254740993.0", 9007199254740993.0),
+    ("1.0000000000000001", 1.0000000000000001),
+    ("2.2250738585072014e-308", 2.2250738585072014e-308),
+    ("1.7976931348623157e+308", 1.7976931348623157e+308),
+    ("18014398509481984.0", 18014398509481984.0),
+    ("1.50000000000000011102230246251565404236316680908203125", 1.5),
+]
+j_arr = "[" + ",".join(s for s, _ in exact_cases) + "]"
+parsed = jloads(j_arr)
+assert len(parsed) == len(exact_cases)
+for (txt, exp), got in zip(exact_cases, parsed):
+    assert got == exp and str(got) == str(exp)
+
+# Mixed array starting with numbers triggers packed->general rewind cleanly
+assert jloads('[1, 2.5, "abc", true, null, {"k": 7}]') == [1, 2.5, "abc", True, None, {"k": 7}]
+# Repeated JSON records with nested lists & dicts
+recs = jloads("[" + ",".join(f'{{"id":{i},"tags":["a","b"],"meta":{{"k":{i}}}}}' for i in range(40)) + "]")
+assert len(recs) == 40 and recs[39]["meta"]["k"] == 39 and recs[39]["tags"] == ["a", "b"]
+ok = 1
+"#
+        let co = compile_str(w, mut t, src, "<r4-p2>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        dict_put_text(w, mut t, g.bits, "make_scanner", ptr(T_JSON_SCANNER))
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        assert t.jit_cache.len() >= 2
+        let k = str_new(w, mut t, "ok")
+        defer decref(w, mut t, k)
+        let v = dict_get(w, mut t, g.bits, k)?
+        assert v.bits != 0 && v.is_int() && v.int() == 1
+        // Direct NEON/SSE2 SIMD regex prefix scanner check (dense + >8-byte matches)
+        let rtxt = "xx id=1id=22 id=abc id=345678901234567890 id=99 end"
+        let rbs: [u8] = rtxt
+        let pfx: [u8] = "id="
+        let spans: Vec<u64> = Vec.filled(64, 0u64)
+        let cnt = FcntlHost.sre_findall_prefix_u8(rbs, 0, rbs.len(), pfx, 2, 0i32, 1, 100, 1i32, mut spans)
+        assert cnt == 4
+        assert spans[0] == 6 && spans[1] == 7
+        assert spans[2] == 10 && spans[3] == 12
+        assert spans[4] == 23 && spans[5] == 41
+        assert spans[6] == 45 && spans[7] == 47
+    }
+}

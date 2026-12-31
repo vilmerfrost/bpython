@@ -301,6 +301,7 @@ pub fn alloc_words(w: World, mut t: Thread, pre: u64, n: u64) -> u64
     needs { Sys } {
     let total = pre + n
     let c = size_class(total)
+    if c >= N_SIZE_CLASSES { fatal("out of memory: the heap is exhausted") }
     let b = take_block(w, mut t, c)
     mem_fill(w, b, total, 0)
     st(w, b + pre - 1, c | HDR_LIVE | (pre << HDR_PRE_SHIFT))
@@ -319,6 +320,7 @@ pub fn alloc_words_raw(w: World, mut t: Thread, pre: u64, n: u64) -> u64
     needs { Sys } {
     let total = pre + n
     let c = size_class(total)
+    if c >= N_SIZE_CLASSES { fatal("out of memory: the heap is exhausted") }
     let b = take_block(w, mut t, c)
     if pre > 1 { mem_fill(w, b, pre - 1, 0) }
     st(w, b + pre - 1, c | HDR_LIVE | (pre << HDR_PRE_SHIFT))
@@ -334,6 +336,7 @@ pub fn alloc_words_raw(w: World, mut t: Thread, pre: u64, n: u64) -> u64
 /// about to overwrite all of them.
 pub fn alloc_raw(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     let c = size_class(n + 1)
+    if c >= N_SIZE_CLASSES { fatal("out of memory: the heap is exhausted") }
     let b = take_block(w, mut t, c)
     st(w, b, c | HDR_LIVE | (1 << HDR_PRE_SHIFT))
     t.alloc_blocks += 1

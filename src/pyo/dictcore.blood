@@ -302,6 +302,7 @@ fn dict_find_slot_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
                 let k = ldv(w, e + E_KEY)
                 if k.bits == key.bits { return (e, i, lk) }
                 if ldi(w, e + E_HASH) == hash {
+                    let ver = dict_ensure_version(w, d)
                     incref(w, t, k)
                     obj_unlock(w, mut t, d, lk)
                     let same = try { obj_eq(w, mut t, k, key)? } catch {
@@ -318,6 +319,11 @@ fn dict_find_slot_held(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
                         break
                     }
                     if same { return (e, i, lk) }
+                    if ld(w, d + DICT_VERSION) != ver {
+                        // Re-entrant __eq__ mutated the dict (e.g. filled first_dummy):
+                        // discard remembered dummy slot so insert uses a freshly probed empty slot.
+                        have_dummy = false
+                    }
                 }
             }
             perturb = perturb >> 5
@@ -373,7 +379,7 @@ fn dk_empty_slot(w: World, keys: u64, hash: i64) -> u64 {
 
 fn dk_size_for(want: u64) -> u64 {
     let size = DK_MIN_SIZE
-    while size < want { size = size << 1 }
+    while size < want && size < (1u64 << 32) { size = size << 1 }
     size
 }
 
@@ -411,7 +417,7 @@ fn dict_append_at(w: World, mut t: Thread, d: u64, key: Val, hash: i64,
     let slot = slot0
     if keys == 0 || ld(w, keys + DK_USABLE) == 0 {
         let used = ld(w, d + DICT_USED)
-        let want = if used >= 50_000 { used * 4 } else { used * 3 }
+        let want = if used >= 50_000 { used * 2 } else { used * 3 }
         dict_resize(w, mut t, d, want)
         keys = ld(w, d + DICT_KEYS)
         slot = dk_empty_slot(w, keys, hash)
@@ -571,7 +577,7 @@ pub fn dict_set_imm_int_steal(w: World, mut t: Thread, d: u64, key: Val,
     }
     if ld(w, keys + DK_USABLE) == 0 {
         let used = ld(w, d + DICT_USED)
-        let want = if used >= 50_000 { used * 4 } else { used * 3 }
+        let want = if used >= 50_000 { used * 2 } else { used * 3 }
         dict_resize(w, mut t, d, want)
         keys = ld(w, d + DICT_KEYS)
         entries = dk_entries(w, keys)
@@ -829,7 +835,7 @@ pub fn dict_set_str_steal(w: World, mut t: Thread, d: u64, key: Val,
         let usable = ld(w, keys + DK_USABLE)
         if usable == 0 {
             let used = ld(w, d + DICT_USED)
-            let want = if used >= 50_000 { used * 4 } else { used * 3 }
+            let want = if used >= 50_000 { used * 2 } else { used * 3 }
             dict_resize(w, mut t, d, want)
             keys = ld(w, d + DICT_KEYS)
             empty_slot = dk_empty_slot(w, keys, hash)
@@ -966,12 +972,14 @@ pub fn dict_pop_last(w: World, mut t: Thread, d: u64) -> (Val, Val)
 
 /// Makes room for `n` more entries, so that adding them does not resize.
 pub fn dict_reserve(w: World, mut t: Thread, d: u64, n: u64) needs { Sys } {
-    if n == 0 { return }
+    if n == 0 || n > (1u64 << 28) { return }
     let lk = obj_lock(w, mut t, d)
     defer obj_unlock(w, mut t, d, lk)
     let keys = ld(w, d + DICT_KEYS)
     if keys != 0 && ld(w, keys + DK_USABLE) >= n { return }
-    let total = dict_len(w, d) + n
+    let used = dict_len(w, d)
+    if used > (1u64 << 28) { return }
+    let total = used + n
     dict_resize(w, mut t, d, total + (total >> 1) + 1)
 }
 

@@ -109,6 +109,7 @@ pub linear struct Thread {
     /// Reusable scratch buffers for SIMD JSON tape & SIMD regex span scanning.
     pub simd_bytes: std.bytes.Bytes
     pub simd_u64: Vec<u64>
+    pub simd_words: Vec<u64>
     /// Reusable GC scratch buffers to avoid Vec reallocations on every collection.
     pub gc_objs: Vec<u64>
     pub gc_refs: Vec<i64>
@@ -172,6 +173,7 @@ pub fn Thread.new(tid: u64) -> Thread {
         jit_buf2: [],
         simd_bytes: std.bytes.Bytes.new(),
         simd_u64: [],
+        simd_words: [],
         gc_objs: [],
         gc_refs: [],
         gc_children: [],

@@ -131,6 +131,101 @@ pub fn str_new_ascii_slice(w: World, mut t: Thread, bs: [u8], off: u64,
     ptr(a)
 }
 
+/// Extracts up to 8 little-endian bytes from word slice `words` starting at `byte_off`.
+@inline(always)
+pub fn words_load_u64_unaligned(words: [u64], byte_off: u64) -> u64 {
+    let wi = byte_off >> 3
+    let bi = byte_off & 7
+    let lo = words[wi]
+    if bi == 0 { return lo }
+    let sh = bi << 3
+    let hi = if wi + 1 < words.len() { words[wi + 1] << (64 - sh) } else { 0u64 }
+    (lo >> sh) | hi
+}
+
+/// Fast exact ASCII `str` creation directly from a `u64` word slice (no `Bytes` copy),
+/// using inline thread-local freelist pop & bump fast paths when tracemalloc is inactive.
+@inline
+pub fn str_new_ascii_from_words(w: World, mut t: Thread, words: [u64],
+    byte_off: u64, len: u64, tm_active: bool) -> Val needs { Sys } {
+    if len == 0 {
+        let e = ld(w, G_EMPTY_STR)
+        if e != 0 { return ptr(e) }
+    }
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    if len <= 8 && len > 0 {
+        let c: u64 = STR_DATA + 2 // PRE_PLAIN (1) + STR_DATA (5) + 1 = 7 words
+        let a: u64 = if !tm_active {
+            let fl = t.free[c].len()
+            if fl > 0 {
+                let b = t.free[c][fl - 1]
+                t.free[c].truncate(fl - 1)
+                t.alloc_blocks += 1
+                m[b].store(c | HDR_LIVE | (PRE_PLAIN << HDR_PRE_SHIFT), .Relaxed)
+                b + PRE_PLAIN
+            } else if t.bump + c <= t.bump_end {
+                let b = t.bump
+                t.bump = b + c
+                t.alloc_blocks += 1
+                m[b].store(c | HDR_LIVE | (PRE_PLAIN << HDR_PRE_SHIFT), .Relaxed)
+                b + PRE_PLAIN
+            } else {
+                alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + 1)
+            }
+        } else {
+            alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + 1)
+        }
+        m[a + OB_REF].store(1, .Relaxed)
+        m[a + OB_SHARED].store((1 << STR_INFO_SHIFT) | STR_ASCII, .Relaxed)
+        m[a + OB_TYPE].store(T_STR, .Relaxed)
+        m[a + STR_HASH].store(0, .Relaxed)
+        m[a + STR_LEN].store(len, .Relaxed)
+        let raw = words_load_u64_unaligned(words, byte_off)
+        let w0 = if len == 8 { raw } else { raw & ((1u64 << (len * 8)) - 1) }
+        m[a + STR_DATA].store(w0, .Relaxed)
+        return ptr(a)
+    }
+    let dw = (len + 7) >> 3
+    let tot = PRE_PLAIN + STR_DATA + dw
+    let a: u64 = if !tm_active && tot <= EXACT_CLASSES {
+        let fl = t.free[tot].len()
+        if fl > 0 {
+            let b = t.free[tot][fl - 1]
+            t.free[tot].truncate(fl - 1)
+            t.alloc_blocks += 1
+            m[b].store(tot | HDR_LIVE | (PRE_PLAIN << HDR_PRE_SHIFT), .Relaxed)
+            b + PRE_PLAIN
+        } else if t.bump + tot <= t.bump_end {
+            let b = t.bump
+            t.bump = b + tot
+            t.alloc_blocks += 1
+            m[b].store(tot | HDR_LIVE | (PRE_PLAIN << HDR_PRE_SHIFT), .Relaxed)
+            b + PRE_PLAIN
+        } else {
+            alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)
+        }
+    } else {
+        alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)
+    }
+    m[a + OB_REF].store(1, .Relaxed)
+    m[a + OB_SHARED].store((1 << STR_INFO_SHIFT) | STR_ASCII, .Relaxed)
+    m[a + OB_TYPE].store(T_STR, .Relaxed)
+    m[a + STR_HASH].store(0, .Relaxed)
+    m[a + STR_LEN].store(len, .Relaxed)
+    let j: u64 = 0
+    while j + 8 <= len {
+        m[a + STR_DATA + (j >> 3)].store(
+            words_load_u64_unaligned(words, byte_off + j), .Relaxed)
+        j += 8
+    }
+    if j < len {
+        let rem = len - j
+        let raw = words_load_u64_unaligned(words, byte_off + j)
+        m[a + STR_DATA + dw - 1].store(raw & ((1u64 << (rem * 8)) - 1), .Relaxed)
+    }
+    ptr(a)
+}
+
 @inline
 pub fn str_char(w: World, a: u64, i: u64) -> u32 {
     let kind = str_kind(w, a)
@@ -463,13 +558,18 @@ pub fn hash_words(w: World, at: u64, n: u64, len: u64) -> i64 {
 }
 
 pub fn str_hash(w: World, a: u64) -> i64 {
-    let info = ld_acq(w, a + STR_INFO)
+    let mt = ld(w, G_THREADED) != 0
+    let info = if mt { ld_acq(w, a + STR_INFO) } else { ld(w, a + STR_INFO) }
     if (info & STR_HASHED) != 0 { return ldi(w, a + STR_HASH) }
     let n = str_len(w, a)
     let words = str_data_words(n, (info & STR_KIND_MASK) >> STR_INFO_SHIFT)
     let h = if n == 0 { 0 } else { hash_words(w, a + STR_DATA, words, n) }
     sti(w, a + STR_HASH, h)
-    let _ = mem_or(w, a + STR_INFO, STR_HASHED)
+    if mt {
+        let _ = mem_or(w, a + STR_INFO, STR_HASHED)
+    } else {
+        st(w, a + STR_INFO, info | STR_HASHED)
+    }
     h
 }
 
@@ -557,7 +657,7 @@ pub fn names_init(w: World, mut t: Thread) needs { Sys } {
     let mask = ld(w, G_INTERN_CAP) - 1
     let used = ld(w, G_INTERN_USED)
     for i in 0..N_STATIC_NAMES {
-        let bs = std.bytes.of_str(static_name_text(i))
+        let bs: [u8] = static_name_text(i)
         let len = bs.len()
         let dw = (len + 7) >> 3
         let a = alloc_words_raw(w, mut t, PRE_PLAIN, STR_DATA + dw)

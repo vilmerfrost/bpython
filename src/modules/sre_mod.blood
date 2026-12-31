@@ -1145,21 +1145,31 @@ fn sre_try_simd_findall_u8(w: World, mut t: Thread, string: Val, inp: SreInput,
                     }
                     if end_ok {
                         let slen = e - s
-                        let bs = std.mem.replace(mut t.simd_bytes, std.bytes.Bytes.new())
-                        bs.clear()
-                        wbytes_out(w, inp.data, s, slen, mut bs)
+                        let start_w = s >> 3
+                        let base_off = s & 7
+                        let end_w = (e + 7) >> 3
+                        let nwords = end_w - start_w
+                        let words = std.mem.replace(mut t.simd_words, [])
+                        if words.len() < nwords {
+                            words = Vec.filled(nwords, 0u64)
+                        }
+                        let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+                        let data = inp.data + start_w
+                        for k in 0..nwords {
+                            words[k] = m[data + k].load(.Relaxed)
+                        }
                         let spans = std.mem.replace(mut t.simd_u64, [])
                         let need = (slen / 8 + 128) * 2
                         if spans.len() < need {
                             spans = Vec.filled(need, 0u64)
                         }
-                        let count = FcntlHost.sre_findall_prefix_u8(bs.view_of(), 0, slen,
+                        let count = FcntlHost.sre_findall_prefix_u64(words, base_off, slen,
                             pfx, anchor, mode, minc, maxc,
                             if groups == 1 { 1i32 } else { 0i32 }, mut spans)
                         while count == -2 {
                             let ncap = spans.len() * 2
                             spans = Vec.filled(ncap, 0u64)
-                            count = FcntlHost.sre_findall_prefix_u8(bs.view_of(), 0, slen,
+                            count = FcntlHost.sre_findall_prefix_u64(words, base_off, slen,
                                 pfx, anchor, mode, minc, maxc,
                                 if groups == 1 { 1i32 } else { 0i32 }, mut spans)
                         }
@@ -1168,17 +1178,18 @@ fn sre_try_simd_findall_u8(w: World, mut t: Thread, string: Val, inp: SreInput,
                             let n = count.to_u64()
                             let lst = list_with_cap_untracked(w, mut t, n)
                             let lbuf = ld(w, lst.bits + LIST_BUF)
-                            let raw: [u8] = bs.view_of()
+                            let tm_active = ld(w, G_TM_ACTIVE) != 0
                             for i in 0..n {
                                 let gs = spans[i * 2]
                                 let ge = spans[i * 2 + 1]
-                                let sv = str_new_ascii_slice(w, mut t, raw, gs, ge - gs)
-                                stv(w, lbuf + i, sv)
+                                let sv = str_new_ascii_from_words(w, mut t, words,
+                                    base_off + gs, ge - gs, tm_active)
+                                m[lbuf + i].store(sv.bits, .Relaxed)
                             }
-                            st(w, lst.bits + LIST_LEN, n)
+                            m[lst.bits + LIST_LEN].store(n, .Relaxed)
                             out_lst = lst
                         }
-                        t.simd_bytes = move bs
+                        t.simd_words = move words
                         t.simd_u64 = move spans
                         if out_lst.bits != 0 { return out_lst }
                     }
@@ -1228,22 +1239,32 @@ fn sre_try_simd_findall_u8(w: World, mut t: Thread, string: Val, inp: SreInput,
                             }
                             if ok && code[p3] == SRE_OP_SUCCESS {
                                 let slen = e - s
-                                let bs = std.mem.replace(mut t.simd_bytes, std.bytes.Bytes.new())
-                                bs.clear()
-                                wbytes_out(w, inp.data, s, slen, mut bs)
+                                let start_w = s >> 3
+                                let base_off = s & 7
+                                let end_w = (e + 7) >> 3
+                                let nwords = end_w - start_w
+                                let words = std.mem.replace(mut t.simd_words, [])
+                                if words.len() < nwords {
+                                    words = Vec.filled(nwords, 0u64)
+                                }
+                                let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+                                let data = inp.data + start_w
+                                for k in 0..nwords {
+                                    words[k] = m[data + k].load(.Relaxed)
+                                }
                                 let spans = std.mem.replace(mut t.simd_u64, [])
                                 let stride: u64 = if groups == 2 { 4 } else { 2 }
                                 let need = (slen / 12 + 128) * stride
                                 if spans.len() < need {
                                     spans = Vec.filled(need, 0u64)
                                 }
-                                let count = FcntlHost.sre_findall_pivot_u8(bs.view_of(), 0, slen,
+                                let count = FcntlHost.sre_findall_pivot_u64(words, base_off, slen,
                                     pivot, c1, minc1, c2, minc2, tail,
                                     groups.to_i32(), mut spans)
                                 while count == -2 {
                                     let ncap = spans.len() * 2
                                     spans = Vec.filled(ncap, 0u64)
-                                    count = FcntlHost.sre_findall_pivot_u8(bs.view_of(), 0, slen,
+                                    count = FcntlHost.sre_findall_pivot_u64(words, base_off, slen,
                                         pivot, c1, minc1, c2, minc2, tail,
                                         groups.to_i32(), mut spans)
                                 }
@@ -1252,31 +1273,31 @@ fn sre_try_simd_findall_u8(w: World, mut t: Thread, string: Val, inp: SreInput,
                                     let n = count.to_u64()
                                     let lst = list_with_cap_untracked(w, mut t, n)
                                     let lbuf = ld(w, lst.bits + LIST_BUF)
-                                    let raw: [u8] = bs.view_of()
+                                    let tm_active = ld(w, G_TM_ACTIVE) != 0
                                     if groups == 2 {
                                         for i in 0..n {
                                             let b = i * 4
-                                            let s1 = str_new_ascii_slice(w, mut t, raw,
-                                                spans[b], spans[b + 1] - spans[b])
-                                            let s2 = str_new_ascii_slice(w, mut t, raw,
-                                                spans[b + 2], spans[b + 3] - spans[b + 2])
+                                            let s1 = str_new_ascii_from_words(w, mut t, words,
+                                                base_off + spans[b], spans[b + 1] - spans[b], tm_active)
+                                            let s2 = str_new_ascii_from_words(w, mut t, words,
+                                                base_off + spans[b + 2], spans[b + 3] - spans[b + 2], tm_active)
                                             let tup = tuple_alloc_untracked(w, mut t, 2)
-                                            st(w, tup + TUPLE_ITEMS, s1.bits)
-                                            st(w, tup + TUPLE_ITEMS + 1, s2.bits)
-                                            stv(w, lbuf + i, ptr(tup))
+                                            m[tup + TUPLE_ITEMS].store(s1.bits, .Relaxed)
+                                            m[tup + TUPLE_ITEMS + 1].store(s2.bits, .Relaxed)
+                                            m[lbuf + i].store(tup, .Relaxed)
                                         }
                                     } else {
                                         for i in 0..n {
                                             let b = i * 2
-                                            let sv = str_new_ascii_slice(w, mut t, raw,
-                                                spans[b], spans[b + 1] - spans[b])
-                                            stv(w, lbuf + i, sv)
+                                            let sv = str_new_ascii_from_words(w, mut t, words,
+                                                base_off + spans[b], spans[b + 1] - spans[b], tm_active)
+                                            m[lbuf + i].store(sv.bits, .Relaxed)
                                         }
                                     }
-                                    st(w, lst.bits + LIST_LEN, n)
+                                    m[lst.bits + LIST_LEN].store(n, .Relaxed)
                                     out_lst = lst
                                 }
-                                t.simd_bytes = move bs
+                                t.simd_words = move words
                                 t.simd_u64 = move spans
                                 if out_lst.bits != 0 { return out_lst }
                             }

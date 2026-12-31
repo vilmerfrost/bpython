@@ -7,13 +7,16 @@
 ///     1      -> deopt (pre-iteration committed state preserved)
 ///     2 + k  -> loop exited via exit target `k` (working state committed)
 ///
-/// Register map (zero memory traffic for <= 4 vars & stack <= 5):
+/// Register map (zero memory traffic for <= 4 int vars, <= 8 float vars, stack <= 5):
 ///   x19 = regs ptr, x20 = aux ptr
 ///   x21 = cur, x22 = step, x23 = rem, x24 = batch
-///   x25..x28 = committed vars c[0..3]  (c[4..11] in [x19 + 8*v])
-///   x9..x12  = working vars   w[0..3]  (w[4..11] in [sp + 8*v])
-///   x13..x17 = eval stack     s[0..4]  (s[5..11] in [sp + 96 + 8*s])
-///   x0..x3, d0..d2 = scratch temporaries
+///   x25..x28 = committed int/bool vars c[0..3]  (c[4..11] in [x19 + 8*v])
+///   x9..x12  = working int/bool vars   w[0..3]  (w[4..11] in [sp + 8*v])
+///   x13..x17 = int/bool eval stack     s[0..4]  (s[5..11] in [sp + 96 + 8*s])
+///   d24..d31 = committed float vars   fc[0..7]  (caller-saved in leaf fn!)
+///   d16..d23 = working float vars     fw[0..7]  (caller-saved in leaf fn!)
+///   d2..d6   = float eval stack       fs[0..4]  (fs[5..11] in [sp + 96 + 8*s])
+///   x0..x3, d0..d1 = scratch temporaries
 namespace bpython
 
 fn a64_push(mut buf: Vec<u8>, ins: u32) {
@@ -21,6 +24,11 @@ fn a64_push(mut buf: Vec<u8>, ins: u32) {
     buf.push(((ins >> 8) & 0xFF).to_u8())
     buf.push(((ins >> 16) & 0xFF).to_u8())
     buf.push(((ins >> 24) & 0xFF).to_u8())
+}
+
+fn a64_push_u64(mut buf: Vec<u8>, v: u64) {
+    a64_push(mut buf, (v & 0xFFFF_FFFFu64).to_u32())
+    a64_push(mut buf, ((v >> 32) & 0xFFFF_FFFFu64).to_u32())
 }
 
 fn a64_patch_u32(mut buf: Vec<u8>, byte_off: u64, ins: u32) {
@@ -32,6 +40,10 @@ fn a64_patch_u32(mut buf: Vec<u8>, byte_off: u64, ins: u32) {
 
 fn a64_mov(mut buf: Vec<u8>, rd: u32, rm: u32) {
     if rd != rm { a64_push(mut buf, 0xAA00_03E0u32 | (rm << 16) | rd) }
+}
+
+fn a64_fmov_dd(mut buf: Vec<u8>, dd: u32, dn: u32) {
+    if dd != dn { a64_push(mut buf, 0x1E60_4000u32 | (dn << 5) | dd) }
 }
 
 fn a64_mov_imm64(mut buf: Vec<u8>, rd: u32, val: i64) {
@@ -54,6 +66,18 @@ fn a64_str_uimm(mut buf: Vec<u8>, rt: u32, rn: u32, word_off: u32) {
     a64_push(mut buf, 0xF900_0000u32 | (word_off << 10) | (rn << 5) | rt)
 }
 
+fn a64_fldr_uimm(mut buf: Vec<u8>, dt: u32, rn: u32, word_off: u32) {
+    a64_push(mut buf, 0xFD40_0000u32 | (word_off << 10) | (rn << 5) | dt)
+}
+
+fn a64_fstr_uimm(mut buf: Vec<u8>, dt: u32, rn: u32, word_off: u32) {
+    a64_push(mut buf, 0xFD00_0000u32 | (word_off << 10) | (rn << 5) | dt)
+}
+
+fn a64_is_fvar(plan: JitPlan, v: u64) -> bool {
+    v < 8 && plan.vars[v].vtype == JT_FLOAT
+}
+
 fn a64_load_wvar(mut buf: Vec<u8>, rd: u32, v: u64) {
     if v < 4 { a64_mov(mut buf, rd, 9u32 + v.to_u32()) }
     else { a64_ldr_uimm(mut buf, rd, 31u32, v.to_u32()) }
@@ -62,6 +86,16 @@ fn a64_load_wvar(mut buf: Vec<u8>, rd: u32, v: u64) {
 fn a64_store_wvar(mut buf: Vec<u8>, rs: u32, v: u64) {
     if v < 4 { a64_mov(mut buf, 9u32 + v.to_u32(), rs) }
     else { a64_str_uimm(mut buf, rs, 31u32, v.to_u32()) }
+}
+
+fn a64_load_fwvar(mut buf: Vec<u8>, dd: u32, v: u64) {
+    if v < 8 { a64_fmov_dd(mut buf, dd, 16u32 + v.to_u32()) }
+    else { a64_fldr_uimm(mut buf, dd, 31u32, v.to_u32()) }
+}
+
+fn a64_store_fwvar(mut buf: Vec<u8>, ds: u32, v: u64) {
+    if v < 8 { a64_fmov_dd(mut buf, 16u32 + v.to_u32(), ds) }
+    else { a64_fstr_uimm(mut buf, ds, 31u32, v.to_u32()) }
 }
 
 fn a64_load_stk(mut buf: Vec<u8>, rd: u32, slot: u64) {
@@ -74,8 +108,22 @@ fn a64_store_stk(mut buf: Vec<u8>, rs: u32, slot: u64) {
     else { a64_str_uimm(mut buf, rs, 31u32, 12u32 + slot.to_u32()) }
 }
 
+fn a64_load_fstk(mut buf: Vec<u8>, dd: u32, slot: u64) {
+    if slot < 5 { a64_fmov_dd(mut buf, dd, 2u32 + slot.to_u32()) }
+    else { a64_fldr_uimm(mut buf, dd, 31u32, 12u32 + slot.to_u32()) }
+}
+
+fn a64_store_fstk(mut buf: Vec<u8>, ds: u32, slot: u64) {
+    if slot < 5 { a64_fmov_dd(mut buf, 2u32 + slot.to_u32(), ds) }
+    else { a64_fstr_uimm(mut buf, ds, 31u32, 12u32 + slot.to_u32()) }
+}
+
 fn a64_stk_reg_or(slot: u64, fallback: u32) -> u32 {
     if slot < 5 { 13u32 + slot.to_u32() } else { fallback }
+}
+
+fn a64_fstk_reg_or(slot: u64, fallback: u32) -> u32 {
+    if slot < 5 { 2u32 + slot.to_u32() } else { fallback }
 }
 
 fn a64_emit_bcond_deopt(mut buf: Vec<u8>, cond: u32,
@@ -109,7 +157,7 @@ fn a64_cmp_cond(cmp: u64) -> u32 {
     }
 }
 
-/// Exact IEEE-754 ARM64 condition code after `FCMP d0, d1` (NaN -> False except NE -> True).
+/// Exact IEEE-754 ARM64 condition code after `FCMP da, db` (NaN -> False except NE -> True).
 fn a64_fcmp_cond(cmp: u64) -> u32 {
     match cmp {
         CMP_LT => 4u32,  // MI (N==1)
@@ -124,7 +172,9 @@ fn a64_fcmp_cond(cmp: u64) -> u32 {
 fn a64_emit_commit(mut buf: Vec<u8>, plan: JitPlan) {
     for v in 0..plan.vars.len() {
         if plan.vars[v].written {
-            if v < 4 {
+            if a64_is_fvar(plan, v) {
+                a64_fmov_dd(mut buf, 24u32 + v.to_u32(), 16u32 + v.to_u32())
+            } else if v < 4 {
                 a64_mov(mut buf, 25u32 + v.to_u32(), 9u32 + v.to_u32())
             } else {
                 a64_ldr_uimm(mut buf, 0u32, 31u32, v.to_u32())
@@ -212,29 +262,26 @@ fn a64_emit_float_binop(mut buf: Vec<u8>, op: u8, sp: u64,
     mut deopt_fix: Vec<(u64, u32)>) {
     let lhs_slot = sp - 2
     let rhs_slot = sp - 1
-    let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
-        a64_load_stk(mut buf, 0u32, lhs_slot); 0u32
+    let da = if lhs_slot < 5 { 2u32 + lhs_slot.to_u32() } else {
+        a64_load_fstk(mut buf, 0u32, lhs_slot); 0u32
     }
-    let rb = if rhs_slot < 5 { 13u32 + rhs_slot.to_u32() } else {
-        a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
+    let db = if rhs_slot < 5 { 2u32 + rhs_slot.to_u32() } else {
+        a64_load_fstk(mut buf, 1u32, rhs_slot); 1u32
     }
-    let rd = a64_stk_reg_or(lhs_slot, 0u32)
+    let dd = a64_fstk_reg_or(lhs_slot, 0u32)
     if op == JIR_FDIV {
-        // Guard rhs != +/-0.0: LSL x2, rb, #1; CBZ x2, deopt
-        a64_push(mut buf, 0xD37F_F800u32 | (rb << 5) | 2u32)
-        a64_emit_cbz_deopt(mut buf, 2u32, mut deopt_fix)
+        // Guard rhs != +/-0.0 directly in FP unit (NaN sets Z=0 so never deopts).
+        a64_push(mut buf, 0x1E60_2008u32 | (db << 5)) // fcmp db, #0.0
+        a64_emit_bcond_deopt(mut buf, 0u32, mut deopt_fix) // b.eq deopt
     }
-    a64_push(mut buf, 0x9E67_0000u32 | (ra << 5) | 0u32) // fmov d0, ra
-    a64_push(mut buf, 0x9E67_0000u32 | (rb << 5) | 1u32) // fmov d1, rb
-    let f_ins: u32 = match op {
-        JIR_FADD => 0x1E61_2800u32, // fadd d0, d0, d1
-        JIR_FSUB => 0x1E61_3800u32, // fsub d0, d0, d1
-        JIR_FMUL => 0x1E61_0800u32, // fmul d0, d0, d1
-        _ => 0x1E61_1800u32,        // fdiv d0, d0, d1
+    let base: u32 = match op {
+        JIR_FADD => 0x1E60_2800u32,
+        JIR_FSUB => 0x1E60_3800u32,
+        JIR_FMUL => 0x1E60_0800u32,
+        _ => 0x1E60_1800u32,
     }
-    a64_push(mut buf, f_ins)
-    a64_push(mut buf, 0x9E66_0000u32 | rd) // fmov rd, d0
-    if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
+    a64_push(mut buf, base | (db << 16) | (da << 5) | dd)
+    if lhs_slot >= 5 { a64_store_fstk(mut buf, 0u32, lhs_slot) }
 }
 
 /// Unboxes raw NaN-boxed `Val.bits` in `x0` into `rd` for `JT_INT`/`JT_FLOAT`/`JT_BOOL`,
@@ -273,6 +320,7 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     let exit_fix: Vec<(u64, u32)> = []
     let ep_fix: Vec<u64> = []
     let jmp_fix: Vec<(u64, u32, u64)> = []
+    let fconst_fix: Vec<(u64, u32, u64)> = []
     let ir_off: Vec<u64> = Vec.with_capacity(plan.ir.len() + 1)
 
     // Prologue: save x19..x28 + allocate 192-byte scratch frame.
@@ -290,9 +338,12 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     a64_ldr_uimm(mut buf, 23u32, 20u32, 2u32)
     a64_ldr_uimm(mut buf, 24u32, 20u32, 3u32)
 
-    let reg_vars = if nvars < 4 { nvars } else { 4 }
-    for v in 0..reg_vars {
-        a64_ldr_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
+    for v in 0..nvars {
+        if a64_is_fvar(plan, v) {
+            a64_fldr_uimm(mut buf, 24u32 + v.to_u32(), 19u32, v.to_u32())
+        } else if v < 4 {
+            a64_ldr_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
+        }
     }
 
     // ---- Loop header ----
@@ -308,7 +359,9 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
 
     for v in 0..nvars {
         if plan.vars[v].read_before_write {
-            if v < 4 {
+            if a64_is_fvar(plan, v) {
+                a64_fmov_dd(mut buf, 16u32 + v.to_u32(), 24u32 + v.to_u32())
+            } else if v < 4 {
                 a64_mov(mut buf, 9u32 + v.to_u32(), 25u32 + v.to_u32())
             } else {
                 a64_ldr_uimm(mut buf, 0u32, 19u32, v.to_u32())
@@ -325,18 +378,32 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
         match ins.op {
             JIR_LOAD_ITER => a64_store_stk(mut buf, 21u32, sp),
             JIR_LOAD_BUF1 => {
-                let dst = a64_stk_reg_or(sp, 0u32)
                 // ldr x0, [x22, x21, lsl #3]
                 a64_push(mut buf, 0xF860_7800u32 | (21u32 << 16) | (22u32 << 5) | 0u32)
-                a64_emit_unbox_val(mut buf, ins.ty, dst, mut deopt_fix)
-                if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                if ins.ty == JT_FLOAT {
+                    a64_emit_unbox_val(mut buf, JT_FLOAT, 0u32, mut deopt_fix)
+                    let dst_d = a64_fstk_reg_or(sp, 0u32)
+                    a64_push(mut buf, 0x9E67_0000u32 | dst_d) // fmov dst_d, x0
+                    if sp >= 5 { a64_store_fstk(mut buf, 0u32, sp) }
+                } else {
+                    let dst = a64_stk_reg_or(sp, 0u32)
+                    a64_emit_unbox_val(mut buf, ins.ty, dst, mut deopt_fix)
+                    if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                }
             },
             JIR_LOAD_BUF2 => {
-                let dst = a64_stk_reg_or(sp, 0u32)
                 a64_ldr_uimm(mut buf, 1u32, 20u32, 5u32) // x1 = aux[5] (buf2_ptr)
                 a64_push(mut buf, 0xF860_7800u32 | (21u32 << 16) | (1u32 << 5) | 0u32)
-                a64_emit_unbox_val(mut buf, ins.ty, dst, mut deopt_fix)
-                if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                if ins.ty == JT_FLOAT {
+                    a64_emit_unbox_val(mut buf, JT_FLOAT, 0u32, mut deopt_fix)
+                    let dst_d = a64_fstk_reg_or(sp, 0u32)
+                    a64_push(mut buf, 0x9E67_0000u32 | dst_d) // fmov dst_d, x0
+                    if sp >= 5 { a64_store_fstk(mut buf, 0u32, sp) }
+                } else {
+                    let dst = a64_stk_reg_or(sp, 0u32)
+                    a64_emit_unbox_val(mut buf, ins.ty, dst, mut deopt_fix)
+                    if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                }
             },
             JIR_LOAD_ENUM_IDX => {
                 let dst = a64_stk_reg_or(sp, 0u32)
@@ -345,19 +412,38 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                 if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
             },
             JIR_LOAD_VAR => {
-                let dst = a64_stk_reg_or(sp, 0u32)
-                a64_load_wvar(mut buf, dst, ins.a)
-                if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                if ins.ty == JT_FLOAT {
+                    let dst_d = a64_fstk_reg_or(sp, 0u32)
+                    a64_load_fwvar(mut buf, dst_d, ins.a)
+                    if sp >= 5 { a64_store_fstk(mut buf, 0u32, sp) }
+                } else {
+                    let dst = a64_stk_reg_or(sp, 0u32)
+                    a64_load_wvar(mut buf, dst, ins.a)
+                    if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                }
             },
             JIR_STORE_VAR => {
-                let src = a64_stk_reg_or(sp - 1, 0u32)
-                if sp - 1 >= 5 { a64_load_stk(mut buf, 0u32, sp - 1) }
-                a64_store_wvar(mut buf, src, ins.a)
+                if ins.ty == JT_FLOAT {
+                    let src_d = a64_fstk_reg_or(sp - 1, 0u32)
+                    if sp - 1 >= 5 { a64_load_fstk(mut buf, 0u32, sp - 1) }
+                    a64_store_fwvar(mut buf, src_d, ins.a)
+                } else {
+                    let src = a64_stk_reg_or(sp - 1, 0u32)
+                    if sp - 1 >= 5 { a64_load_stk(mut buf, 0u32, sp - 1) }
+                    a64_store_wvar(mut buf, src, ins.a)
+                }
             },
             JIR_LOAD_CONST => {
-                let dst = a64_stk_reg_or(sp, 0u32)
-                a64_mov_imm64(mut buf, dst, ins.val)
-                if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                if ins.ty == JT_FLOAT {
+                    let dst_d = a64_fstk_reg_or(sp, 0u32)
+                    fconst_fix.push((buf.len(), dst_d, ins.val.to_u64()))
+                    a64_push(mut buf, 0x5C00_0000u32 | dst_d) // ldr dst_d, [pc, #off]
+                    if sp >= 5 { a64_store_fstk(mut buf, 0u32, sp) }
+                } else {
+                    let dst = a64_stk_reg_or(sp, 0u32)
+                    a64_mov_imm64(mut buf, dst, ins.val)
+                    if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                }
             },
             JIR_ADD | JIR_SUB | JIR_MUL | JIR_AND | JIR_OR | JIR_XOR
                 | JIR_RSHIFT | JIR_LSHIFT | JIR_FLOORDIV | JIR_MOD => {
@@ -371,10 +457,9 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                 let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
                     a64_load_stk(mut buf, 0u32, slot); 0u32
                 }
-                let rd = a64_stk_reg_or(slot, 0u32)
-                a64_push(mut buf, 0x9E62_0000u32 | (ra << 5) | 0u32) // scvtf d0, ra
-                a64_push(mut buf, 0x9E66_0000u32 | rd) // fmov rd, d0
-                if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
+                let dd = a64_fstk_reg_or(slot, 0u32)
+                a64_push(mut buf, 0x9E62_0000u32 | (ra << 5) | dd) // scvtf dd, ra
+                if slot >= 5 { a64_store_fstk(mut buf, 0u32, slot) }
             },
             JIR_NEG => {
                 let slot = sp - 1
@@ -388,14 +473,12 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             },
             JIR_FNEG => {
                 let slot = sp - 1
-                let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
-                    a64_load_stk(mut buf, 0u32, slot); 0u32
+                let da = if slot < 5 { 2u32 + slot.to_u32() } else {
+                    a64_load_fstk(mut buf, 0u32, slot); 0u32
                 }
-                let rd = a64_stk_reg_or(slot, 0u32)
-                a64_push(mut buf, 0x9E67_0000u32 | (ra << 5))
-                a64_push(mut buf, 0x1E61_4000u32) // fneg d0, d0
-                a64_push(mut buf, 0x9E66_0000u32 | rd)
-                if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
+                let dd = a64_fstk_reg_or(slot, 0u32)
+                a64_push(mut buf, 0x1E61_4000u32 | (da << 5) | dd) // fneg dd, da
+                if slot >= 5 { a64_store_fstk(mut buf, 0u32, slot) }
             },
             JIR_INVERT => {
                 let slot = sp - 1
@@ -408,19 +491,23 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             },
             JIR_NOT => {
                 let slot = sp - 1
-                let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
-                    a64_load_stk(mut buf, 0u32, slot); 0u32
-                }
                 let rd = a64_stk_reg_or(slot, 0u32)
-                let chk = if ins.ty == JT_FLOAT {
-                    a64_push(mut buf, 0xD37F_F800u32 | (ra << 5) | 2u32) // lsl x2, ra, #1
-                    2u32
-                } else { ra }
-                a64_push(mut buf, 0xF100_001Fu32 | (chk << 5)) // cmp chk, #0
-                a64_push(mut buf, 0x9A9F_17E0u32 | rd) // cset rd, eq
+                if ins.ty == JT_FLOAT {
+                    let da = if slot < 5 { 2u32 + slot.to_u32() } else {
+                        a64_load_fstk(mut buf, 0u32, slot); 0u32
+                    }
+                    a64_push(mut buf, 0x1E60_2008u32 | (da << 5)) // fcmp da, #0.0
+                    a64_push(mut buf, 0x9A9F_17E0u32 | rd) // cset rd, eq
+                } else {
+                    let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
+                        a64_load_stk(mut buf, 0u32, slot); 0u32
+                    }
+                    a64_push(mut buf, 0xF100_001Fu32 | (ra << 5)) // cmp ra, #0
+                    a64_push(mut buf, 0x9A9F_17E0u32 | rd) // cset rd, eq
+                }
                 if slot >= 5 { a64_store_stk(mut buf, 0u32, slot) }
             },
-            JIR_CMP | JIR_FCMP => {
+            JIR_CMP => {
                 let lhs_slot = sp - 2
                 let rhs_slot = sp - 1
                 let ra = if lhs_slot < 5 { 13u32 + lhs_slot.to_u32() } else {
@@ -430,31 +517,44 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
                     a64_load_stk(mut buf, 1u32, rhs_slot); 1u32
                 }
                 let rd = a64_stk_reg_or(lhs_slot, 0u32)
-                if ins.op == JIR_CMP {
-                    a64_push(mut buf, 0xEB00_001Fu32 | (rb << 16) | (ra << 5))
-                    let cc = a64_cmp_cond(ins.a)
-                    a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
-                } else {
-                    a64_push(mut buf, 0x9E67_0000u32 | (ra << 5) | 0u32)
-                    a64_push(mut buf, 0x9E67_0000u32 | (rb << 5) | 1u32)
-                    a64_push(mut buf, 0x1E61_2000u32) // fcmp d0, d1
-                    let cc = a64_fcmp_cond(ins.a)
-                    a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
+                a64_push(mut buf, 0xEB00_001Fu32 | (rb << 16) | (ra << 5))
+                let cc = a64_cmp_cond(ins.a)
+                a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
+                if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
+            },
+            JIR_FCMP => {
+                let lhs_slot = sp - 2
+                let rhs_slot = sp - 1
+                let da = if lhs_slot < 5 { 2u32 + lhs_slot.to_u32() } else {
+                    a64_load_fstk(mut buf, 0u32, lhs_slot); 0u32
                 }
+                let db = if rhs_slot < 5 { 2u32 + rhs_slot.to_u32() } else {
+                    a64_load_fstk(mut buf, 1u32, rhs_slot); 1u32
+                }
+                let rd = a64_stk_reg_or(lhs_slot, 0u32)
+                a64_push(mut buf, 0x1E60_2000u32 | (db << 16) | (da << 5)) // fcmp da, db
+                let cc = a64_fcmp_cond(ins.a)
+                a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12) | rd)
                 if lhs_slot >= 5 { a64_store_stk(mut buf, 0u32, lhs_slot) }
             },
             JIR_JZ | JIR_JNZ => {
                 let slot = sp - 1
-                let mut_rt = if slot < 5 { 13u32 + slot.to_u32() } else {
-                    a64_load_stk(mut buf, 0u32, slot); 0u32
+                if ins.ty == JT_FLOAT {
+                    let da = if slot < 5 { 2u32 + slot.to_u32() } else {
+                        a64_load_fstk(mut buf, 0u32, slot); 0u32
+                    }
+                    a64_push(mut buf, 0x1E60_2008u32 | (da << 5)) // fcmp da, #0.0
+                    let base = if ins.op == JIR_JZ { 0x5400_0000u32 } else { 0x5400_0001u32 }
+                    jmp_fix.push((buf.len(), base, ins.a))
+                    a64_push(mut buf, base)
+                } else {
+                    let rt = if slot < 5 { 13u32 + slot.to_u32() } else {
+                        a64_load_stk(mut buf, 0u32, slot); 0u32
+                    }
+                    let base = if ins.op == JIR_JZ { 0xB400_0000u32 | rt } else { 0xB500_0000u32 | rt }
+                    jmp_fix.push((buf.len(), base, ins.a))
+                    a64_push(mut buf, base)
                 }
-                let rt = if ins.ty == JT_FLOAT {
-                    a64_push(mut buf, 0xD37F_F800u32 | (mut_rt << 5) | 2u32)
-                    2u32
-                } else { mut_rt }
-                let base = if ins.op == JIR_JZ { 0xB400_0000u32 | rt } else { 0xB500_0000u32 | rt }
-                jmp_fix.push((buf.len(), base, ins.a))
-                a64_push(mut buf, base)
             },
             JIR_JMP => {
                 jmp_fix.push((buf.len(), 0x1400_0000u32, ins.a))
@@ -483,17 +583,42 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             JIR_POP => {},
             JIR_DUP => {
                 let src = sp - ins.a
-                let dst = a64_stk_reg_or(sp, 0u32)
-                a64_load_stk(mut buf, dst, src)
-                if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                if ins.ty == JT_FLOAT {
+                    let dst_d = a64_fstk_reg_or(sp, 0u32)
+                    a64_load_fstk(mut buf, dst_d, src)
+                    if sp >= 5 { a64_store_fstk(mut buf, 0u32, sp) }
+                } else {
+                    let dst = a64_stk_reg_or(sp, 0u32)
+                    a64_load_stk(mut buf, dst, src)
+                    if sp >= 5 { a64_store_stk(mut buf, 0u32, sp) }
+                }
             },
             JIR_SWAP => {
                 let top = sp - 1
                 let other = sp - ins.a
-                a64_load_stk(mut buf, 0u32, top)
-                a64_load_stk(mut buf, 1u32, other)
-                a64_store_stk(mut buf, 1u32, top)
-                a64_store_stk(mut buf, 0u32, other)
+                let top_f = (ins.ty & 1u8) != 0u8
+                let oth_f = (ins.ty & 2u8) != 0u8
+                if top_f && oth_f {
+                    a64_load_fstk(mut buf, 0u32, top)
+                    a64_load_fstk(mut buf, 1u32, other)
+                    a64_store_fstk(mut buf, 1u32, top)
+                    a64_store_fstk(mut buf, 0u32, other)
+                } else if !top_f && !oth_f {
+                    a64_load_stk(mut buf, 0u32, top)
+                    a64_load_stk(mut buf, 1u32, other)
+                    a64_store_stk(mut buf, 1u32, top)
+                    a64_store_stk(mut buf, 0u32, other)
+                } else if top_f {
+                    a64_load_fstk(mut buf, 0u32, top)
+                    a64_load_stk(mut buf, 1u32, other)
+                    a64_store_stk(mut buf, 1u32, top)
+                    a64_store_fstk(mut buf, 0u32, other)
+                } else {
+                    a64_load_stk(mut buf, 0u32, top)
+                    a64_load_fstk(mut buf, 1u32, other)
+                    a64_store_fstk(mut buf, 1u32, top)
+                    a64_store_stk(mut buf, 0u32, other)
+                }
             },
             _ => return [],
         }
@@ -530,8 +655,12 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
         a64_patch_u32(mut buf, at, 0x1400_0000u32 | (d & 0x03FF_FFFFu32))
     }
 
-    for v in 0..reg_vars {
-        a64_str_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
+    for v in 0..nvars {
+        if a64_is_fvar(plan, v) {
+            a64_fstr_uimm(mut buf, 24u32 + v.to_u32(), 19u32, v.to_u32())
+        } else if v < 4 {
+            a64_str_uimm(mut buf, 25u32 + v.to_u32(), 19u32, v.to_u32())
+        }
     }
     a64_str_uimm(mut buf, 21u32, 20u32, 0u32)
     a64_str_uimm(mut buf, 23u32, 20u32, 2u32)
@@ -544,6 +673,32 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     a64_push(mut buf, 0xA8C1_5BF5u32)
     a64_push(mut buf, 0xA8C1_53F3u32)
     a64_push(mut buf, 0xD65F_03C0u32)
+
+    // ---- 8-byte aligned float literal pool ----
+    if fconst_fix.len() > 0 {
+        if (buf.len() & 7) != 0 {
+            a64_push(mut buf, 0xD503_201Fu32) // nop
+        }
+        let pool_vals: Vec<u64> = []
+        let pool_offs: Vec<u64> = []
+        for (at, dst_d, bits) in fconst_fix {
+            let found_off: u64 = 0
+            let found = for pi in 0..pool_vals.len() {
+                if pool_vals[pi] == bits {
+                    found_off = pool_offs[pi]
+                    break true
+                }
+            } else { false }
+            if !found {
+                found_off = buf.len()
+                pool_vals.push(bits)
+                pool_offs.push(found_off)
+                a64_push_u64(mut buf, bits)
+            }
+            let d = ((found_off.to_i64() - at.to_i64()) >> 2).to_u32()
+            a64_patch_u32(mut buf, at, 0x5C00_0000u32 | ((d & 0x7_FFFFu32) << 5) | dst_d)
+        }
+    }
 
     for (at, base) in exit_fix {
         let d = ((exit_off.to_i64() - at.to_i64()) >> 2).to_u32()

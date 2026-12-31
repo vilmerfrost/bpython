@@ -30,6 +30,7 @@
 #define JTAPE_STR     5ULL
 #define JTAPE_ARR     6ULL
 #define JTAPE_OBJ     7ULL
+#define JTAPE_PACKED_NUM_ARR 8ULL
 
 #define JTAPE_TAG(t, payload) (((uint64_t)(t) << 60) | (uint64_t)(payload))
 #define BP_JSON_MAX_DEPTH 1000u
@@ -182,11 +183,15 @@ static inline size_t bp_json_scan_str_simd(const uint8_t *src, size_t p, size_t 
         uint8x16_t m = vorrq_u8(
             vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vb)),
             vorrq_u8(vcltq_u8(v, vc), vcgeq_u8(v, vh)));
-        if (vmaxvq_u8(m) == 0u) {
+        uint8x8_t res = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+        uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(res), 0)
+            & 0x8888888888888888ULL;
+        if (bits == 0ULL) {
             p += 16u;
             continue;
         }
-        break;
+        p += (size_t)(__builtin_ctzll(bits) >> 2);
+        return (src[p] == '"') ? p : SIZE_MAX;
     }
 #elif defined(BP_SIMD_SSE2)
     const __m128i vq = _mm_set1_epi8('"');
@@ -229,7 +234,40 @@ typedef struct {
 
 static size_t bp_json_parse_val(bp_jctx_t *ctx, size_t p, unsigned int depth);
 
-static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
+/* Exact SWAR 8-digit & 4-digit decimal scanners (Daniel Lemire). */
+static inline int bp_is_8_digits(uint64_t val) {
+    return (((val & 0xF0F0F0F0F0F0F0F0ULL)
+        | (((val + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) >> 4))
+        == 0x3333333333333333ULL);
+}
+
+static inline uint32_t bp_parse_8_digits_swar(uint64_t val) {
+    val -= 0x3030303030303030ULL;
+    val = (val & 0x00FF00FF00FF00FFULL) * 10ULL
+        + ((val >> 8) & 0x00FF00FF00FF00FFULL);
+    val = (val & 0x0000FFFF0000FFFFULL) * 100ULL
+        + ((val >> 16) & 0x0000FFFF0000FFFFULL);
+    val = (val & 0x00000000FFFFFFFFULL) * 10000ULL + (val >> 32);
+    return (uint32_t)val;
+}
+
+static inline int bp_is_4_digits(uint32_t val) {
+    return (((val & 0xF0F0F0F0U)
+        | (((val + 0x06060606U) & 0xF0F0F0F0U) >> 4))
+        == 0x33333333U);
+}
+
+static inline uint32_t bp_parse_4_digits_swar(uint32_t val) {
+    val -= 0x30303030U;
+    val = (val & 0x00FF00FFU) * 10U + ((val >> 8) & 0x00FF00FFU);
+    val = (val & 0x0000FFFFU) * 100U + (val >> 16);
+    return val;
+}
+
+/* Parses one JSON number starting at `pos` into NaN-boxed `*out_val` and
+ * `*out_is_float`. Sets `ctx->err = -1` on fallback/invalid number. */
+static inline size_t bp_json_parse_num_raw(bp_jctx_t *ctx, size_t pos,
+    uint64_t *out_val, int *out_is_float) {
     const uint8_t *src = ctx->src;
     size_t len = ctx->len;
     size_t p = pos;
@@ -249,9 +287,32 @@ static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
         p++;
         ndigits = 1;
     } else if (d0 >= '1' && d0 <= '9') {
-        mant = (uint64_t)(d0 - '0');
-        ndigits = 1;
-        p++;
+        if (p + 8u <= len) {
+            uint64_t v8;
+            memcpy(&v8, src + p, 8u);
+            if (bp_is_8_digits(v8)) {
+                mant = (uint64_t)bp_parse_8_digits_swar(v8);
+                ndigits = 8;
+                p += 8u;
+            } else if (bp_is_4_digits((uint32_t)v8)) {
+                mant = (uint64_t)bp_parse_4_digits_swar((uint32_t)v8);
+                ndigits = 4;
+                p += 4u;
+            }
+        } else if (p + 4u <= len) {
+            uint32_t v4;
+            memcpy(&v4, src + p, 4u);
+            if (bp_is_4_digits(v4)) {
+                mant = (uint64_t)bp_parse_4_digits_swar(v4);
+                ndigits = 4;
+                p += 4u;
+            }
+        }
+        if (ndigits == 0) {
+            mant = (uint64_t)(d0 - '0');
+            ndigits = 1;
+            p++;
+        }
         while (p < len) {
             uint8_t b = (uint8_t)(src[p] - '0');
             if (b > 9u) break;
@@ -270,6 +331,46 @@ static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
         if (p + 1u < len && (uint8_t)(src[p + 1u] - '0') <= 9u) {
             is_float = 1;
             p++;
+            /* SWAR 8-digit & 4-digit fractional chunking with single load. */
+            if (ndigits <= 11 && p + 8u <= len) {
+                uint64_t v8;
+                memcpy(&v8, src + p, 8u);
+                if (bp_is_8_digits(v8)) {
+                    uint32_t c8 = bp_parse_8_digits_swar(v8);
+                    if (mant == 0u && c8 == 0u) {
+                        exp10 -= 8;
+                    } else {
+                        mant = mant * 100000000ULL + (uint64_t)c8;
+                        exp10 -= 8;
+                        ndigits += 8;
+                    }
+                    p += 8u;
+                } else if (bp_is_4_digits((uint32_t)v8)) {
+                    uint32_t c4 = bp_parse_4_digits_swar((uint32_t)v8);
+                    if (mant == 0u && c4 == 0u) {
+                        exp10 -= 4;
+                    } else {
+                        mant = mant * 10000ULL + (uint64_t)c4;
+                        exp10 -= 4;
+                        ndigits += 4;
+                    }
+                    p += 4u;
+                }
+            } else if (ndigits <= 15 && p + 4u <= len) {
+                uint32_t v4;
+                memcpy(&v4, src + p, 4u);
+                if (bp_is_4_digits(v4)) {
+                    uint32_t c4 = bp_parse_4_digits_swar(v4);
+                    if (mant == 0u && c4 == 0u) {
+                        exp10 -= 4;
+                    } else {
+                        mant = mant * 10000ULL + (uint64_t)c4;
+                        exp10 -= 4;
+                        ndigits += 4;
+                    }
+                    p += 4u;
+                }
+            }
             while (p < len) {
                 uint8_t b = (uint8_t)(src[p] - '0');
                 if (b > 9u) break;
@@ -310,19 +411,14 @@ static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
         }
     }
 
-    if (ctx->tpos + 2u > ctx->cap) {
-        ctx->err = -2;
-        return pos;
-    }
-
+    *out_is_float = is_float;
     if (!is_float) {
         if (ndigits > 15) {
             ctx->err = -1;
             return pos;
         }
         int64_t sv = neg ? -(int64_t)mant : (int64_t)mant;
-        ctx->tape[ctx->tpos++] = JTAPE_TAG(JTAPE_IMM_INT, 0);
-        ctx->tape[ctx->tpos++] = (uint64_t)sv + BP_V_INT_BIAS;
+        *out_val = (uint64_t)sv + BP_V_INT_BIAS;
         return p;
     }
 
@@ -352,8 +448,21 @@ static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
         }
         memcpy(&dbits, &dv, sizeof(dbits));
     }
-    ctx->tape[ctx->tpos++] = JTAPE_TAG(JTAPE_IMM_FLT, 0);
-    ctx->tape[ctx->tpos++] = dbits + BP_V_F64_OFF;
+    *out_val = dbits + BP_V_F64_OFF;
+    return p;
+}
+
+static size_t bp_json_parse_num(bp_jctx_t *ctx, size_t pos) {
+    if (ctx->tpos + 2u > ctx->cap) {
+        ctx->err = -2;
+        return pos;
+    }
+    uint64_t v = 0;
+    int is_flt = 0;
+    size_t p = bp_json_parse_num_raw(ctx, pos, &v, &is_flt);
+    if (ctx->err != 0) return pos;
+    ctx->tape[ctx->tpos++] = JTAPE_TAG(is_flt ? JTAPE_IMM_FLT : JTAPE_IMM_INT, 0);
+    ctx->tape[ctx->tpos++] = v;
     return p;
 }
 
@@ -399,12 +508,29 @@ static size_t bp_json_parse_val(bp_jctx_t *ctx, size_t p, unsigned int depth) {
             }
             ctx->tape[ctx->tpos++] = JTAPE_TAG(JTAPE_STR,
                 (((uint64_t)(p + 1u)) << 28) | (uint64_t)klen);
-            p = bp_json_skip_ws(src, q + 1u, len);
+            p = q + 1u;
+            if (p < len && src[p] != ':') p = bp_json_skip_ws(src, p, len);
             if (p >= len || src[p] != ':') { ctx->err = -1; return p; }
-            p = bp_json_skip_ws(src, p + 1u, len);
+            p++;
+            if (p < len && (src[p] == ' ' || src[p] == '\n'
+                || src[p] == '\r' || src[p] == '\t')) {
+                p = bp_json_skip_ws(src, p, len);
+            }
             p = bp_json_parse_val(ctx, p, depth + 1u);
             if (ctx->err != 0) return p;
             count++;
+            if (p < len && src[p] == ',') {
+                p++;
+                if (p < len && (src[p] == ' ' || src[p] == '\n'
+                    || src[p] == '\r' || src[p] == '\t')) {
+                    p = bp_json_skip_ws(src, p, len);
+                }
+                continue;
+            }
+            if (p < len && src[p] == '}') {
+                ctx->tape[hdr] = JTAPE_TAG(JTAPE_OBJ, count);
+                return p + 1u;
+            }
             p = bp_json_skip_ws(src, p, len);
             if (p < len && src[p] == ',') {
                 p = bp_json_skip_ws(src, p + 1u, len);
@@ -427,6 +553,53 @@ static size_t bp_json_parse_val(bp_jctx_t *ctx, size_t p, unsigned int depth) {
         if (p < len && src[p] == ']') {
             ctx->tape[hdr] = JTAPE_TAG(JTAPE_ARR, 0);
             return p + 1u;
+        }
+        /* Ultra-fast packed numeric array path (1 word per number, zero recursion). */
+        if (p < len && (src[p] == '-' || (src[p] >= '0' && src[p] <= '9'))) {
+            size_t p_start = p;
+            int all_nums = 1;
+            for (;;) {
+                if (p >= len || !(src[p] == '-' || (src[p] >= '0' && src[p] <= '9'))) {
+                    all_nums = 0;
+                    break;
+                }
+                if (ctx->tpos + 1u > ctx->cap) { ctx->err = -2; return p; }
+                uint64_t nv = 0;
+                int is_f = 0;
+                p = bp_json_parse_num_raw(ctx, p, &nv, &is_f);
+                if (ctx->err != 0) return p;
+                ctx->tape[ctx->tpos++] = nv;
+                count++;
+                if (p < len && src[p] == ',') {
+                    p++;
+                    if (p < len && (src[p] == ' ' || src[p] == '\n'
+                        || src[p] == '\r' || src[p] == '\t')) {
+                        p = bp_json_skip_ws(src, p, len);
+                    }
+                    continue;
+                }
+                if (p < len && src[p] == ']') {
+                    ctx->tape[hdr] = JTAPE_TAG(JTAPE_PACKED_NUM_ARR, count);
+                    return p + 1u;
+                }
+                p = bp_json_skip_ws(src, p, len);
+                if (p < len && src[p] == ',') {
+                    p = bp_json_skip_ws(src, p + 1u, len);
+                    continue;
+                }
+                if (p < len && src[p] == ']') {
+                    ctx->tape[hdr] = JTAPE_TAG(JTAPE_PACKED_NUM_ARR, count);
+                    return p + 1u;
+                }
+                ctx->err = -1;
+                return p;
+            }
+            if (!all_nums) {
+                /* Mixed array: rewind tape and parse via general array loop. */
+                ctx->tpos = hdr + 1u;
+                count = 0;
+                p = p_start;
+            }
         }
         for (;;) {
             p = bp_json_parse_val(ctx, p, depth + 1u);
@@ -491,6 +664,17 @@ int64_t bp_json_parse_tape(const uint8_t *src, size_t len, uint64_t start_pos,
     return (int64_t)ctx.tpos;
 }
 
+int64_t bp_json_parse_tape_u64(const uint64_t *words, size_t nwords,
+    uint64_t byte_off, uint64_t slen, uint64_t *tape, size_t tape_cap,
+    uint64_t *out_end_pos, size_t out_n) {
+    if (words == NULL || byte_off + slen > (uint64_t)nwords * 8ULL) {
+        return -1;
+    }
+    const uint8_t *src = ((const uint8_t *)words) + (size_t)byte_off;
+    return bp_json_parse_tape(src, (size_t)slen, 0u, tape, tape_cap,
+        out_end_pos, out_n);
+}
+
 /* ---- SIMD Regex batch scanners ---- */
 
 static uint8_t bp_word_lut[256];
@@ -509,6 +693,17 @@ static void bp_init_sre_luts(void) {
     bp_luts_ready = 1;
 }
 
+static inline int bp_pfx_match(const uint8_t *src, size_t cand,
+    const uint8_t *pfx, size_t plen) {
+    if (plen == 1u) return 1;
+    if (plen == 2u) return src[cand] == pfx[0] && src[cand + 1u] == pfx[1];
+    if (plen == 3u) return src[cand] == pfx[0] && src[cand + 1u] == pfx[1]
+        && src[cand + 2u] == pfx[2];
+    if (plen == 4u) return src[cand] == pfx[0] && src[cand + 1u] == pfx[1]
+        && src[cand + 2u] == pfx[2] && src[cand + 3u] == pfx[3];
+    return memcmp(src + cand, pfx, plen) == 0;
+}
+
 /* mode: 0 = digits [0-9], 1 = ASCII word [A-Za-z0-9_]. */
 int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
     uint64_t start, uint64_t end, const uint8_t *pfx, size_t plen,
@@ -523,31 +718,96 @@ int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
     uint8_t anchor_b = pfx[anchor];
     size_t pos = (size_t)start;
     size_t lim = (size_t)end;
+    size_t anc = (size_t)anchor;
+    size_t tail_after_anc = plen - 1u - anc;
     size_t count = 0;
 
+#if defined(BP_SIMD_NEON)
+    const uint8x16_t vanchor = vdupq_n_u8(anchor_b);
+    size_t scan = pos + anc;
+    size_t simd_end = (lim > tail_after_anc + 16u) ? (lim - tail_after_anc - 16u) : 0u;
+    while (scan <= simd_end && pos + plen <= lim) {
+        if (scan < pos + anc) scan = pos + anc;
+        if (scan > simd_end) break;
+        uint8x16_t v = vld1q_u8(src + scan);
+        uint8x16_t eq = vceqq_u8(v, vanchor);
+        uint8x8_t res = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+        uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(res), 0)
+            & 0x8888888888888888ULL;
+        while (bits != 0ULL) {
+            size_t lane = (size_t)(__builtin_ctzll(bits) >> 2);
+            bits &= bits - 1ULL;
+            size_t cand = scan + lane - anc;
+            if (cand < pos) continue;
+            if (bp_pfx_match(src, cand, pfx, plen)) {
+                size_t gs = cand + plen;
+                size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
+                size_t ge = gs;
+                if (mode == 0) {
+                    while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
+                } else {
+                    while (ge < glim && lut[src[ge]]) ge++;
+                }
+                if ((uint64_t)(ge - gs) >= minc) {
+                    if ((count + 1u) * 2u > span_cap) return -2;
+                    out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
+                    out_spans[count * 2u + 1u] = (uint64_t)ge;
+                    count++;
+                    pos = ge;
+                    if (pos + anc >= scan + 16u) break;
+                }
+            }
+        }
+        scan += 16u;
+        if (pos + anc > scan) scan = pos + anc;
+    }
+#elif defined(BP_SIMD_SSE2)
+    const __m128i vanchor = _mm_set1_epi8((char)anchor_b);
+    size_t scan = pos + anc;
+    size_t simd_end = (lim > tail_after_anc + 16u) ? (lim - tail_after_anc - 16u) : 0u;
+    while (scan <= simd_end && pos + plen <= lim) {
+        if (scan < pos + anc) scan = pos + anc;
+        if (scan > simd_end) break;
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(src + scan));
+        unsigned int bits = (unsigned int)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vanchor));
+        while (bits != 0U) {
+            size_t lane = (size_t)__builtin_ctz(bits);
+            bits &= bits - 1U;
+            size_t cand = scan + lane - anc;
+            if (cand < pos) continue;
+            if (bp_pfx_match(src, cand, pfx, plen)) {
+                size_t gs = cand + plen;
+                size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
+                size_t ge = gs;
+                if (mode == 0) {
+                    while (ge < glim && (uint8_t)(src[ge] - '0') <= 9u) ge++;
+                } else {
+                    while (ge < glim && lut[src[ge]]) ge++;
+                }
+                if ((uint64_t)(ge - gs) >= minc) {
+                    if ((count + 1u) * 2u > span_cap) return -2;
+                    out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
+                    out_spans[count * 2u + 1u] = (uint64_t)ge;
+                    count++;
+                    pos = ge;
+                    if (pos + anc >= scan + 16u) break;
+                }
+            }
+        }
+        scan += 16u;
+        if (pos + anc > scan) scan = pos + anc;
+    }
+#endif
+
     while (pos + plen <= lim) {
-        size_t search_start = pos + (size_t)anchor;
-        size_t search_end = lim - (plen - 1u - (size_t)anchor);
+        size_t search_start = pos + anc;
+        size_t search_end = lim - tail_after_anc;
         if (search_start >= search_end) break;
         const uint8_t *hit = (const uint8_t *)memchr(src + search_start,
             (int)anchor_b, search_end - search_start);
         if (hit == NULL) break;
-        size_t cand = (size_t)(hit - src) - (size_t)anchor;
-        int pfx_ok;
-        if (plen == 1u) {
-            pfx_ok = 1;
-        } else if (plen == 2u) {
-            pfx_ok = (src[cand] == pfx[0] && src[cand + 1u] == pfx[1]);
-        } else if (plen == 3u) {
-            pfx_ok = (src[cand] == pfx[0] && src[cand + 1u] == pfx[1]
-                && src[cand + 2u] == pfx[2]);
-        } else if (plen == 4u) {
-            pfx_ok = (src[cand] == pfx[0] && src[cand + 1u] == pfx[1]
-                && src[cand + 2u] == pfx[2] && src[cand + 3u] == pfx[3]);
-        } else {
-            pfx_ok = (memcmp(src + cand, pfx, plen) == 0);
-        }
-        if (pfx_ok) {
+        size_t cand = (size_t)(hit - src) - anc;
+        if (bp_pfx_match(src, cand, pfx, plen)) {
             size_t gs = cand + plen;
             size_t glim = (maxc >= (uint64_t)(lim - gs)) ? lim : (gs + (size_t)maxc);
             size_t ge = gs;
@@ -558,13 +818,8 @@ int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
             }
             if ((uint64_t)(ge - gs) >= minc) {
                 if ((count + 1u) * 2u > span_cap) return -2;
-                if (ret_group) {
-                    out_spans[count * 2u] = (uint64_t)gs;
-                    out_spans[count * 2u + 1u] = (uint64_t)ge;
-                } else {
-                    out_spans[count * 2u] = (uint64_t)cand;
-                    out_spans[count * 2u + 1u] = (uint64_t)ge;
-                }
+                out_spans[count * 2u] = ret_group ? (uint64_t)gs : (uint64_t)cand;
+                out_spans[count * 2u + 1u] = (uint64_t)ge;
                 count++;
                 pos = ge;
                 continue;
@@ -573,6 +828,18 @@ int64_t bp_sre_findall_prefix_u8(const uint8_t *src, size_t len,
         pos = cand + 1u;
     }
     return (int64_t)count;
+}
+
+int64_t bp_sre_findall_prefix_u64(const uint64_t *words, size_t nwords,
+    uint64_t byte_off, uint64_t slen, const uint8_t *pfx, size_t plen,
+    uint64_t anchor, int32_t mode, uint64_t minc, uint64_t maxc,
+    int32_t ret_group, uint64_t *out_spans, size_t span_cap) {
+    if (words == NULL || byte_off + slen > (uint64_t)nwords * 8ULL) {
+        return -1;
+    }
+    const uint8_t *src = ((const uint8_t *)words) + (size_t)byte_off;
+    return bp_sre_findall_prefix_u8(src, (size_t)slen, 0u, slen, pfx, plen,
+        anchor, mode, minc, maxc, ret_group, out_spans, span_cap);
 }
 
 /* Scans ASCII subject for:
@@ -636,4 +903,18 @@ int64_t bp_sre_findall_pivot_u8(const uint8_t *src, size_t len,
         scan = ppos + 1u;
     }
     return (int64_t)count;
+}
+
+int64_t bp_sre_findall_pivot_u64(const uint64_t *words, size_t nwords,
+    uint64_t byte_off, uint64_t slen, uint8_t pivot,
+    int32_t c1_kind, uint64_t minc1,
+    int32_t c2_kind, uint64_t minc2,
+    const uint8_t *tail, size_t tlen,
+    int32_t groups, uint64_t *out_spans, size_t span_cap) {
+    if (words == NULL || byte_off + slen > (uint64_t)nwords * 8ULL) {
+        return -1;
+    }
+    const uint8_t *src = ((const uint8_t *)words) + (size_t)byte_off;
+    return bp_sre_findall_pivot_u8(src, (size_t)slen, 0u, slen, pivot,
+        c1_kind, minc1, c2_kind, minc2, tail, tlen, groups, out_spans, span_cap);
 }

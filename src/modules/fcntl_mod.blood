@@ -150,12 +150,20 @@ shareable extern service FcntlRaw {
         buf1: [u64], buf2: [u64]) -> i64 = "bp_jit_call_buf"
     fn json_parse_tape(src: [u8], start_pos: u64, mut tape: [u64],
         mut out_end_pos: [u64]) -> i64 = "bp_json_parse_tape"
+    fn json_parse_tape_u64(words: [u64], byte_off: u64, slen: u64,
+        mut tape: [u64], mut out_end_pos: [u64]) -> i64 = "bp_json_parse_tape_u64"
     fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
         pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
         ret_group: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_prefix_u8"
+    fn sre_findall_prefix_u64(words: [u64], byte_off: u64, slen: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_prefix_u64"
     fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
         pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
         tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_pivot_u8"
+    fn sre_findall_pivot_u64(words: [u64], byte_off: u64, slen: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 = "bp_sre_findall_pivot_u64"
     fn jit_live_allocs() -> i64 = "bp_jit_live_allocs"
     fn jit_live_bytes() -> i64 = "bp_jit_live_bytes"
     fn kqueue() -> i32 fails { std.os.Errno } = "bp_kqueue"
@@ -287,10 +295,18 @@ pub shareable service FcntlHost default FcntlHost.Live {
         buf1: [u64], buf2: [u64]) -> i64
     fn json_parse_tape(src: [u8], start_pos: u64, mut tape: [u64],
         mut out_end_pos: [u64]) -> i64
+    fn json_parse_tape_u64(words: [u64], byte_off: u64, slen: u64,
+        mut tape: [u64], mut out_end_pos: [u64]) -> i64
     fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
         pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
         ret_group: i32, mut out_spans: [u64]) -> i64
+    fn sre_findall_prefix_u64(words: [u64], byte_off: u64, slen: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64
     fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64
+    fn sre_findall_pivot_u64(words: [u64], byte_off: u64, slen: u64,
         pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
         tail: [u8], groups: i32, mut out_spans: [u64]) -> i64
     fn jit_live_allocs() -> i64
@@ -576,16 +592,32 @@ pub layer FcntlHost.Live: FcntlHost needs { FcntlRaw } {
         mut out_end_pos: [u64]) -> i64 {
         FcntlRaw.json_parse_tape(src, start_pos, mut tape, mut out_end_pos)
     }
+    fn json_parse_tape_u64(words: [u64], byte_off: u64, slen: u64,
+        mut tape: [u64], mut out_end_pos: [u64]) -> i64 {
+        FcntlRaw.json_parse_tape_u64(words, byte_off, slen, mut tape, mut out_end_pos)
+    }
     fn sre_findall_prefix_u8(src: [u8], start: u64, end: u64,
         pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
         ret_group: i32, mut out_spans: [u64]) -> i64 {
         FcntlRaw.sre_findall_prefix_u8(src, start, end, pfx, anchor, mode,
             minc, maxc, ret_group, mut out_spans)
     }
+    fn sre_findall_prefix_u64(words: [u64], byte_off: u64, slen: u64,
+        pfx: [u8], anchor: u64, mode: i32, minc: u64, maxc: u64,
+        ret_group: i32, mut out_spans: [u64]) -> i64 {
+        FcntlRaw.sre_findall_prefix_u64(words, byte_off, slen, pfx, anchor, mode,
+            minc, maxc, ret_group, mut out_spans)
+    }
     fn sre_findall_pivot_u8(src: [u8], start: u64, end: u64,
         pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
         tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 {
         FcntlRaw.sre_findall_pivot_u8(src, start, end, pivot, c1_kind, minc1,
+            c2_kind, minc2, tail, groups, mut out_spans)
+    }
+    fn sre_findall_pivot_u64(words: [u64], byte_off: u64, slen: u64,
+        pivot: u8, c1_kind: i32, minc1: u64, c2_kind: i32, minc2: u64,
+        tail: [u8], groups: i32, mut out_spans: [u64]) -> i64 {
+        FcntlRaw.sre_findall_pivot_u64(words, byte_off, slen, pivot, c1_kind, minc1,
             c2_kind, minc2, tail, groups, mut out_spans)
     }
     fn jit_live_allocs() -> i64 { FcntlRaw.jit_live_allocs() }

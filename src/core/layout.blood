@@ -403,3 +403,4 @@ pub const OBF_GC_REACHABLE: u64 = 1 << 10  // collector scratch
 pub const OBF_GC_IN_SET: u64 = 1 << 11     // object is indexed in active GC partition
 pub const OBF_SORT_DIRTY: u64 = 1 << 12    // list buffer allocated during sort
 pub const OBF_PRIVATE_DICT: u64 = 1 << 13  // inline-traversed heap instance __dict__
+pub const OBF_ITER_NO_JIT: u64 = 1 << 14   // iterator opted out of seq/range JIT
