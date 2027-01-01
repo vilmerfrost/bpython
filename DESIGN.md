@@ -412,12 +412,12 @@ also stops for signals and other threads. `BPYTHON_OFF=loops` turns it off.
 ## Seams for the performance waves
 
 Each of these files has fixed signatures and a final call place, so a
-change stays inside its own file. Only the heap image does something yet:
+change stays inside its own file:
 
 | File | Called from | Now |
 |------|-------------|-----|
 | `src/vm/image.blood` | `interpreter` in `src/main.blood` | Saves and maps the heap, see "Heap images" |
-| `src/vm/image_reset.blood` | `btest_worker.blood` will call it | Always `.Retire` (Wave 2A next) |
+| `src/vm/image_reset.blood` | `worker_reset` in `btest_worker.blood`, after each run | Puts a saved heap back, see "Heap reset" |
 | `src/vm/jit_call.blood` | `op_call` and `core_call`, before they enter a frame | Native pure calls with guarded replay |
 | `src/vm/jit_host.blood` | `jit_call.blood` and `jit.blood` | Executable JIT bridge |
 
@@ -431,12 +431,10 @@ are members of `Sys`, so new system calls for them need no change elsewhere.
 
 `BPYTHON_OFF` takes a comma list of features to turn off: `image`, `reset`,
 `core`, `calls`, `loops`, `latch` and `stmt` (`src/core/switches.blood`).
-Today `image`, `core` (the register loop), `calls` (native pure calls),
-`loops` (loop JIT extensions), `latch` (the thread mode follows attached
-threads) and `stmt` (the SQLite statement cache) guard active features.
-`reset` is reserved for the feature it names. The list is read once, when
-the world is made, also under `-E`
-and `-I`: turning a feature off is always safe, and child processes must
+These are the heap images, the heap reset of `--btest-worker`, the register
+loop, native pure calls, loop JIT extensions, the thread mode that follows
+attached threads, and the SQLite statement cache. The list is read once,
+when the world is made, also under `-E` and `-I`: turning a feature off is always safe, and child processes must
 obey it too. An unknown name prints one line to standard error. The bits
 live in `World.off` and not in `World.mem`, because an image or a reset
 replaces that memory. Test a feature with `switched_off(w, OFF_X)`, which
@@ -489,6 +487,61 @@ Two effects can be seen. Starts without `PYTHONHASHSEED` share the hash seed
 of their image for up to a day. Use `-R` or `PYTHONHASHSEED=random` for a
 server that hashes input from strangers. And `object.__subclasses__()` also
 lists the classes of hidden modules.
+
+## Heap reset
+
+`--btest-worker` runs many test files in one process. Each of them gets the
+heap that the worker had after its own start, so no change to a Python
+object can reach the next file: class attributes, module globals, contexts,
+registries, counters and caches are all in that heap.
+
+- **Save (`reset_save`).** The worker ends its helper threads, makes every
+  object that the collector knows immortal, and writes the heap to an
+  unlinked temporary file. Runs then move no count in the saved pages. A
+  file costs 15 to 30 MB in the page cache.
+- **Reset (`reset_to`).** Maps the file copy-on-write over the heap and zero
+  pages over the rest, and puts a new `Thread` in place of the old one. The
+  compiled loops go too, as the next run uses the same code numbers again.
+  A `Val` from before is void, except one of an object that was alive when
+  the heap was saved. The kernel drops only the pages that the run wrote.
+- **Runners.** A request can name a runner module. It is imported into the
+  clean heap, and that heap is saved under its name, so a worker can hold
+  several. A runner that has a `shutdown` function, or starts a thread when it
+  is imported, keeps its state between runs. For it the worker goes over to
+  the Python code below, and stays there.
+- **End of a run (`_end_run`).** A run ends like a process: exit functions
+  run, its modules go and the collector runs, all before the reply. Files get
+  closed and finalizers print into the reply of their own run.
+
+`src/vm/os_audit.blood` looks at what the heap does not hold. It reads the
+kernel's state when a heap is saved and after each run, and compares working
+directory, umask, open descriptors and the files behind them, signal
+handlers and mask, timers, resource limits, priority, child processes and
+threads. It puts the environment, the locale and the time zone back itself.
+Any other difference is a `Retire` with its reason. The audit does not see
+process groups, user ids, terminal modes, or memory and global state inside
+native libraries.
+
+After a `Retire` the reply is sent first. Then the worker replaces itself by
+`exec` (`worker_replace`). The new process has the same number and pipes. It
+gets the requests that were read already, the counters and the reason in an
+unlinked file, named by `--resume=FD`. A plain exit would not do: `btest`
+takes an end of file for a crash of the next file, and a client that sends
+all its requests at once would lose the rest. The process does end when no
+more input can come, or when `exec` fails.
+
+The protocol is in Blood. The worker moves it to private descriptors above
+200 and gives tests `/dev/null` as stdin. `worker_json` writes the replies
+without calling any Python code.
+
+With `BPYTHON_OFF=reset`, or on a host that cannot map the heap, the heap
+stays and `_restore_state` puts back what it knows: modules, classes and
+functions of the worker, `logging`, `csv`, the decimal context, signal
+handlers, the umask and more. There is no audit then, so leaked threads,
+descriptors and `os.putenv` stay.
+
+`{"cmd": "ping"}` tells how it goes: `reset` holds `on`, `runs`, `last_us`
+(the last reset), `replaced` and `why`.
 
 ## Imports and strings
 

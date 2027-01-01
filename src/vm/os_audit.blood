@@ -1,0 +1,373 @@
+/// What a heap reset cannot undo: the state that the kernel and libc hold for
+/// this process. `image_reset` reads it before the first run and after every
+/// run. A run that left something behind ends the life of its process.
+///
+/// The environment, the locale and the time zone are plain values of libc.
+/// They are put back (`os_state_mend`) and then compared like the rest.
+namespace bpython
+
+/// Native scratch memory for answers of the kernel.
+const OA_BUF_BYTES: u64 = 16_384
+/// `struct proc_fdinfo` on macOS: number and kind, 4 bytes each.
+const OA_FDINFO_BYTES: u64 = 8
+/// Descriptors whose file is compared too, not only their number.
+const OA_MARKS: u64 = 64
+/// Words of `struct sigaction` that count: 2 on macOS, 18 on Linux.
+const OA_SIG_WORDS_MAC: u64 = 2
+const OA_SIG_WORDS_LINUX: u64 = 18
+const OA_ENV_MAX: u64 = 1 << 20
+
+/// Addresses of libc functions and scratch memory, found once.
+pub struct OsProbe {
+    priv sigaction: u64
+    /// `proc_pidinfo`, or 0 where `/proc/self/fd` has the answer.
+    priv pidinfo: u64
+    /// The address of the variable `environ`.
+    priv environ: u64
+    priv buf: u64
+    priv pid: u64
+    priv lc_all: i32
+    priv darwin: bool
+    /// Descriptors of the worker itself that no run is asked about.
+    pub own: Vec<u64>
+}
+
+@derive(Eq)
+pub struct OsState {
+    pub cwd: Vec<u8>
+    pub umask: u32
+    /// Open descriptors in order, each with its kind in the high half.
+    pub fds: Vec<u64>
+    /// Device, inode and flags of the descriptors that were open at first.
+    pub marks: Vec<i64>
+    /// Handler, then a hash of the rest, for each signal from 1.
+    pub signals: Vec<u64>
+    pub sigmask: u64
+    pub timers: u64
+    pub limits: Vec<i64>
+    pub nice: i32
+    pub children: bool
+    pub env: Vec<Vec<u8>>
+    pub locale: Vec<u8>
+    pub zone: Vec<i64>
+}
+
+fn oa_symbol(name: str) -> u64 needs { Sys } {
+    match ctypes_dlsym(0, name) { .Ok(at) => at, .Err(_) => 0 }
+}
+
+/// Finds what the audit needs. `.None` when this host lacks something: then
+/// nobody may claim that a run was clean.
+pub fn os_probe_open() -> Option<OsProbe> needs { Sys } {
+    let darwin = FcntlHost.is_darwin() != 0
+    let environ = if darwin {
+        let get = oa_symbol("_NSGetEnviron")
+        if get == 0 { 0 } else { BextHost.ffi_call9(get, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) }
+    } else { oa_symbol("environ") }
+    let sigaction = oa_symbol("sigaction")
+    let pidinfo = if darwin { oa_symbol("proc_pidinfo") } else { 0 }
+    if environ == 0 || sigaction == 0 || (darwin && pidinfo == 0) { return .None }
+    let buf = BextHost.mem_alloc(OA_BUF_BYTES)
+    if buf == 0 { return .None }
+    let lc: [i32; 8] = [0i32; 8]
+    let _ = PosixExtHost.locale_consts(mut lc)
+    .Some(OsProbe {
+        sigaction, pidinfo, environ, buf,
+        pid: std.sys.Process.pid().to_u64(), lc_all: lc[6], darwin,
+        own: [],
+    })
+}
+
+pub fn os_probe_close(p: OsProbe) needs { Sys } { BextHost.mem_free(p.buf) }
+
+fn oa_cwd() -> Vec<u8> needs { Sys } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = PosixExtHost.getcwd(mut out) ?? 0i32
+    [out[i] for i in 0..n.to_u64()]
+}
+
+fn oa_umask() -> u32 needs { Sys } {
+    let mask = PosixExtHost.umask(0o077u32)
+    let _ = PosixExtHost.umask(mask)
+    mask
+}
+
+/// The open descriptors. An answer that does not fit the buffer gives one
+/// entry that no other state has.
+fn oa_fds(p: OsProbe) -> Vec<u64> needs { Sys } {
+    let out: Vec<u64> = []
+    if p.darwin {
+        // PROC_PIDLISTFDS
+        let n = BextHost.ffi_call9(p.pidinfo, 5, p.pid, 1, 0, p.buf, OA_BUF_BYTES,
+            0, 0, 0, 0) & 0xFFFF_FFFF
+        if n >= OA_BUF_BYTES { return [std.u64.MAX] }
+        for i in 0..n / OA_FDINFO_BYTES {
+            let e = PosixExtHost.raw_ld_u64(p.buf + i * OA_FDINFO_BYTES)
+            if !p.own.contains(e & 0xFFFF_FFFF) { out.push(e) }
+        }
+        return out
+    }
+    let names: [u8; 4096] = [0u8; 4096]
+    let need: [u64; 1] = [0u64; 1]
+    let ok = try {
+        PosixExtHost.listdir(std.bytes.of_str("/proc/self/fd").view_of(), -1i32,
+            mut names, mut need)? == 0
+    } catch { std.os.Errno { .. } => false }
+    if !ok || need[0] > names.len() { return [std.u64.MAX] }
+    let fd: u64 = 0
+    for i in 0..need[0] {
+        if names[i] >= '0' && names[i] <= '9' {
+            fd = fd * 10 + (names[i] - '0').to_u64()
+            continue
+        }
+        // The one that read the directory is gone by now.
+        if !p.own.contains(fd)
+            && (FcntlHost.fcntl_int(fd.to_i32(), 1i32, 0) ?? -1i32) >= 0i32 {
+            out.push(fd)
+        }
+        fd = 0
+    }
+    out.sort()
+    out
+}
+
+/// Which file each descriptor means, and how it is open.
+fn oa_marks(fds: [u64]) -> Vec<i64> needs { Sys } {
+    let out: Vec<i64> = []
+    for i in 0..std.num.min(fds.len(), OA_MARKS) {
+        let fd = (fds[i] & 0x7FFF_FFFF).to_i32()
+        let st: [i64; 13] = [0i64; 13]
+        let _ = PosixExtHost.fstat(fd, mut st) ?? 0i32
+        out.push(st[1])
+        out.push(st[2])
+        // F_GETFD, F_GETFL
+        out.push((FcntlHost.fcntl_int(fd, 1i32, 0) ?? -1i32).to_i64())
+        // macOS notes in a high bit that somebody has written.
+        out.push(((FcntlHost.fcntl_int(fd, 3i32, 0) ?? -1i32) & 0xFFFFi32).to_i64())
+    }
+    out
+}
+
+fn oa_nsig(p: OsProbe) -> u64 { if p.darwin { 32 } else { 65 } }
+
+@overflow(wrap)
+fn oa_signals(p: OsProbe) -> Vec<u64> needs { Sys } {
+    let out: Vec<u64> = []
+    let words = if p.darwin { OA_SIG_WORDS_MAC } else { OA_SIG_WORDS_LINUX }
+    for sig in 1..oa_nsig(p) {
+        for i in 0..words { PosixExtHost.raw_st_u64(p.buf + i * 8, 0) }
+        let _ = BextHost.ffi_call9(p.sigaction, 3, sig, 0, p.buf, 0, 0, 0, 0, 0, 0)
+        let handler = PosixExtHost.raw_ld_u64(p.buf)
+        out.push(handler)
+        let h: u64 = 0
+        // SIG_DFL and SIG_IGN have no mask, and macOS reports other flags once
+        // somebody has set one of them.
+        for i in 1..(if handler > 1 { words } else { 1 }) {
+            h = (h ^ PosixExtHost.raw_ld_u64(p.buf + i * 8)) * 0x9E37_79B9_7F4A_7C15
+        }
+        out.push(h)
+    }
+    out
+}
+
+fn oa_sigmask(p: OsProbe) -> u64 needs { Sys } {
+    let old: [u64; 1] = [0u64; 1]
+    // SIG_BLOCK with no signal only asks.
+    let how = if p.darwin { 1i32 } else { 0i32 }
+    let _ = FcntlHost.pthread_sigmask(how, 0, mut old) ?? 0i32
+    old[0]
+}
+
+fn oa_timers() -> u64 needs { Sys } {
+    let armed: u64 = 0
+    for which in 0..3u64 {
+        let now: [f64; 2] = [0.0, 0.0]
+        let _ = FcntlHost.getitimer(which.to_i32(), mut now) ?? 0i32
+        if now[0] != 0.0 || now[1] != 0.0 { armed |= 1u64 << which }
+    }
+    armed
+}
+
+fn oa_limits() -> Vec<i64> needs { Sys } {
+    let out: Vec<i64> = []
+    for res in 0..9u64 {
+        let now: [i64; 2] = [0, 0]
+        let _ = FcntlHost.getrlimit(res.to_i32(), mut now) ?? 0i32
+        out.push(now[0])
+        out.push(now[1])
+    }
+    out
+}
+
+/// Whether a child process is alive. Buries those that ended.
+fn oa_children() -> bool needs { Sys } {
+    let status: [i32; 1] = [0i32; 1]
+    loop {
+        // WNOHANG
+        let pid = PosixExtHost.waitpid(-1i32, 1i32, mut status) ?? -1i32
+        if pid <= 0i32 { return pid == 0i32 }
+    }
+}
+
+fn oa_env(p: OsProbe) -> Vec<Vec<u8>> needs { Sys } {
+    let out: Vec<Vec<u8>> = []
+    let at = PosixExtHost.raw_ld_u64(p.environ)
+    if at == 0 { return out }
+    loop {
+        let entry = PosixExtHost.raw_ld_u64(at)
+        if entry == 0 { return out }
+        out.push(ctypes_buf_read_cstr(entry, OA_ENV_MAX))
+        at += 8
+    }
+}
+
+fn oa_locale(p: OsProbe) -> Vec<u8> needs { Sys } {
+    let none: [u8; 0] = []
+    let out: [u8; 512] = [0u8; 512]
+    let n = PosixExtHost.setlocale(p.lc_all, 0i32, none, mut out)
+    if n <= 0i32 { return [] }
+    [out[i] for i in 0..n.to_u64()]
+}
+
+/// How libc shows one moment in each half of a year: changes with `tzset`.
+fn oa_zone() -> Vec<i64> needs { Sys } {
+    let out: Vec<i64> = []
+    for secs in [1_704_067_200i64, 1_719_792_000i64] {
+        let off: [i64; 2] = [0, 0]
+        let name: [u8; 32] = [0u8; 32]
+        let _ = PosixExtHost.localtime_off(secs, mut off, mut name) ?? 0i32
+        out.push(off[0])
+        out.push(off[1])
+        out.push((std.bytes.load_u64_le(name, 0) >> 1).to_i64())
+    }
+    out
+}
+
+/// Reads the whole state. `fds_of` names the descriptors whose files count,
+/// and is empty for the first reading, which takes all that are open.
+pub fn os_state_read(p: OsProbe, fds_of: [u64]) -> OsState needs { Sys } {
+    let fds = oa_fds(p)
+    let marks = if fds_of.len() == 0 { oa_marks(fds) } else { oa_marks(fds_of) }
+    let prio: [i32; 1] = [0i32; 1]
+    let _ = FcntlHost.getpriority(0i32, 0, mut prio) ?? 0i32
+    OsState {
+        cwd: oa_cwd(), umask: oa_umask(), fds: move fds, marks: move marks,
+        signals: oa_signals(p), sigmask: oa_sigmask(p), timers: oa_timers(),
+        limits: oa_limits(), nice: prio[0], children: oa_children(),
+        env: oa_env(p), locale: oa_locale(p), zone: oa_zone(),
+    }
+}
+
+/// The first thing that `now` has and `base` had not, in words for a person,
+/// or "" when the two are equal.
+pub fn os_state_diff(base: OsState, now: OsState) -> str {
+    if now.cwd != base.cwd { return "the working directory changed" }
+    if now.umask != base.umask { return "the umask changed" }
+    for fd in now.fds {
+        if !base.fds.contains(fd) {
+            return "file descriptor ${fd & 0x7FFF_FFFF} was left open"
+        }
+    }
+    if now.fds != base.fds { return "a file descriptor was closed" }
+    for i in 0..std.num.min(now.marks.len(), base.marks.len()) {
+        if now.marks[i] != base.marks[i] {
+            return "file descriptor ${base.fds[i / 4] & 0x7FFF_FFFF} was replaced"
+        }
+    }
+    for i in 0..std.num.min(now.signals.len(), base.signals.len()) {
+        if now.signals[i] != base.signals[i] {
+            return "the handler of signal ${i / 2 + 1} changed"
+        }
+    }
+    if now.sigmask != base.sigmask { return "the signal mask changed" }
+    if now.timers != base.timers { return "a timer is running" }
+    if now.limits != base.limits { return "a resource limit changed" }
+    if now.nice != base.nice { return "the priority changed" }
+    if now.children && !base.children { return "a child process is running" }
+    if !oa_env_same(now.env, base.env) {
+        return "the environment of the process changed"
+    }
+    if now.locale != base.locale { return "the locale changed" }
+    if now.zone != base.zone { return "the time zone changed" }
+    ""
+}
+
+/// The name in front of `=`, and the value behind it.
+fn oa_env_split(entry: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let at = std.bytes.find_byte(entry, 0, entry.len(), '=')
+    let from = std.num.min(at + 1, entry.len())
+    (entry[0..at].to_vec(), entry[from..].to_vec())
+}
+
+/// Whether both hold the same variables. Their order means nothing.
+fn oa_env_same(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() { return false }
+    let (x, y) = (a.clone(), b.clone())
+    x.sort()
+    y.sort()
+    x == y
+}
+
+/// Puts back the environment, locale and time zone of libc, and reads again
+/// into `now` what it changed.
+pub fn os_state_mend(p: OsProbe, base: OsState, mut now: OsState) needs { Sys } {
+    let env = !oa_env_same(now.env, base.env)
+    if env {
+        // Only what differs: libc may never free a value that it replaces.
+        for e in now.env {
+            if base.env.contains(e) { continue }
+            let (name, _) = oa_env_split(e)
+            let _ = FcntlHost.unsetenv(name) ?? 0i32
+        }
+        for e in base.env {
+            if now.env.contains(e) { continue }
+            let (name, value) = oa_env_split(e)
+            let _ = FcntlHost.setenv(name, value) ?? 0i32
+        }
+        now.env = oa_env(p)
+    }
+    if now.locale != base.locale {
+        let out: [u8; 512] = [0u8; 512]
+        let _ = PosixExtHost.setlocale(p.lc_all, 1i32, base.locale, mut out)
+        now.locale = oa_locale(p)
+    }
+    if env || now.zone != base.zone {
+        let three: [i64; 3] = [0, 0, 0]
+        let names: [u8; 128] = [0u8; 128]
+        let _ = PosixExtHost.tzset_info(mut three, mut names)
+        now.zone = oa_zone()
+    }
+}
+
+/// Gives the process its first state again, as far as a process can do that
+/// for itself, for the program that takes its place. `exec` ends threads and
+/// clears handlers, but it keeps all of this.
+pub fn os_state_hand_over(p: OsProbe, base: OsState, now: OsState) needs { Sys } {
+    for i in 0..std.num.min(now.signals.len(), base.signals.len()) {
+        // SIG_IGN is 1 and outlives `exec`.
+        if i % 2 != 0 || (now.signals[i] == 1) == (base.signals[i] == 1) { continue }
+        let mode = if base.signals[i] == 1 { 1i32 } else { 0i32 }
+        let _ = FcntlHost.signal_install((i / 2 + 1).to_i32(), mode) ?? 0i32
+    }
+    for which in 0..3u64 {
+        let old: [f64; 2] = [0.0, 0.0]
+        let _ = FcntlHost.setitimer(which.to_i32(), 0.0, 0.0, mut old) ?? 0i32
+    }
+    for res in 0..base.limits.len() / 2 {
+        // A lower hard limit stays: only root can raise it.
+        let _ = FcntlHost.setrlimit(res.to_i32(), base.limits[res * 2],
+            now.limits[res * 2 + 1]) ?? 0i32
+    }
+    let _ = PosixExtHost.umask(base.umask)
+    let _ = FcntlHost.chdir(base.cwd) ?? 0i32
+    for fd in now.fds {
+        // F_SETFD, FD_CLOEXEC
+        if !base.fds.contains(fd) && fd != std.u64.MAX {
+            let _ = FcntlHost.fcntl_int((fd & 0x7FFF_FFFF).to_i32(), 2i32, 1) ?? 0i32
+        }
+    }
+    let was: [u64; 1] = [0u64; 1]
+    let how = if p.darwin { 3i32 } else { 2i32 }
+    let _ = FcntlHost.pthread_sigmask(how, base.sigmask, mut was) ?? 0i32
+}

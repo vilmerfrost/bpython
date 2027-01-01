@@ -1,7 +1,13 @@
 /// Heap reset: give a resident worker a new interpreter without a process.
 ///
-/// C0 stub. The signature is fixed. `btest_worker.blood` has the same owner
-/// and will call it. `BPYTHON_OFF=reset` must keep today's worker.
+/// A worker boots once and saves its heap in an unlinked file (`reset_save`).
+/// After each run `image_reset` maps that file copy-on-write over the heap
+/// again. All that the run did to any Python object is gone then: the kernel
+/// drops the pages that the run wrote, so the cost follows the run and not
+/// the heap. What lives outside the heap is the work of `os_audit.blood`.
+///
+/// A worker may keep several saved heaps: one as it booted, and one for each
+/// runner that it imported on top. `BPYTHON_OFF=reset` skips all of this.
 namespace bpython
 
 /// What the worker may do after a run.
@@ -12,11 +18,229 @@ pub enum ResetVerdict {
     Retire(str)
 }
 
-/// Maps the boot image over the heap again and compares the kernel state
-/// with the state before the run. `t` belongs to the old heap afterwards.
-/// Make it `pub` with the first caller. `blood lint` refuses an unused one.
-priv fn image_reset(w: World, mut t: Thread) -> ResetVerdict
-    needs { Sys, ImageHost } {
-    if !ImageHost.available() { return .Retire("unimplemented") }
-    .Retire("no boot image")
+/// Private descriptors start here, away from the numbers that tests use.
+const RESET_FD_MIN: i64 = 200
+/// How long a thread that is about to end may take for it.
+const RESET_SETTLE_NS: u64 = 5_000_000
+
+/// One saved heap with the registers of its thread.
+pub struct HeapSnap {
+    /// The runner that this heap has loaded, or "".
+    pub key: str
+    priv fd: i32
+    /// Tells this file from one that a test put at the same number.
+    priv ino: i64
+    priv dev: i64
+    priv words: u64
+    priv off: u64
+    priv asp: u64
+    priv aend: u64
+    priv state_node: u64
+    priv locals_dict: u64
+    priv context: u64
+    priv os: OsState
+}
+
+pub struct Resetter {
+    /// The address of the heap.
+    priv base: u64
+    priv probe: OsProbe
+    pub snaps: Vec<HeapSnap>
+    /// The saved heap that the live one comes from.
+    pub at: u64
+}
+
+/// `.None` when this worker has to clean up in Python: on request, or when
+/// this host lacks something.
+pub fn reset_open(w: World) -> Option<Resetter> needs { Sys } {
+    if switched_off(w, OFF_RESET) || !ImageHost.available() { return .None }
+    let base = img_base(w)
+    if base == 0 { return .None }
+    match os_probe_open() {
+        .Some(probe) => .Some(Resetter { base, probe, snaps: [], at: 0 }),
+        .None => .None,
+    }
+}
+
+pub fn reset_close(r: Resetter) needs { Sys } {
+    for s in r.snaps { ImageHost.close(s.fd) }
+    os_probe_close(r.probe)
+}
+
+/// The same open file under a high number that no child inherits. Closes
+/// `fd` when that worked.
+pub fn fd_move_high(fd: i32) -> i32 needs { Sys } {
+    // F_DUPFD_CLOEXEC
+    let cmd = if FcntlHost.is_darwin() != 0 { 67i32 } else { 1030i32 }
+    let high = FcntlHost.fcntl_int(fd, cmd, RESET_FD_MIN) ?? -1i32
+    // The limit for open files can be lower than that.
+    if high < 0i32 { high = FcntlHost.fcntl_int(fd, cmd, 3) ?? -1i32 }
+    if high < 0i32 { return fd }
+    ImageHost.close(fd)
+    high
+}
+
+fn reset_file_id(fd: i32) -> (i64, i64) needs { Sys } {
+    let st: [i64; 13] = [0i64; 13]
+    let _ = PosixExtHost.fstat(fd, mut st) ?? 0i32
+    (st[1], st[2])
+}
+
+/// Ends the threads that the runtime itself started. False while a thread of
+/// the program is still there.
+fn reset_threads_end(w: World, mut t: Thread) -> bool needs { Sys } {
+    let deadline = std.sys.Clock.now().wrapping_add(RESET_SETTLE_NS)
+    while world_has_workers(w) {
+        if std.sys.Clock.now() >= deadline { return false }
+        // An attached thread would keep the others from running on.
+        thread_detach(w, mut t)
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+        thread_attach(w, mut t)
+    }
+    if t.world_owner.len() > 0 {
+        let owner = WorldOwner.share(t.world_owner[0])
+        world_helpers_stop(w, mut t, owner)
+        WorldOwner.release(move owner)
+    }
+    !world_has_workers(w) && ld_acq(w, G_REAP_UNJOINED) == 0
+}
+
+/// Makes all that the collector knows immortal, like `image_freeze`: a run
+/// then moves no count in the saved pages and copies none for that. Stops at
+/// objects that are immortal already, as an image behind them was frozen.
+fn reset_freeze(w: World, mut t: Thread) needs { Sys } {
+    let top = ld(w, G_HEAP_TOP)
+    let todo: Vec<u64> = []
+    for g in 0..3u64 {
+        let head = ld(w, G_GC_GEN0 + g)
+        let a = gc_next(w, head)
+        while a != head {
+            todo.push(a)
+            a = gc_next(w, a)
+        }
+    }
+    for i in 0..N_STATIC_TYPES {
+        gc_traverse_obj(w, STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE, mut todo)
+    }
+    for g in [G_SYS_MODULES, G_SYS_DICT, G_BUILTINS, G_SYS_MOD] { todo.push(ld(w, g)) }
+    while todo.len() > 0 {
+        let a = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if !ptr(a).is_ptr() || a < HEAP_BASE || a >= top || is_immortal(w, a) {
+            continue
+        }
+        obj_immortalize(w, a)
+        if obj_type(w, a) == T_CODE {
+            for f in CODE_CODE..CODE_INSTR { todo.push(ld(w, a + f)) }
+        } else {
+            gc_traverse_obj(w, a, mut todo)
+        }
+    }
+    let ring = gc_head_new(w, mut t)
+    for g in 0..3u64 { gc_move_all(w, ld(w, G_GC_GEN0 + g), ring) }
+}
+
+/// Saves the heap under `key` and starts from the saved one, as every later
+/// run will. Call it outside all Python code. False when there is no saved
+/// heap: the live one works on, and `reset_to` may still lead back.
+pub fn reset_save(w: World, mut t: Thread, mut r: Resetter, key: str) -> bool
+    needs { Sys } {
+    if t.frame != 0 || t.exc.bits != 0 || !reset_threads_end(w, mut t) { return false }
+    let dir = world_env_get(w, "TMPDIR")
+    let raw = try {
+        probe_fd_in(if dir.len() > 0 { dir } else { "/tmp" }, std.sys.Clock.now())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.os.Errno { .. } => return false,
+    }
+    let fd = fd_move_high(raw)
+    drain_trash(w, mut t)
+    reset_freeze(w, mut t)
+    if t.alloc_blocks != 0 {
+        let _ = mem_add(w, G_ALLOC_BLOCKS, st_i64_to_u64(t.alloc_blocks))
+        t.alloc_blocks = 0
+    }
+    // No free blocks: new objects in old pages would copy those pages.
+    mem_fill(w, ld(w, G_GLOBAL_FREE), N_SIZE_CLASSES, 0)
+    st(w, G_BUMP_FREE, 0)
+    let words = (ld(w, G_HEAP_TOP) + IMAGE_GRAIN - 1) / IMAGE_GRAIN * IMAGE_GRAIN
+    st(w, G_HEAP_TOP, words)
+    // The blocks in the lists of this thread and its bump region stay unused.
+    reset_thread(mut t, t.asp, t.aend, t.state_node, t.locals_dict,
+        t.current_context.bits)
+    let off = IMAGE_PAGE + r.base % IMAGE_PAGE
+    if words > w.mem.len() || !ImageHost.write(fd, r.base, off, words * 8) {
+        ImageHost.close(fd)
+        return false
+    }
+    r.probe.own.push(fd.to_u64())
+    let (ino, dev) = reset_file_id(fd)
+    r.snaps.push(HeapSnap {
+        key: "$key", fd, ino, dev, words, off, asp: t.asp, aend: t.aend,
+        state_node: t.state_node, locals_dict: t.locals_dict,
+        context: t.current_context.bits, os: os_state_read(r.probe, []),
+    })
+    // The heap may be gone when this fails.
+    if !reset_to(w, mut t, mut r, r.snaps.len() - 1) { fatal("the saved heap cannot be mapped") }
+    true
+}
+
+/// A new `Thread` in place of `t`, which may point into a heap that is gone.
+fn reset_thread(mut t: Thread, asp: u64, aend: u64, state_node: u64,
+    locals_dict: u64, context: u64) needs { Sys } {
+    // Compiled loops are found by code numbers that the next run uses again.
+    jit_flush_thread(mut t)
+    let old = Thread.new(t.tid)
+    std.mem.swap(mut t, mut old)
+    std.mem.swap(mut t.world_owner, mut old.world_owner)
+    t.bpyc_dir = "${old.bpyc_dir}"
+    t.bpyc_state = old.bpyc_state
+    t.eval_native_max = old.eval_native_max
+    t.native_depth_max = old.native_depth_max
+    t.asp = asp
+    t.aend = aend
+    t.state_node = state_node
+    t.locals_dict = locals_dict
+    t.current_context = Val { bits: context }
+    Thread.release(move old)
+}
+
+/// Maps saved heap `i` over the live one. Afterwards every `Val` from before
+/// is void, except those of objects that were alive when it was saved.
+pub fn reset_to(w: World, mut t: Thread, mut r: Resetter, i: u64) -> bool
+    needs { Sys } {
+    let s = r.snaps[i]
+    if reset_file_id(s.fd) != (s.ino, s.dev) { return false }
+    if !ImageHost.map(s.fd, r.base, s.off, s.words * 8)
+        || !ImageHost.clear(r.base + s.words * 8, (w.mem.len() - s.words) * 8) {
+        return false
+    }
+    reset_thread(mut t, s.asp, s.aend, s.state_node, s.locals_dict, s.context)
+    world_drain_sems(w)
+    FcntlHost.signal_set_wakeup_fd(-1i32, 1i32)
+    r.at = i
+    true
+}
+
+/// Gives the worker saved heap `to` after a run, if the run left nothing
+/// behind in the kernel. On `Retire` the heap is still the one of the run.
+/// Call it outside all Python code, when the reply of the run has been sent.
+pub fn image_reset(w: World, mut t: Thread, mut r: Resetter, to: u64) -> ResetVerdict
+    needs { Sys } {
+    if to >= r.snaps.len() { return .Retire("there is no saved heap") }
+    if !reset_threads_end(w, mut t) { return .Retire("a thread is still running") }
+    let now = os_state_read(r.probe, r.snaps[to].os.fds)
+    os_state_mend(r.probe, r.snaps[to].os, mut now)
+    let why = os_state_diff(r.snaps[to].os, now)
+    if why.len() > 0 { return .Retire(why) }
+    if !reset_to(w, mut t, mut r, to) { return .Retire("the heap cannot be mapped") }
+    .Clean
+}
+
+/// Prepares the process for `exec`: see `os_state_hand_over`.
+pub fn reset_hand_over(r: Resetter) needs { Sys } {
+    if r.snaps.len() == 0 { return }
+    // The state before any runner was imported.
+    let base = r.snaps[0].os
+    os_state_hand_over(r.probe, base, os_state_read(r.probe, base.fds))
 }

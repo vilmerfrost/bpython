@@ -1,0 +1,631 @@
+/// Tests for the worker between two runs: the heap reset, the audit of the
+/// kernel state and the protocol in Blood.
+namespace bpython
+
+// ---- helpers -------------------------------------------------------------
+
+const RT_HEAP: u64 = 1 << 23
+
+priv fn rt_world(off: str) -> World {
+    let env = std.sys.EnvMap.empty().set("BPYTHON_OFF", off) ?? std.sys.EnvMap.empty()
+    World.new_with_env(RT_HEAP, move env)
+}
+
+/// An interpreter that can import the standard library.
+priv fn rt_thread(w: World) -> Thread needs { Sys } {
+    let t = Thread.new(1)
+    runtime_init(w, mut t, RT_HEAP, 7)
+    builtins_init(w, mut t)
+    sys_init_opts(w, mut t, [], [], "\x01", path_abs("bpython"))
+    importlib_bootstrap_init(w, mut t)
+    move t
+}
+
+/// Runs `src` in a module of its own. Returns the message of the exception
+/// that it ended with, or "".
+priv fn rt_exec(w: World, mut t: Thread, src: str) -> str needs { Sys } {
+    try {
+        let co = compile_str(w, mut t, src, "<reset-test>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        ""
+    } catch { PyErr { .. } => test_error(w, mut t) }
+}
+
+priv fn rt_open(w: World, mut t: Thread) -> Resetter needs { Sys } {
+    match reset_open(w) {
+        .Some(r) => {
+            if !reset_save(w, mut t, mut r, "") { fatal("the heap was not saved") }
+            r
+        }
+        .None => { fatal("this host has no heap reset"); rt_open(w, mut t) }
+    }
+}
+
+priv fn rt_why(v: ResetVerdict) -> str {
+    match v { .Clean => "", .Retire(why) => "$why" }
+}
+
+// ---- the heap ------------------------------------------------------------
+
+/// Changes that a worker once carried from one test file to the next.
+const RT_LEAK: str = r#"
+import builtins, collections, csv, decimal, json, logging, string, sys
+decimal.getcontext().prec = 3
+logging.getLogger().setLevel(1)
+logging.getLogger().addHandler(logging.NullHandler())
+logging.getLogger('leak')
+collections.UserDict.marker = 1
+csv.register_dialect('leak', delimiter='|')
+csv.field_size_limit(5)
+json.JSONEncoder.item_separator = ';'
+json.JSONEncoder.default.__defaults__ = (1,)
+sys.setrecursionlimit(1234)
+builtins.leak = 1
+string.digits = ''
+string.keep = ['x' * 500 for _ in range(50)]
+"#
+
+const RT_CHECK: str = r#"
+import builtins, collections, csv, decimal, json, logging, string, sys
+assert decimal.getcontext().prec == 28, 'decimal'
+root = logging.getLogger()
+assert root.level == 30 and not root.handlers, 'logging'
+assert 'leak' not in root.manager.loggerDict, 'logger'
+assert not hasattr(collections.UserDict, 'marker'), 'UserDict'
+assert 'leak' not in csv.list_dialects(), 'csv'
+assert csv.field_size_limit() == 131072, 'csv limit'
+assert json.dumps([1, 2]) == '[1, 2]', 'json'
+assert json.JSONEncoder.default.__defaults__ is None, 'defaults'
+assert sys.getrecursionlimit() == 1000, 'recursion'
+assert not hasattr(builtins, 'leak'), 'builtins'
+assert string.digits == '0123456789' and not hasattr(string, 'keep'), 'string'
+"#
+
+priv fn rt_max_rss() -> i64 needs { Sys } {
+    let out: [i64; 16] = [0i64; 16]
+    let _ = FcntlHost.getrusage(0i32, mut out) ?? 0i32
+    // User and system time come first, as seconds and microseconds.
+    if FcntlHost.is_darwin() != 0 { out[4] / 1024 } else { out[4] }
+}
+
+test "heap reset: 1000 runs with leaks leave nothing and need no memory" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        // The modules are in the saved heap, so their state can leak.
+        assert rt_exec(w, mut t, RT_CHECK) == ""
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        let top = ld(w, G_HEAP_TOP)
+        // The checks see a leak when nobody resets the heap.
+        assert rt_exec(w, mut t, RT_LEAK) == ""
+        assert rt_exec(w, mut t, RT_CHECK) == "AssertionError: decimal"
+        assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+        let early: i64 = 0
+        for i in 0..1000u64 {
+            assert rt_exec(w, mut t, RT_LEAK) == ""
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+            assert ld(w, G_HEAP_TOP) == top
+            assert rt_exec(w, mut t, RT_CHECK) == ""
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+            if i == 100 { early = rt_max_rss() }
+        }
+        // KiB over 1800 resets. One lost page of each would be 7200 or more.
+        assert rt_max_rss() - early < 2048
+    }
+}
+
+test "heap reset law: the heap is the saved one, word for word" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        let words = r.snaps[0].words
+        let sum = image_sum(w, words)
+        assert_prop(prop_check("reset gives the saved heap", 21, 25,
+            { mut r => prop_list(mut r, 12, 60_000) }, prop_shrink_list, { sizes =>
+                for n in sizes {
+                    let src = "x = [[i] for i in range($n)]\nimport sys; sys.a$n = x"
+                    if rt_exec(w, mut t, src) != "" { return false }
+                }
+                let high = ld(w, G_HEAP_TOP)
+                if rt_why(image_reset(w, mut t, mut r, 0)) != "" { return false }
+                for at in words..std.num.min(high, w.mem.len()) {
+                    if ld(w, at) != 0 { return false }
+                }
+                image_sum(w, words) == sum && t.free[4].len() == 0 && t.jit_cache.len() == 0
+            }))
+    }
+}
+
+test "heap reset: compiled loops do not outlive their code" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        // Each run reuses the code numbers of the one before it.
+        for i in 0..40u64 {
+            let op = if i % 2 == 0 { "+" } else { "-" }
+            let src = "def f():\n    t = 0\n    for i in range(3000): t = t $op i\n    return t\nassert f() == 0 $op 4498500\n"
+            assert rt_exec(w, mut t, src) == ""
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+        }
+    }
+}
+
+test "heap reset: several saved heaps, and a file that is gone" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        assert rt_exec(w, mut t, "import sys; sys.runner = 'a'") == ""
+        assert reset_save(w, mut t, mut r, "a")
+        assert r.at == 1 && r.snaps[1].key == "a"
+        let has = "import sys; assert hasattr(sys, 'runner'), 'no'"
+        for to in [0u64, 1, 1, 0, 1] {
+            assert rt_why(image_reset(w, mut t, mut r, to)) == ""
+            assert rt_exec(w, mut t, has) == (if to == 1 { "" } else { "AssertionError: no" })
+        }
+        assert rt_why(image_reset(w, mut t, mut r, 2)) == "there is no saved heap"
+        // Another file under the number of the saved heap is never mapped.
+        let null = PosixExtHost.openat(-100i32, std.bytes.of_str("/dev/null").view_of(),
+            0i32, 0u32)?
+        let _ = FcntlHost.dup2_inh(null, r.snaps[1].fd, 0i32)?
+        ImageHost.close(null)
+        assert rt_why(image_reset(w, mut t, mut r, 1)) == "the heap cannot be mapped"
+        assert rt_exec(w, mut t, has) == ""
+        assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+    }
+}
+
+test "heap reset: the kill switch" {
+    provide { Sys } {
+        assert reset_open(rt_world("reset")) is .None
+        assert reset_open(rt_world("image,reset")) is .None
+        assert reset_open(rt_world("image")) is .Some(_)
+    }
+}
+
+// ---- the audit -----------------------------------------------------------
+
+test "os audit: each kind of state has its reason" {
+    provide { Sys } {
+        let .Some(p) = os_probe_open() else { std.test.fail_msg("no probe"); return }
+        defer os_probe_close(p)
+        let base = os_state_read(p, [])
+        assert os_state_diff(base, os_state_read(p, base.fds)) == ""
+        assert base.signals.len() > 60 && base.fds.len() > 0 && base.cwd.len() > 0
+        let now = base.clone()
+        now.fds.push(77)
+        assert os_state_diff(base, now) == "file descriptor 77 was left open"
+        assert os_state_diff(now, base) == "a file descriptor was closed"
+        now = base.clone()
+        now.marks[0] += 1
+        assert os_state_diff(base, now).ends_with("was replaced")
+        now = base.clone()
+        now.signals[2 * 14] ^= 1
+        assert os_state_diff(base, now) == "the handler of signal 15 changed"
+        now = base.clone()
+        now.sigmask ^= 2
+        assert os_state_diff(base, now) == "the signal mask changed"
+        now = base.clone()
+        now.timers = 1
+        assert os_state_diff(base, now) == "a timer is running"
+        now = base.clone()
+        now.limits[0] += 1
+        assert os_state_diff(base, now) == "a resource limit changed"
+        now = base.clone()
+        now.nice += 1i32
+        assert os_state_diff(base, now) == "the priority changed"
+        now = base.clone()
+        now.children = true
+        assert os_state_diff(base, now) == "a child process is running"
+        assert os_state_diff(now, now) == ""
+        now = base.clone()
+        now.locale = [1u8]
+        assert os_state_diff(base, now) == "the locale changed"
+        now = base.clone()
+        now.zone[0] += 1
+        assert os_state_diff(base, now) == "the time zone changed"
+        // The order of the variables means nothing.
+        now = base.clone()
+        now.env = [std.bytes.of_str("B=1").clone(), std.bytes.of_str("A=2").clone()]
+        let other = now.clone()
+        other.env = [now.env[1].clone(), now.env[0].clone()]
+        assert os_state_diff(now, other) == ""
+        other.env[0] = std.bytes.of_str("A=3")
+        assert os_state_diff(now, other) == "the environment of the process changed"
+    }
+}
+
+test "os audit: a run that leaves something in the kernel ends the worker" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        assert rt_exec(w, mut t, "import os, signal, time, _locale") == ""
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        // What Python code left, why the worker ends, and what undoes it.
+        let cases: [(str, str, str); 6] = [
+            ("import os; os.m = os.umask(0o57)", "the umask changed",
+                "import os; os.umask(os.m)"),
+            ("import os; os.d = os.getcwd(); os.chdir('/')",
+                "the working directory changed", "import os; os.chdir(os.d)"),
+            ("import os; os.f = os.dup(1)", "was left open", "import os; os.close(os.f)"),
+            ("import os; os.p = os.pipe()", "was left open",
+                "import os; [os.close(f) for f in os.p]"),
+            // Not one that the test runner itself handles.
+            ("import signal as s; s.signal(s.SIGTTIN, s.SIG_IGN)",
+                "the handler of signal 21 changed",
+                "import signal as s; s.signal(s.SIGTTIN, s.SIG_DFL)"),
+            ("import signal as s; s.pthread_sigmask(s.SIG_BLOCK, [s.SIGUSR1])",
+                "the signal mask changed",
+                "import signal as s; s.pthread_sigmask(s.SIG_UNBLOCK, [s.SIGUSR1])"),
+        ]
+        for (leave, why, undo) in cases {
+            assert rt_exec(w, mut t, leave) == ""
+            let got = rt_why(image_reset(w, mut t, mut r, 0))
+            if !got.contains(why) { std.test.fail_msg("$leave: $got") }
+            // The heap is still the one of the run, so it can clean up.
+            assert rt_exec(w, mut t, undo) == ""
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+        }
+    }
+}
+
+test "os audit: the environment, locale and time zone are put back" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        assert rt_exec(w, mut t, "import os, time, _locale") == ""
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        let before = os_state_read(r.probe, [])
+        for _ in 0..3u64 {
+            let src = "import os, time, _locale\nos.environ['RT_X'] = '1'\nos.putenv('RT_Y', 'a=b')\nos.environ['TZ'] = 'Asia/Tokyo'\nos.environ.pop('PATH', None)\ntime.tzset()\n_locale.setlocale(_locale.LC_ALL, 'C')"
+            assert rt_exec(w, mut t, src) == ""
+            let dirty = os_state_read(r.probe, [])
+            assert dirty.env != before.env && dirty.zone != before.zone
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+            assert os_state_diff(before, os_state_read(r.probe, before.fds)) == ""
+        }
+    }
+}
+
+// ---- replies -------------------------------------------------------------
+
+/// A text from numbers, with many of the characters that JSON escapes.
+priv fn rt_units_text(units: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for u in units {
+        let cp = match u % 8 {
+            0 => (u / 8) % 0x20,
+            1 => 0x22,
+            2 => 0x5C,
+            3 => 0x7E + (u / 8) % 4,
+            4 => 0x2028 + (u / 8) % 2,
+            5 => 0x1_0000 + (u / 8) % 0x10_0000,
+            6 => 0xE000 + (u / 8) % 0x2000,
+            _ => (u / 8) % 0xD800,
+        }
+        utf8_push(mut out, cp.to_u32())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rt_line_is_clean(line: [u8]) -> bool {
+    for b in line { if b < 0x20 || b >= 0x7F { return false } }
+    true
+}
+
+test "worker reply law: any text arrives as it was, on one ASCII line" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        assert_prop(prop_check("text survives the reply", 31, 400,
+            { mut r => prop_list(mut r, 60, 1 << 40) }, prop_shrink_list, { units =>
+                let text = rt_units_text(units)
+                let s = str_new(w, mut t, text)
+                let d = dict_new(w, mut t)
+                dict_set_str(w, mut t, d.bits, s, s)
+                let l = list_new(w, mut t)
+                list_push(w, mut t, l.bits, d)
+                list_push(w, mut t, l.bits, s)
+                let out = std.bytes.Bytes.new()
+                let ok = worker_json(w, mut t, l, 0, mut out)
+                decref(w, mut t, l)
+                if !ok || !rt_line_is_clean(out.view_of()) { return false }
+                let .Ok(doc) = (try std.json.Doc.parse_bytes(out.view_of())) else { return false }
+                let root = doc.root()
+                let .Some(second) = root.at(1) else { return false }
+                let .Some(map) = root.at(0) else { return false }
+                let .Some(value) = map.get(text) else { return false }
+                second.as_str() is .Some(a) && a == text
+                    && value.as_str() is .Some(b) && b == text
+            }))
+    }
+}
+
+test "worker reply law: an error reply is valid for any id and reason" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        assert_prop(prop_check("error reply", 33, 200,
+            { mut r => prop_list(mut r, 30, 1 << 40) }, prop_shrink_list, { units =>
+                let text = rt_units_text(units)
+                let id = str_new(w, mut t, text)
+                let line = worker_error_line(w, mut t, id, text, text)
+                decref(w, mut t, id)
+                let .Ok(doc) = (try std.json.Doc.parse_bytes(line.view_of())) else { return false }
+                let root = doc.root()
+                let .Some(err) = root.get("error") else { return false }
+                let .Some(back) = root.get("id") else { return false }
+                let .Some(ok) = root.get("ok") else { return false }
+                let .Some(count) = root.get("errors") else { return false }
+                rt_line_is_clean(line.view_of()) && (err.as_str() ?? "-") == text
+                    && (back.as_str() ?? "-") == text && ok.as_bool() == .Some(false)
+                    && count.as_i64() == .Some(1)
+            }))
+    }
+}
+
+/// The JSON of a Python expression, or "" when it has none.
+priv fn rt_json(w: World, mut t: Thread, expr: str) -> str
+    needs { Sys } fails { PyErr } {
+    let co = compile_str(w, mut t, "x = $expr", "<json>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    defer decref(w, mut t, g)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    let v = worker_global(w, mut t, g.bits, "x")
+    defer decref(w, mut t, v)
+    let out = std.bytes.Bytes.new()
+    if worker_json(w, mut t, v, 0, mut out) { out.to_str() ?? "" } else { "" }
+}
+
+test "worker reply: every type that a runner can return" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let cases: [(str, str); 15] = [
+            ("None", "null"), ("[True, False]", "[true, false]"),
+            ("-5", "-5"), ("2 ** 70", "1180591620717411303424"),
+            ("(1.5, 1e300, -0.0)", "[1.5, 1e+300, -0.0]"),
+            ("[float('nan'), float('inf'), -float('inf')]", "[null, null, null]"),
+            ("{'a': [], 'b': {}, 'c': ()}", "{\"a\": [], \"b\": {}, \"c\": []}"),
+            ("{1: 2, None: 3, True: 4.0}", "{\"1\": 4.0, \"null\": 3}"),
+            ("'\\ud800x\\udfff'", "\"\\ud800x\\udfff\""),
+            ("type('S', (str,), {'__str__': 1})('s')", "\"s\""),
+            ("type('D', (dict,), {'items': None})(k=1)", "{\"k\": 1}"),
+            ("object()", ""), ("{(1, 2): 3}", ""), ("[b'x']", ""), ("10 ** 5000", ""),
+        ]
+        for (expr, want) in cases {
+            let got = rt_json(w, mut t, expr)?
+            if got != want { std.test.fail_msg("$expr: $got") }
+        }
+        // A list that holds itself ends at the depth limit.
+        let l = list_new(w, mut t)
+        list_append(w, mut t, l.bits, l)
+        let out = std.bytes.Bytes.new()
+        assert !worker_json(w, mut t, l, 0, mut out)
+        let id = imm(9)
+        let line = worker_reply_line(w, mut t, l, id)
+        assert (line.to_str() ?? "").starts_with("{\"id\": 9, \"ok\": false")
+    }
+}
+
+// ---- requests ------------------------------------------------------------
+
+priv fn rt_io(bytes: [u8]) -> WorkerIo needs { Sys } fails { std.sys.IoError, std.os.Errno } {
+    let fd = probe_fd_in("/tmp", std.sys.Clock.now())?
+    let at: u64 = 0
+    while at < bytes.len() { at += FcntlHost.write(fd, bytes[at..])?.to_u64() }
+    let _ = FcntlHost.lseek(fd, 0, 0i32)?
+    WorkerIo { input: fd, output: -1i32, errors: -1i32, buf: [], from: 0, eof: false }
+}
+
+test "worker request law: lines of any length come whole and in order" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        // Lengths around the size of one read, blank lines, and a last line
+        // without an end.
+        assert_prop(prop_check("lines", 41, 40,
+            { mut r => prop_list(mut r, 9, 40_000) }, prop_shrink_list, { sizes =>
+                let data: Vec<u8> = []
+                let want: Vec<Vec<u8>> = []
+                for i in 0..sizes.len() {
+                    let n = if sizes[i] % 3 == 0 { sizes[i] % 4 } else { sizes[i] }
+                    let line = Vec.filled<u8>(n, 'a' + (i % 26).to_u8())
+                    for b in line { data.push(b) }
+                    if n > 0 { want.push(line) }
+                    if i % 4 == 1 { data.push('\r') }
+                    if i + 1 < sizes.len() { data.push('\n') }
+                }
+                let io = rt_io(data) ?? { return false }
+                defer ImageHost.close(io.input)
+                for line in want {
+                    let got = worker_line(w, mut t, mut io) ?? .None
+                    let .Some(text) = got else { return false }
+                    let end = std.bytes.find_byte(text, 0, text.len(), '\r')
+                    if text[0..end].to_vec() != line { return false }
+                }
+                (worker_line(w, mut t, mut io) ?? .None) is .None
+            }))
+    }
+}
+
+test "worker resume: the next process gets counters, reason and input" {
+    provide { Sys } {
+        let io = rt_io(std.bytes.of_str("12 30 4\nthe umask changed\n{\"id\": 1}\npart"))?
+        let arg = std.bytes.of_str("$WORKER_RESUME${io.input}")
+        let next = rt_io([])?
+        defer ImageHost.close(next.input)
+        assert worker_resume([arg], mut next) == (12, 30, 4, "the umask changed")
+        assert next.buf == std.bytes.of_str("{\"id\": 1}\npart")
+        let none = (0i64, 0i64, 0i64, "")
+        assert worker_resume([], mut next) == none
+        assert worker_resume([std.bytes.of_str("--resume=x").clone()], mut next) == none
+        assert worker_resume([std.bytes.of_str("--resume=1").clone()], mut next) == none
+    }
+}
+
+/// Sends `requests` through the worker's own Python code. Returns the
+/// replies as JSON lines.
+priv fn rt_worker(off: str, requests: [str]) -> Vec<str> needs { Sys } fails { PyErr } {
+    let w = rt_world(off)
+    let t = rt_thread(w)
+    defer Thread.release(move t)
+    let code = compile_str(w, mut t, BTEST_WORKER_SRC, "<btest-worker>", PARSE_EXEC, 0, 0)?
+    let g = dict_new(w, mut t)
+    let name = str_new(w, mut t, "__main__")
+    dict_put_text(w, mut t, g.bits, "__name__", name)
+    let ran = eval_code(w, mut t, code, g, g)?
+    decref(w, mut t, ran)
+    let boot = worker_global(w, mut t, g.bits, "_worker_boot")
+    let step = worker_global(w, mut t, g.bits, "_worker_step")
+    let resets: Vec<Resetter> = []
+    if reset_open(w) is .Some(r) { resets.push(r) }
+    let booted = call1(w, mut t, boot, if resets.len() > 0 { TRUE } else { FALSE })?
+    decref(w, mut t, booted)
+    if resets.len() > 0 { assert reset_save(w, mut t, mut resets[0], "") }
+    let out: Vec<str> = []
+    for i in 0..requests.len() {
+        let raw = bytes_new(w, mut t, std.bytes.of_str(requests[i]).view_of())
+        let got = call4(w, mut t, step, raw, imm(i.to_i64() + 1), imm(0), imm(0))?
+        assert tuple_get(w, got.bits, 0).int() == WORKER_RAN
+        let line = worker_reply_line(w, mut t, tuple_get(w, got.bits, 1), NULL)
+        out.push(line.to_str() ?? "")
+        decref(w, mut t, got)
+        if resets.len() > 0 { assert rt_why(image_reset(w, mut t, mut resets[0], 0)) == "" }
+    }
+    for r in resets { reset_close(r) }
+    out
+}
+
+priv fn rt_counts(line: str) -> (i64, i64, i64, i64) needs { std.test.Asserts } {
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(std.bytes.of_str(line).view_of())) else {
+        std.test.fail_msg(line)
+        return (-1, -1, -1, -1)
+    }
+    let got: Vec<i64> = []
+    for name in ["passed", "failed", "errors", "skipped"] {
+        got.push(match doc.root().get(name) { .Some(n) => n.as_i64() ?? -1, .None => -1 })
+    }
+    (got[0], got[1], got[2], got[3])
+}
+
+const RT_HOOKS: str = r#"
+import unittest
+LOG = []
+class Order(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): LOG.append('setUpClass')
+    @classmethod
+    def tearDownClass(cls): LOG.append('tearDownClass')
+    @classmethod
+    def setup_class(cls): LOG.append('setup_class')
+    @classmethod
+    def teardown_class(cls): LOG.append('teardown_class')
+    def setup_method(self, m): LOG.append('setup ' + m.__name__)
+    def teardown_method(self, m): LOG.append('teardown ' + m.__name__)
+    def setUp(self): LOG.append('setUp')
+    def tearDown(self): LOG.append('tearDown')
+    def test_x(self): LOG.append('x')
+    @unittest.skip('no')
+    def test_y(self): LOG.append('y')
+def test_order():
+    assert LOG == ['setUpClass', 'setup_class', 'setup test_x', 'setUp', 'x', 'tearDown',
+                   'teardown test_x', 'setup test_y', 'teardown test_y', 'teardown_class',
+                   'tearDownClass'], LOG
+class SetupFails(unittest.TestCase):
+    def setup_method(self, m): raise ValueError('setup')
+    def test_a(self): pass
+class TeardownFails(unittest.TestCase):
+    def teardown_method(self, m): raise ValueError('teardown')
+    def test_a(self): pass
+class ClassFails(unittest.TestCase):
+    @classmethod
+    def setup_class(cls): raise ValueError('class')
+    def test_a(self): pass
+    def test_b(self): pass
+class ClassSkips(unittest.TestCase):
+    @classmethod
+    def setup_class(cls): raise unittest.SkipTest('no')
+    def test_a(self): pass
+    def test_b(self): pass
+"#
+
+test "worker: xunit hooks on TestCase and yield tests, like pytest 9" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyreset")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let hooks = temp.join("test_hooks.py")?
+        std.sys.Fs.write(hooks, std.bytes.of_str(RT_HOOKS))?
+        let gen = temp.join("test_gen.py")?
+        std.sys.Fs.write(gen, std.bytes.of_str(
+            "def test_ok(): pass\ndef test_gen(): yield 1\nclass TestG:\n    def test_m(self): yield 2\n"))?
+        let gen_class = temp.join("test_gen_class.py")?
+        std.sys.Fs.write(gen_class, std.bytes.of_str(
+            "def test_ok(): pass\nclass TestG:\n    def test_m(self): yield 2\n    def test_n(self): yield 2\n"))?
+        let requests = [
+            "{\"mode\": \"pytest\", \"file\": \"$hooks\"}",
+            "{\"mode\": \"unittest\", \"file\": \"$hooks\"}",
+            "{\"mode\": \"pytest\", \"file\": \"$gen\"}",
+            "{\"mode\": \"pytest\", \"file\": \"$gen_class\"}",
+        ]
+        for off in ["", "reset"] {
+            let got = rt_worker(off, requests)?
+            // Order, test_order and TeardownFails pass. SetupFails gives one
+            // error, TeardownFails one and ClassFails one for each test.
+            if rt_counts(got[0]) != (3, 0, 4, 3) { std.test.fail_msg(got[0]) }
+            // unittest itself knows none of the hooks.
+            if rt_counts(got[1]) != (7, 0, 0, 1) { std.test.fail_msg(got[1]) }
+            assert rt_counts(got[2]) == (0, 0, 1, 0)
+            assert got[2].contains("Failed: 'yield' keyword is allowed in fixtures, but not in tests (test_gen)")
+            assert got[2].contains("yield tests were removed in pytest 4.0")
+            assert rt_counts(got[3]) == (0, 0, 1, 0)
+        }
+    }
+}
+
+test "worker: a run that breaks Python does not reach the next one" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyreset")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bad = temp.join("bad.py")?
+        std.sys.Fs.write(bad, std.bytes.of_str(
+            "import atexit, builtins, json, os, sys\njson.dumps = json.JSONEncoder.encode = None\nos.getcwd = os.chdir = None\natexit.register(print, 'bye')\nclass C:\n    def __del__(self, p=print): p('gone')\nc = C(); c.c = c\nfor n in ('len', 'dict', 'str', 'isinstance', 'list'): setattr(builtins, n, None)\n"))?
+        let good = temp.join("good.py")?
+        std.sys.Fs.write(good, std.bytes.of_str(
+            "import json, os\nassert json.dumps([len('ab')]) == '[2]' and os.getcwd()\nprint('\\u00e5\\n')"))?
+        let got = rt_worker("", [
+            "{\"id\": \"a\", \"mode\": \"exec\", \"file\": \"$bad\"}",
+            "{\"id\": \"b\", \"mode\": \"exec\", \"file\": \"$good\"}",
+        ])?
+        assert rt_counts(got[0]) == (1, 0, 0, 0)
+        assert got[0].contains("\"stdout\": \"bye\\ngone\\n\"")
+        assert rt_counts(got[1]) == (1, 0, 0, 0)
+        assert got[1].contains("\"id\": \"b\"") && got[1].contains("\\u00e5\\n\\n")
+    }
+}

@@ -102,7 +102,6 @@ test "C0 stubs report not handled" {
         assert key.flags == 5
         assert !image_try_boot(w, mut t, key)
         assert image_save(w, mut t, key) == 0
-        assert image_reset(w, mut t) is .Retire(_)
         assert jit_try_call(w, mut t, 0, 0, 0) is .Miss
         assert jit_code_publish([0xC0, 0x03, 0x5F, 0xD6]) == 0
         jit_code_retire(0, 0)

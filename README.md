@@ -69,7 +69,8 @@ against baseline `bpython` and CPython):
 | Stdlib boot (`import unittest, re, json, pathlib, subprocess, tempfile, sqlite3`) | 174.6 ms (35.8 MB RSS) | **50.2 ms** (**27.4 MB RSS**) | **3.5x** | **-23% max RSS**, **-30% peak footprint**, 4.6x fewer instructions |
 | `import json, re, unittest, typing, dataclasses, pathlib, logging`, with a heap image | 37.4 ms | **4.2 ms** | **9.0x** | CPython: 31.9 ms; private memory 18 → 2.2 MB |
 | `import pytest`, with a heap image | 86.6 ms | **6.2 ms** | **14.0x** | CPython: 89.0 ms; private memory 32 → 3.0 MB |
-| `--btest-worker` (20 sequential unittest modules, end-to-end) | 207.7 ms | **92.6 ms** | **2.24x** | `0.41 ms/module`, periodic `gc.collect()` |
+| `--btest-worker` (20 sequential unittest modules, end-to-end) | 207.7 ms | **92.6 ms** | **2.24x** | `0.41 ms/module`, before heap resets |
+| `--btest-worker`, one trivial unittest file with a [new heap](#what-a-run-can-leave-behind) each | 2.10 ms | **0.67 ms** | **3.1x** | CPython process: 29 ms; the reset itself takes 0.06 ms; RSS 43 → 21 MB |
 | Subprocess-heavy `git`/CLI unittest suite (23–27 tests) | 51.50 s | **3.39 s** | **15.2x** | CPython: 3.04 s; max RSS 109.3 → 99.8 MB (-9%) |
 | Multi-process CLI fixture unittest suite (48 tests) | 19.99 s | **6.20 s** | **3.22x** | User CPU 27.85 → 6.34 s (4.4x); max RSS 71.8 → 57.0 MB (-21%) |
 | Multi-file UTF-8/UCS-2 scan & regex unittest suite | 11.24 s | **3.74 s** | **3.01x** | User CPU 9.59 → 2.86 s (3.35x) |
@@ -81,7 +82,8 @@ Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
 - **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it and the heap images.
 - **Heap images (`src/vm/image.blood`, `image_host.blood`)** — The first start saves its heap to a private file in `$XDG_CACHE_HOME/bpython/images` or `$HOME/.cache/bpython/images`. Later starts map it instead of booting, with common standard library modules already loaded. After the first `import pytest` in a directory, pytest is stored too. Changed source files, a damaged file or another environment give a normal start. Images are renewed daily and take up to about 240 MB. Starts without `PYTHONHASHSEED` share one hash seed until then, so use `-R` or `PYTHONHASHSEED=random` for a server that hashes input from strangers. `BPYTHON_OFF=image` turns images off. See [DESIGN.md](DESIGN.md).
 - **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
-- **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates, and periodic GC hygiene in `--btest-worker`.
+- **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates.
+- **Heap reset (`src/vm/image_reset.blood`, `os_audit.blood`):** `--btest-worker` maps its saved heap copy-on-write over the live one after each run, so the kernel drops only the pages that the run wrote. `BPYTHON_OFF=reset` turns it off. See [DESIGN.md](DESIGN.md#heap-reset).
 - **Register loop (`src/vm/eval_core.blood`, `src/pyo/code.blood`, `src/pyo/strbuild.blood`):** Single-threaded code without a tracer runs in a loop that keeps its program counter and stack pointer in locals, runs common instruction pairs as one, enters and leaves Python functions in place, and builds an f-string with one allocation. `fib(26)`, method calls and `dict.get` take about half the time or less. Set `BPYTHON_OFF=core` to use the old loop. Numbers are in [doc/experiments.md](doc/experiments.md).
 - **Native generator sums (`src/vm/eval.blood`):** `sum()` of a generator that only does int arithmetic on its locals, also through `itertools.islice`, compiles the way from one `yield` to the next. 200,000 steps take 0.24 ms (CPython: 6.8 ms). Any other value, branch or error goes back to the interpreter at the same step. `BPYTHON_OFF=loops` turns it off.
 - **Optional builds:** `tools/gen_lazybind.py --build` makes a macOS release that binds library functions at their first call, which saves about 0.7 ms per start. `tools/pgo_train.py` makes a profile-guided release. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -342,12 +344,11 @@ the link table, each layout, and a run with every optional library hidden.
 
 `./bpython --btest-worker` starts a persistent line-delimited JSON
 (JSONL) worker over stdin/stdout that bootstraps the CPython 3.12 stdlib
-once and executes test modules sequentially in isolated per-request module
-namespaces with stdout/stderr capture and clean state restoration
-(`sys.path`, `os.environ`, `os.getcwd()`, `sys.modules`, `sys.argv`,
-`warnings.filters`). During periodic collection, output from finalizers stays
-inside the response. Outside requests, Python output goes to stderr so each
-stdout line remains a JSON response.
+once and executes test modules one after the other. Each file gets the heap
+that the worker had after its own start, so nothing that a test changes in
+Python reaches the next one. Exit functions and finalizers run at the end of
+each file, and their output is part of its response. Responses are written
+outside Python, so each stdout line remains a JSON response.
 
 Request (one JSON object per line on stdin):
 
@@ -371,13 +372,44 @@ In `pytest` mode, the worker supports `unittest.TestCase` subclasses, plain
 and skips raised via `unittest.SkipTest` or `_pytest.outcomes.Skipped`
 (`pytest.skip`, including module-level `allow_module_level=True`). Unhandled
 `pytestmark` decorators (such as `parametrize` or `xfail`) and `async def`
-test functions fail loudly as errors instead of passing silently.
+test functions fail loudly as errors instead of passing silently. Like
+pytest 9, it calls `setup_method`, `teardown_method`, `setup_class` and
+`teardown_class` also on `unittest.TestCase` subclasses, and refuses a file
+with `yield` tests.
 
 Response (one JSON object per line on stdout):
 
 ```json
 {"id": 1, "ok": true, "passed": 4, "failed": 0, "errors": 0, "skipped": 0, "duration_ms": 0.45, "stdout": "", "stderr": "", "failures": []}
 ```
+
+To run the real pytest in place of this mode, with its plugins, marks and
+`conftest.py` files, name it as the runner:
+
+```json
+{"id": 3, "runner": "real_pytest", "file": "/abs/path/test_foo.py", "repo": "/abs/repo", "sys_path": ["/abs/venv/lib/python3.12/site-packages"], "tests": ["TestA::test_b"], "args": ["-q"]}
+```
+
+The worker takes the first directory with pytest and pluggy from
+`runner_path`, `sys_path` and its own `sys.path`. It loads pytest once. Only
+`file` is required. `tests` holds node ids inside the file, and `args` more
+pytest options. The response also has `exit_status`, `xfailed` and
+`xpassed`, and `ok` is true only for exit status 0.
+
+#### What a run can leave behind
+
+Some state belongs to the process and not to Python: the umask, the working
+directory, open files, signal handlers, timers, limits, child processes and
+running threads. The worker compares it after each file. When a test changed
+it for good, the worker sends the response and then replaces itself by a new
+process with the same process number and pipes. The client sees no
+difference, and the next file starts clean. The environment, the locale and
+the time zone are put back in place.
+
+`{"cmd": "ping"}` tells under `reset` how many files ran, how long the last
+reset took in microseconds, and how often and why the process was replaced.
+`BPYTHON_OFF=reset` goes back to one heap that Python code cleans up. It is
+slower and cannot undo leaked threads or open files.
 
 ### Native Blood Shared-Library Extensions (`bext` v1 ABI)
 
