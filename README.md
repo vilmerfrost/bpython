@@ -92,8 +92,9 @@ Run `./bpython tools/check_perf_paths.py -v` after building. It checks descripto
 
 ## Conformance and benchmarks
 
-Conformance below is measured on Blood `0.0.28` (`package.blood`) on both
-Linux `x86_64` and macOS `arm64`. The Linux `x86_64` benchmark table below
+The lint, unit test, stdlib compile and macOS differential results below are
+measured on Blood `0.0.30` (`package.blood`), the Linux differential and CPython
+`Lib/test/` results on Blood `0.0.28`. The Linux `x86_64` benchmark table below
 is a historical baseline measured on Blood `0.0.25` (24 CPUs, release build,
 Python 3.12.3, median of 7 interleaved runs via
 `python3.12 tools/bench.py --rounds 7`; `>1.0x` means bpython is faster).
@@ -104,7 +105,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **610 / 610** passed on macOS `arm64` (Linux `x86_64`: **609 / 609**, before the newest test was added) |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **610 / 610** passed on macOS `arm64` and Linux `x86_64` |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,340** usable on macOS `arm64` (94.3% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,322** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |

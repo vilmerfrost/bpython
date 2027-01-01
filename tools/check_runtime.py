@@ -273,7 +273,7 @@ class Runtime(unittest.TestCase):
                     "BPYTHON_NO_BYTECODE_CACHE", "BEXT_PATH", "BPYTHON_STDLIB"):
             self.assertIn(opt, help_text)
         version = self.cli("-VV")
-        self.assertRegex(version, r"bpython [0-9a-f]{12}\) \[Blood 0\.0\.28\]")
+        self.assertRegex(version, r"bpython [0-9a-f]{12}\) \[Blood 0\.0\.30\]")
         for args in ("-V -V", "-E -VV", "--version --version", "-V --version", "-VEV", "-VVV",
                      "-VV missing.py"):
             self.assertEqual(self.cli(*args.split()), version, args)
