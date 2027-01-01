@@ -1,0 +1,232 @@
+/// Instruction bodies that `run_core` and `run_hooked` share.
+///
+/// They work on `Eval` and never return from the frame. An instruction belongs
+/// here when its own work is large next to one more dispatch.
+namespace bpython
+
+/// The instructions that build or test a value with a call of their own.
+pub fn op_common(w: World, mut t: Thread, mut ev: Eval, op: u64, arg: u64)
+    needs { Sys } fails { PyErr } {
+    match op {
+        OP_BUILD_TUPLE => {
+            let v = tuple_from_words(w, mut t, ev.sp - arg, arg)
+            drop_n(w, mut t, mut ev, arg)
+            push(w, mut ev, v)
+        },
+        OP_BUILD_LIST => op_build_list_fast(w, mut t, mut ev, arg),
+        OP_BUILD_STRING => {
+            let v = str_build(w, mut t, ev.sp - arg, arg)
+            drop_n(w, mut t, mut ev, arg)
+            push(w, mut ev, v)
+        },
+        OP_FORMAT_VALUE => op_format_value(w, mut t, mut ev, arg)?,
+        OP_CONTAINS_OP => op_contains(w, mut t, mut ev, arg)?,
+        _ => {
+            let v = peek(w, ev, 1)
+            let it = obj_iter(w, mut t, v)?
+            set_top(w, ev, it)
+            decref(w, mut t, v)
+        },
+    }
+}
+
+/// The instructions on fast locals and cells that `run_core` does not run
+/// itself.
+fn op_cold_local(w: World, mut t: Thread, mut ev: Eval, op: u64, arg: u64)
+    needs { Sys } fails { PyErr } {
+    match op {
+        OP_LOAD_FAST_CHECK | OP_LOAD_CLOSURE => {
+            let v = ldv(w, ev.lp + arg)
+            if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
+            incref(w, t, v)
+            push(w, mut ev, v)
+        },
+        OP_LOAD_FAST_AND_CLEAR => {
+            push(w, mut ev, ldv(w, ev.lp + arg))
+            st(w, ev.lp + arg, 0)
+        },
+        OP_DELETE_FAST => {
+            let v = ldv(w, ev.lp + arg)
+            if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
+            st(w, ev.lp + arg, 0)
+            decref(w, mut t, v)
+        },
+        OP_MAKE_CELL => {
+            let v = ldv(w, ev.lp + arg)
+            let cell = cell_new(w, mut t, v)
+            stv(w, ev.lp + arg, cell)
+            decref(w, mut t, v)
+        },
+        _ => {
+            // DELETE_DEREF
+            let cell = ld(w, ev.lp + arg)
+            let lk = obj_lock_leaf(w, cell)
+            let old = ldv(w, cell + CELL_VALUE)
+            if old.bits == 0 {
+                obj_unlock_leaf(w, cell, lk)
+                fail unbound_deref(w, mut t, ev, arg)
+            }
+            st(w, cell + CELL_VALUE, 0)
+            obj_unlock_leaf(w, cell, lk)
+            decref(w, mut t, old)
+        },
+    }
+}
+
+/// The instructions that move a handled exception.
+fn op_cold_except(w: World, mut t: Thread, mut ev: Eval, op: u64)
+    needs { Sys } {
+    if op == OP_PUSH_EXC_INFO {
+        let exc = peek(w, ev, 1)
+        let prev = if t.handled.bits == 0 { NONE } else { t.handled }
+        t.handled = newref(w, t, exc)
+        if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
+        set_top(w, ev, prev)
+        push(w, mut ev, exc)
+        return
+    }
+    // POP_EXCEPT
+    let v = pop(w, mut ev)
+    let old = t.handled
+    t.handled = if v.bits == NONE.bits { NULL } else { v }
+    if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
+    decref(w, mut t, old)
+}
+
+/// The instructions that are not worth a place in either loop.
+pub fn op_cold(w: World, mut t: Thread, mut ev: Eval, op: u64, arg: u64)
+    needs { Sys } fails { PyErr } {
+    match op {
+        OP_BUILD_TUPLE | OP_BUILD_LIST | OP_BUILD_STRING | OP_FORMAT_VALUE
+            | OP_CONTAINS_OP | OP_GET_ITER =>
+            op_common(w, mut t, mut ev, op, arg)?,
+        OP_LOAD_FAST_CHECK | OP_LOAD_CLOSURE | OP_LOAD_FAST_AND_CLEAR
+            | OP_DELETE_FAST | OP_MAKE_CELL | OP_DELETE_DEREF =>
+            op_cold_local(w, mut t, mut ev, op, arg)?,
+        OP_END_FOR => { drop_n(w, mut t, mut ev, 2) },
+        OP_END_SEND => {
+            let v = pop(w, mut ev)
+            let receiver = peek(w, ev, 1)
+            set_top(w, ev, v)
+            decref(w, mut t, receiver)
+        },
+        OP_IS_OP => {
+            let b = pop(w, mut ev)
+            let a = peek(w, ev, 1)
+            set_top(w, ev, bool_val((a.bits == b.bits) != (arg != 0)))
+            decref(w, mut t, a)
+            decref(w, mut t, b)
+        },
+        OP_UNARY_NOT => {
+            let v = peek(w, ev, 1)
+            let r = obj_not(w, mut t, v)?
+            set_top(w, ev, r)
+            decref(w, mut t, v)
+        },
+        OP_UNARY_NEGATIVE => op_unary(w, mut t, mut ev, NB_NEG, "unary -")?,
+        OP_UNARY_INVERT => op_unary(w, mut t, mut ev, NB_INVERT, "unary ~")?,
+        OP_DELETE_SUBSCR => op_delete_subscr(w, mut t, mut ev)?,
+        OP_BINARY_SLICE => op_binary_slice(w, mut t, mut ev)?,
+        OP_STORE_SLICE => op_store_slice(w, mut t, mut ev)?,
+        OP_GET_LEN => {
+            let n = obj_len(w, mut t, peek(w, ev, 1))?
+            push(w, mut ev, int_from_i64(w, mut t, n))
+        },
+
+        OP_STORE_GLOBAL => op_store_global(w, mut t, mut ev, arg)?,
+        OP_DELETE_GLOBAL => op_delete_global(w, mut t, mut ev, arg)?,
+        OP_DELETE_NAME => op_delete_name(w, mut t, mut ev, arg)?,
+        OP_LOAD_LOCALS => op_load_locals(w, mut t, mut ev)?,
+        OP_LOAD_FROM_DICT_OR_GLOBALS =>
+            op_load_from_dict_or_globals(w, mut t, mut ev, arg)?,
+        OP_LOAD_FROM_DICT_OR_DEREF =>
+            op_load_from_dict_or_deref(w, mut t, mut ev, arg)?,
+        OP_DELETE_ATTR => op_delete_attr(w, mut t, mut ev, arg)?,
+        OP_LOAD_SUPER_ATTR => {
+            ev.pc += 1
+            op_load_super_attr(w, mut t, mut ev, arg)?
+        },
+        OP_COPY_FREE_VARS => { op_copy_free_vars(w, t, ev, arg) },
+
+        OP_BUILD_SET => op_build_set(w, mut t, mut ev, arg)?,
+        OP_BUILD_MAP => op_build_map(w, mut t, mut ev, arg)?,
+        OP_BUILD_CONST_KEY_MAP =>
+            op_build_const_key_map(w, mut t, mut ev, arg)?,
+        OP_BUILD_SLICE => { op_build_slice(w, mut t, mut ev, arg) },
+        OP_SET_ADD => eval_set_add(w, mut t, mut ev, arg)?,
+        OP_MAP_ADD => eval_map_add(w, mut t, mut ev, arg)?,
+        OP_LIST_EXTEND => op_list_extend(w, mut t, mut ev, arg)?,
+        OP_SET_UPDATE => eval_set_update(w, mut t, mut ev, arg)?,
+        OP_DICT_UPDATE => op_dict_update(w, mut t, mut ev, arg)?,
+        OP_DICT_MERGE => op_dict_merge(w, mut t, mut ev, arg)?,
+        OP_UNPACK_EX => op_unpack_ex(w, mut t, mut ev, arg)?,
+
+        OP_CALL_FUNCTION_EX => op_call_ex(w, mut t, mut ev, arg)?,
+        OP_CALL_INTRINSIC_1 => op_intrinsic_1(w, mut t, mut ev, arg)?,
+        OP_CALL_INTRINSIC_2 => op_intrinsic_2(w, mut t, mut ev, arg)?,
+        OP_MAKE_FUNCTION => { op_make_function(w, mut t, mut ev, arg) },
+        OP_LOAD_BUILD_CLASS => op_load_build_class(w, mut t, mut ev)?,
+        OP_SEND => {
+            ev.pc += 1
+            op_send(w, mut t, mut ev, arg)?
+        },
+        OP_GET_YIELD_FROM_ITER =>
+            op_get_yield_from_iter(w, mut t, mut ev)?,
+        OP_GET_AWAITABLE => op_get_awaitable(w, mut t, mut ev, arg)?,
+        OP_GET_AITER => op_get_aiter(w, mut t, mut ev)?,
+        OP_GET_ANEXT => op_get_anext(w, mut t, mut ev)?,
+        OP_BEFORE_ASYNC_WITH => op_before_async_with(w, mut t, mut ev)?,
+        OP_END_ASYNC_FOR => op_end_async_for(w, mut t, mut ev)?,
+        OP_CLEANUP_THROW => op_cleanup_throw(w, mut t, mut ev)?,
+
+        OP_RAISE_VARARGS => op_raise(w, mut t, mut ev, arg)?,
+        OP_RERAISE => op_reraise(w, mut t, mut ev, arg)?,
+        OP_PUSH_EXC_INFO | OP_POP_EXCEPT =>
+            op_cold_except(w, mut t, mut ev, op),
+        OP_CHECK_EXC_MATCH => op_check_exc_match(w, mut t, mut ev)?,
+        OP_CHECK_EG_MATCH => op_check_eg_match(w, mut t, mut ev)?,
+        OP_BEFORE_WITH => op_before_with(w, mut t, mut ev)?,
+        OP_WITH_EXCEPT_START => op_with_except_start(w, mut t, mut ev)?,
+        OP_LOAD_ASSERTION_ERROR => {
+            push(w, mut ev, ptr(T_ASSERTION_ERROR))
+        },
+        OP_SETUP_ANNOTATIONS => op_setup_annotations(w, mut t, ev)?,
+
+        OP_IMPORT_NAME => op_import_name(w, mut t, mut ev, arg)?,
+        OP_IMPORT_FROM => op_import_from(w, mut t, mut ev, arg)?,
+        OP_MATCH_MAPPING => {
+            let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
+            push(w, mut ev, bool_val((flags & TPF_MAPPING) != 0))
+        },
+        OP_MATCH_SEQUENCE => {
+            let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
+            push(w, mut ev, bool_val((flags & TPF_SEQUENCE) != 0))
+        },
+        OP_MATCH_KEYS => op_match_keys(w, mut t, mut ev)?,
+        OP_MATCH_CLASS => op_match_class(w, mut t, mut ev, arg)?,
+        _ => {
+            let real = bad_opcode(w, ld(w, ev.f + F_CODE), ev.ipc)
+            let oname = op_name(real)
+            let label = if oname == "<unknown>" { "$real" } else { oname }
+            fail system_error(w, mut t, "unknown opcode $label")
+        },
+    }
+}
+
+/// RETURN_GENERATOR. Returns the generator when the frame was an entry frame,
+/// else NULL after it pushed the result for the caller.
+pub fn op_return_generator(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } {
+    let flags = ld(w, ev.f + F_FLAGS)
+    let back = ld(w, ev.f + F_BACK)
+    let gen = return_generator(w, mut t, mut ev)
+    if (flags & FF_ENTRY) != 0 { return gen }
+    load_frame(w, mut ev, back)
+    if (flags & FF_EXEC_NONE) != 0 {
+        decref(w, mut t, gen)
+        push(w, mut ev, NONE)
+    } else {
+        push(w, mut ev, gen)
+    }
+    NULL
+}

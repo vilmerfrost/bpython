@@ -1,0 +1,1444 @@
+/// The instruction loop that keeps its state in registers.
+///
+/// `run_core` runs every frame while one thread owns the heap and nobody
+/// traces. It holds the heap view and the registers of the running frame
+/// (`Core`) in local variables, so LLVM keeps them in machine registers.
+/// `Eval` holds the same registers in memory for everything out of line.
+///
+/// The contract between the two:
+///
+/// - `core_out` runs before any call that can fail, allocate, run Python code
+///   or look at the frame. It writes the registers to `Eval` and the
+///   instruction index to `F_LASTI`, so line numbers and tracebacks are exact.
+/// - After such a call the loop goes through its tail. The tail returns NULL
+///   when tracing, monitoring or a second thread came up, and `run` goes on
+///   with `run_hooked` at the same instruction. Otherwise it reloads what the
+///   call may have changed.
+/// - Freeing an object counts as such a call, because a finalizer may do all
+///   of these things. An instruction finishes its own work first and frees
+///   last.
+///
+/// The loop runs the fused words of `code_fuse` once the code is warm. A fused
+/// handler whose guard fails runs only its first component.
+namespace bpython
+
+@derive(Copy)
+struct Core {
+    /// Address of the next instruction word.
+    ip: u64
+    /// Address of the first free stack word, of fast local 0, of the frame.
+    sp: u64
+    lp: u64
+    f: u64
+    /// Distance from the words that run to `CODE_INSTR`, which has the
+    /// inline caches.
+    icd: u64
+    consts: u64
+}
+
+/// What an instruction helper left to do.
+const ST_NEXT: u64 = 0      // nothing: dispatch the next instruction
+const ST_TAIL: u64 = 1      // it called out: go through the tail
+const ST_SLOW: u64 = 2      // it did nothing: take the general path
+
+const V_TRUE: u64 = TRUE_ADDR
+const V_FALSE: u64 = FALSE_ADDR
+
+/// The largest size class that goes to the frame pool.
+const FRAME_POOL_CLASS: u64 = 40
+
+@inline(always)
+fn rd(m: [std.sync.Atomic<u64>], at: u64) -> u64 { m[at].load(.Relaxed) }
+
+@inline(always)
+fn wr(m: [std.sync.Atomic<u64>], at: u64, x: u64) { m[at].store(x, .Relaxed) }
+
+@inline(always)
+@overflow(wrap)
+fn is_ref(b: u64) -> bool { b - 1 <= V_PTR_MAX_M1 }
+
+/// `incref` for a heap that one thread owns.
+@inline(always)
+@overflow(wrap)
+fn rinc(m: [std.sync.Atomic<u64>], b: u64) {
+    if !is_ref(b) { return }
+    let r = rd(m, b)
+    if r < IMMORTAL_REF { wr(m, b, r + 1) }
+}
+
+/// Drops a reference the same way. True when it was the last one and the
+/// caller must free the object.
+@inline(always)
+@overflow(wrap)
+fn rdec(m: [std.sync.Atomic<u64>], b: u64) -> bool {
+    if !is_ref(b) { return false }
+    let r = rd(m, b)
+    if r >= IMMORTAL_REF { return false }
+    wr(m, b, r - 1)
+    r <= 1
+}
+
+/// True when `run_core` may run: unshared world, no tracer, no monitoring.
+@inline(always)
+pub fn core_ready(w: World, t: Thread) -> bool {
+    (t.tracing | ld(w, G_MON_ACTIVE)) == 0
+        && !world_shared(w)
+        && !switched_off(w, OFF_CORE)
+}
+
+/// Counts a run of cold code and fuses it once it is warm. Returns the words
+/// to run, or a number below `HEAP_BASE` for `CODE_INSTR`.
+@inline(never)
+fn core_heat(w: World, mut t: Thread, code: u64) -> u64 needs { Sys } {
+    let heat = ld(w, code + CODE_FAST)
+    if heat >= HEAP_BASE { return heat }
+    if heat + 1 < CODE_HEAT_MAX {
+        st(w, code + CODE_FAST, heat + 1)
+        return 0
+    }
+    // `tracemalloc` would report the block to the program.
+    if ld(w, G_TM_ACTIVE) != 0 || world_shared(w) { return 0 }
+    code_fuse(w, mut t, code)
+}
+
+/// The registers for the frame in `ev`.
+@inline(always)
+@overflow(wrap)
+fn core_load(w: World, mut t: Thread, m: [std.sync.Atomic<u64>], ev: Eval)
+    -> Core needs { Sys } {
+    let code = rd(m, ev.f + F_CODE)
+    let fast = rd(m, code + CODE_FAST)
+    if fast < HEAP_BASE { fast = core_heat(w, mut t, code) }
+    let base = if fast >= HEAP_BASE { fast } else { ev.instr }
+    Core { ip: base + ev.pc, sp: ev.sp, lp: ev.lp, f: ev.f,
+        icd: ev.instr - base, consts: ev.consts }
+}
+
+/// Writes the registers back. `at` is the address of the running instruction.
+@inline(always)
+@overflow(wrap)
+fn core_out(m: [std.sync.Atomic<u64>], mut ev: Eval, c: Core, at: u64) {
+    let ipc = at + c.icd - ev.instr
+    ev.ipc = ipc
+    ev.pc = c.ip + c.icd - ev.instr
+    ev.sp = c.sp
+    wr(m, c.f + F_LASTI, ipc + 1)
+}
+
+@cold
+fn core_free_dead(w: World, mut t: Thread, a: u64, b: u64) needs { Sys } {
+    if a != 0 { obj_dealloc(w, mut t, a) }
+    if b != 0 { obj_dealloc(w, mut t, b) }
+}
+
+/// Drops two references as the last act of an instruction.
+@inline(always)
+fn core_drop2(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, c: Core, at: u64, a: u64, b: u64) -> u64 needs { Sys } {
+    let da = if rdec(m, a) { a } else { 0 }
+    let db = if rdec(m, b) { b } else { 0 }
+    if (da | db) == 0 { return ST_NEXT }
+    core_out(m, mut ev, c, at)
+    core_free_dead(w, mut t, da, db)
+    ST_TAIL
+}
+
+@inline(always)
+fn core_drop(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, c: Core, at: u64, a: u64) -> u64 needs { Sys } {
+    if !rdec(m, a) { return ST_NEXT }
+    core_out(m, mut ev, c, at)
+    core_free_dead(w, mut t, a, 0)
+    ST_TAIL
+}
+
+// ---- numbers -----------------------------------------------------------------
+
+/// The immediate for the int sum or difference of two immediates, or 0 when
+/// it does not fit. Biased bits add and order like the ints they stand for.
+@inline(always)
+@overflow(wrap)
+fn core_addsub(a: u64, b: u64, sub: bool) -> u64 {
+    let r = if sub { a - b + V_INT_BIAS } else { a + b - V_INT_BIAS }
+    if r >= V_INT_LO { r } else { 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+fn is_num(b: u64) -> bool {
+    b >= V_INT_LO || b - V_F64_OFF <= V_F64_MAX - V_F64_OFF
+}
+
+/// `a op b` for two immediate numbers, or 0 for the general path.
+@inline(always)
+fn core_arith(a: u64, b: u64, op: u64) -> u64 {
+    if a >= V_INT_LO && b >= V_INT_LO {
+        if op == BNB_ADD || op == BNB_INPLACE_ADD {
+            return core_addsub(a, b, false)
+        }
+        if op == BNB_SUBTRACT || op == BNB_INPLACE_SUBTRACT {
+            return core_addsub(a, b, true)
+        }
+        return imm_binop(Val { bits: a }, Val { bits: b }, op).bits
+    }
+    if is_num(a) && is_num(b) {
+        return float_binop_fast(Val { bits: a }, Val { bits: b }, op).bits
+    }
+    0
+}
+
+/// The outcome of comparing two ints as a `CMPM_*` bit.
+@inline(always)
+fn core_order(a: u64, b: u64) -> u64 {
+    if a < b { CMPM_LT } else if a > b { CMPM_GT } else { CMPM_EQ }
+}
+
+@inline(always)
+fn core_cmp_float(a: u64, b: u64, op: u64) -> bool {
+    let va = Val { bits: a }
+    let vb = Val { bits: b }
+    let x = if va.is_float() { va.f64() } else { va.int().to_f64() }
+    let y = if vb.is_float() { vb.f64() } else { vb.int().to_f64() }
+    match op {
+        CMP_LT => x < y,
+        CMP_LE => x <= y,
+        CMP_EQ => x == y,
+        CMP_NE => x != y,
+        CMP_GT => x > y,
+        _ => x >= y,
+    }
+}
+
+// ---- attributes and names ------------------------------------------------------
+
+/// The address of the value that LOAD_ATTR or STORE_ATTR cached for an
+/// instance with the type version `cver`, or 0. `cache` holds a dict version,
+/// the offset of the value in the keys block, and the index size of that
+/// block. A dict of another instance hits too when its block has the same
+/// size and the same key at that offset.
+@inline(always)
+@overflow(wrap)
+fn core_attr_slot(m: [std.sync.Atomic<u64>], owner: u64, cver: u64,
+    cache: u64, name: u64) -> (u64, u64) {
+    let tp = rd(m, owner + OB_TYPE)
+    if cver == 0 || rd(m, tp + TP_VERSION) != cver { return (0, 0) }
+    if (rd(m, tp + TP_FLAGS) & TPF_MANAGED_DICT) == 0 { return (0, 0) }
+    let d = rd(m, owner - PRE_DICT)
+    if d == 0 { return (0, 0) }
+    let keys = rd(m, d + DICT_KEYS)
+    let off = rd(m, cache + 1)
+    let dv = rd(m, d + DICT_VERSION)
+    if dv != 0 && dv == rd(m, cache) { return (keys + off, d) }
+    if keys == 0 || rd(m, keys + DK_GENERAL) != 0 { return (0, 0) }
+    let size = rd(m, keys + DK_SIZE)
+    // The same size puts the entries at the same place, so `off` is the
+    // value of a whole entry and not a word inside one.
+    if size != rd(m, cache + 2) { return (0, 0) }
+    if off >= DK_INDEX + (size >> 1) + rd(m, keys + DK_NENTRIES) * E_WORDS {
+        return (0, 0)
+    }
+    let at = keys + off
+    if rd(m, at - E_VALUE + E_KEY) != name { return (0, 0) }
+    (at, d)
+}
+
+/// The method that LOAD_ATTR cached for `owner`, or 0.
+@inline(always)
+@overflow(wrap)
+fn core_method(w: World, m: [std.sync.Atomic<u64>], owner: u64, ic: u64,
+    name: u64) -> u64 {
+    if rd(m, ic) != 2 { return 0 }
+    let tp = rd(m, owner + OB_TYPE)
+    let cver = rd(m, ic + 1)
+    if cver == 0 || rd(m, tp + TP_VERSION) != cver { return 0 }
+    if (rd(m, tp + TP_FLAGS) & TPF_MANAGED_DICT) != 0 {
+        let d = rd(m, owner - PRE_DICT)
+        if d != 0 && rd(m, d + DICT_USED) != 0 {
+            let dv = rd(m, d + DICT_VERSION)
+            if (dv == 0 || dv != rd(m, ic + 5)) && !dict_lacks_str(w, d, name) {
+                return 0
+            }
+        }
+    }
+    let od = rd(m, ic + 2)
+    if rd(m, od + DICT_VERSION) != rd(m, ic + 3) { return 0 }
+    rd(m, rd(m, od + DICT_KEYS) + rd(m, ic + 4))
+}
+
+/// The value LOAD_GLOBAL cached, or 0.
+@inline(always)
+@overflow(wrap)
+fn core_global(m: [std.sync.Atomic<u64>], f: u64, ic: u64) -> u64 {
+    let kind = rd(m, ic)
+    // A version belongs to one dict, so it also proves which dict this is.
+    let g = rd(m, f + F_GLOBALS)
+    let gver = rd(m, g + DICT_VERSION)
+    if gver == 0 || gver != rd(m, ic + 1) { return 0 }
+    if kind == 1 { return rd(m, rd(m, g + DICT_KEYS) + rd(m, ic + 2)) }
+    if kind != 2 { return 0 }
+    let b = rd(m, f + F_BUILTINS)
+    if rd(m, b + OB_TYPE) != T_DICT { return 0 }
+    let bver = rd(m, b + DICT_VERSION)
+    if bver == 0 || bver != rd(m, ic + 2) { return 0 }
+    rd(m, rd(m, b + DICT_KEYS) + rd(m, ic + 3))
+}
+
+/// The address of the value that LOAD_NAME or STORE_NAME cached for name
+/// `i`, and its dict, or 0.
+@inline(always)
+@overflow(wrap)
+fn core_name_slot(m: [std.sync.Atomic<u64>], f: u64, i: u64) -> (u64, u64) {
+    let ns = rd(m, f + F_LOCALS)
+    if ns == 0 || rd(m, ns + OB_TYPE) != T_DICT { return (0, 0) }
+    let nc = rd(m, rd(m, f + F_CODE) + CODE_NAME_CACHE)
+    let dv = rd(m, ns + DICT_VERSION)
+    if nc == 0 || dv == 0 || dv != rd(m, nc + i * 2) { return (0, 0) }
+    (rd(m, ns + DICT_KEYS) + rd(m, nc + i * 2 + 1), ns)
+}
+
+@inline(always)
+@overflow(wrap)
+fn core_store_attr(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, name: u64) -> u64 needs { Sys } {
+    let owner = rd(m, c.sp - 1)
+    if !is_ref(owner) { return ST_SLOW }
+    let ic = at + 1 + c.icd
+    let (slot, d) = core_attr_slot(m, owner, rd(m, ic), ic + 1, name)
+    if slot == 0 { return ST_SLOW }
+    let v = rd(m, c.sp - 2)
+    let old = rd(m, slot)
+    wr(m, slot, v)
+    if is_ref(v) { dict_maybe_track_val(w, d, Val { bits: v }) }
+    c.sp -= 2
+    c.ip += 4
+    core_drop2(w, mut t, m, mut ev, c, at, old, owner)
+}
+
+// ---- containers ------------------------------------------------------------------
+
+/// The item that `container[key]` selects from a list, tuple or dict without
+/// running Python code, borrowed, or 0.
+@inline(always)
+@overflow(wrap)
+fn core_item(w: World, m: [std.sync.Atomic<u64>], container: u64, key: u64)
+    -> u64 {
+    if !is_ref(container) { return 0 }
+    let tp = rd(m, container + OB_TYPE)
+    if key >= V_INT_LO {
+        if tp == T_LIST {
+            let n = rd(m, container + LIST_LEN)
+            let i = key - V_INT_BIAS
+            if i >= n { i += n }
+            if i >= n { return 0 }
+            return rd(m, rd(m, container + LIST_BUF) + i)
+        }
+        if tp == T_TUPLE {
+            let n = rd(m, container + OB_SIZE)
+            let i = key - V_INT_BIAS
+            if i >= n { i += n }
+            if i >= n { return 0 }
+            return rd(m, container + TUPLE_ITEMS + i)
+        }
+        if tp == T_DICT { return dict_peek_imm_int(w, container, key) }
+        return 0
+    }
+    if tp == T_DICT && is_ref(key) && rd(m, key + OB_TYPE) == T_STR {
+        return dict_peek_str(w, container, key)
+    }
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+fn core_store_item(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64) -> u64 needs { Sys } {
+    let key = rd(m, c.sp - 1)
+    let list = rd(m, c.sp - 2)
+    if key < V_INT_LO || !is_ref(list) { return ST_SLOW }
+    if rd(m, list + OB_TYPE) != T_LIST { return ST_SLOW }
+    let n = rd(m, list + LIST_LEN)
+    let i = key - V_INT_BIAS
+    if i >= n { i += n }
+    if i >= n { return ST_SLOW }
+    let slot = rd(m, list + LIST_BUF) + i
+    let v = rd(m, c.sp - 3)
+    let old = rd(m, slot)
+    wr(m, slot, v)
+    if is_ref(v) { list_maybe_track_val(w, list, Val { bits: v }) }
+    c.sp -= 3
+    c.ip += 1
+    core_drop2(w, mut t, m, mut ev, c, at, old, list)
+}
+
+/// Appends an owned value when the list has room for it.
+@inline(always)
+@overflow(wrap)
+fn core_append(w: World, m: [std.sync.Atomic<u64>], list: u64, v: u64) -> bool {
+    let n = rd(m, list + LIST_LEN)
+    if n >= rd(m, list + LIST_CAP) { return false }
+    wr(m, rd(m, list + LIST_BUF) + n, v)
+    wr(m, list + LIST_LEN, n + 1)
+    if is_ref(v) { list_maybe_track_val(w, list, Val { bits: v }) }
+    true
+}
+
+/// The next item of an iterator that needs no call, as a new reference, or 0
+/// for the general path. That path also ends a loop and tries the loop JIT.
+@inline(always)
+@overflow(wrap)
+fn core_next(m: [std.sync.Atomic<u64>], it: u64, ic: u64) -> u64 {
+    if !is_ref(it) { return 0 }
+    let tp = rd(m, it + OB_TYPE)
+    if tp == T_RANGE_ITER {
+        let left = rd(m, it + RANGEITER_LEN)
+        // One compare for "empty" and "long enough for the JIT".
+        if left - 1 >= JIT_MIN_RANGE_LEN - 1 {
+            if left.to_i64() <= 0 { return 0 }
+            let fc = rd(m, ic)
+            if (fc & FOR_CACHE_NO_DICT_RANGE) == 0
+                || ((fc & FOR_CACHE_NO_JIT) == 0
+                    && (rd(m, it + OB_SHARED) & OBF_ITER_NO_JIT) == 0) {
+                return 0
+            }
+        }
+        let value = rd(m, it + RANGEITER_START)
+        let bits = value + V_INT_BIAS
+        if bits < V_INT_LO { return 0 }
+        wr(m, it + RANGEITER_START, value + rd(m, it + RANGEITER_STEP))
+        wr(m, it + RANGEITER_LEN, left - 1)
+        return bits
+    }
+    let is_list = tp == T_LIST_ITER
+    if !is_list && tp != T_TUPLE_ITER { return 0 }
+    let seq = rd(m, it + ITER_SEQ)
+    if seq == 0 { return 0 }
+    let i = rd(m, it + ITER_INDEX)
+    let v: u64 = 0
+    if is_list {
+        let n = rd(m, seq + LIST_LEN)
+        if i >= n { return 0 }
+        if n - i >= JIT_MIN_RANGE_LEN {
+            let fc = rd(m, ic)
+            let tried = (fc & FOR_CACHE_NO_DICT_LIST) != 0
+                && ((fc & FOR_CACHE_NO_JIT) != 0
+                    || (rd(m, it + OB_SHARED) & OBF_ITER_NO_JIT) != 0)
+            if !tried && (rd(m, ic + 1) & 0xFF) != OP_UNPACK_SEQUENCE {
+                return 0
+            }
+        }
+        v = rd(m, rd(m, seq + LIST_BUF) + i)
+    } else {
+        if i >= rd(m, seq + OB_SIZE) { return 0 }
+        v = rd(m, seq + TUPLE_ITEMS + i)
+    }
+    wr(m, it + ITER_INDEX, i + 1)
+    rinc(m, v)
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+fn core_unpack(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, n: u64) -> u64 needs { Sys } {
+    let seq = rd(m, c.sp - 1)
+    if !is_ref(seq) { return ST_SLOW }
+    let tp = rd(m, seq + OB_TYPE)
+    let items: u64 = 0
+    if tp == T_TUPLE {
+        if rd(m, seq + OB_SIZE) != n { return ST_SLOW }
+        items = seq + TUPLE_ITEMS
+    } else if tp == T_LIST {
+        if rd(m, seq + LIST_LEN) != n { return ST_SLOW }
+        items = rd(m, seq + LIST_BUF)
+    } else {
+        return ST_SLOW
+    }
+    let sp = c.sp - 1
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = rd(m, items + i)
+        rinc(m, v)
+        wr(m, sp, v)
+        sp += 1
+    }
+    c.sp = sp
+    c.ip += 1
+    core_drop(w, mut t, m, mut ev, c, at, seq)
+}
+
+// ---- calls -----------------------------------------------------------------------
+
+/// Calls a Python function whose arguments fit as they are, in the same loop.
+/// The function and its `n` arguments move from the stack into the frame. The
+/// frame comes from the pool, else the general path makes one.
+@inline(always)
+@overflow(wrap)
+fn core_enter(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, func: u64, code: u64, args: u64, n: u64,
+    slot: u64) -> bool needs { Sys } {
+    if t.depth >= rd(m, G_RECURSION_LIMIT) { return false }
+    let have = t.frame_pool.len()
+    if have == 0 { return false }
+    let f = t.frame_pool[have - 1]
+    if (rd(m, f - 1) & HDR_CLASS) < rd(m, code + CODE_FRAMECLS) {
+        return false
+    }
+    t.frame_pool.truncate(have - 1)
+    t.alloc_blocks += 1
+    wr(m, c.f + F_PC, ev.pc)
+    wr(m, c.f + F_SP, slot)
+
+    let nlp = rd(m, code + CODE_NLOCALSPLUS)
+    let lp = f + F_LOCALSPLUS
+    let stack = lp + nlp
+    wr(m, f + OB_REF, 1)
+    wr(m, f + F_BACK, c.f)
+    wr(m, f + F_FUNC, func)
+    wr(m, f + F_CODE, code)
+    rinc(m, code)
+    wr(m, f + F_GLOBALS, rd(m, func + FN_GLOBALS))
+    wr(m, f + F_BUILTINS, rd(m, func + FN_BUILTINS))
+    wr(m, f + F_PC, 0)
+    wr(m, f + F_SP, stack)
+    wr(m, f + F_STATE, FS_RUNNING)
+    wr(m, f + F_STACK, stack)
+    let i: u64 = 0
+    while i < n {
+        wr(m, lp + i, rd(m, args + i))
+        i += 1
+    }
+    while i < nlp {
+        wr(m, lp + i, 0)
+        i += 1
+    }
+    t.depth += 1
+    t.frame = f
+    if t.state_node != 0 { wr(m, t.state_node + 1, f) }
+
+    let instr = rd(m, code + CODE_INSTR)
+    let fast = rd(m, code + CODE_FAST)
+    if fast < HEAP_BASE { fast = core_heat(w, mut t, code) }
+    let base = if fast >= HEAP_BASE { fast } else { instr }
+    ev.f = f
+    ev.instr = instr
+    ev.lp = lp
+    ev.consts = rd(m, code + CODE_CONSTS) + TUPLE_ITEMS
+    ev.names = rd(m, code + CODE_NAMES) + TUPLE_ITEMS
+    c.ip = base
+    c.sp = stack
+    c.lp = lp
+    c.f = f
+    c.icd = instr - base
+    c.consts = ev.consts
+    // RESUME only looks at the breaker.
+    if rd(m, base) == OP_RESUME && rd(m, G_EVAL_BREAKER) == 0 { c.ip += 1 }
+    true
+}
+
+/// True when `core_leave` can end frame `f`: it is a plain call that nothing
+/// else refers to, its code and function live on, and its block fits the pool.
+@inline(always)
+@overflow(wrap)
+fn core_can_leave(t: Thread, m: [std.sync.Atomic<u64>], f: u64, v: u64)
+    -> bool {
+    let flags = rd(m, f + F_FLAGS)
+    if flags != 0 && (flags != FF_INIT_RETURN || v != NONE_ADDR) {
+        return false
+    }
+    let special = (rd(m, f + OB_REF) ^ 1) | rd(m, f + F_GEN)
+        | rd(m, f + F_TRACE) | rd(m, f + F_LOCALS) | rd(m, f - PRE_GC_NEXT)
+    special == 0
+        && rd(m, rd(m, f + F_CODE)) > 1 && rd(m, rd(m, f + F_FUNC)) > 1
+        && (rd(m, f - 1) & HDR_CLASS) <= FRAME_POOL_CLASS
+        && t.frame_pool.len() < FRAME_POOL_MAX
+}
+
+/// Returns `v` from a frame that `core_can_leave` accepted. `c.sp` excludes
+/// the value. True when a finalizer may have run.
+@inline(always)
+@overflow(wrap)
+fn core_leave(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, v: u64) -> bool needs { Sys } {
+    let f = c.f
+    let back = rd(m, f + F_BACK)
+    let drops = rd(m, f + F_FLAGS) != 0
+    t.frame = back
+    if t.state_node != 0 { wr(m, t.state_node + 1, back) }
+    t.depth -= 1
+    wr(m, f + F_STATE, FS_DONE)
+
+    let sp = c.sp
+    let i = c.lp
+    let ran = false
+    while i < sp {
+        let x = rd(m, i)
+        if is_ref(x) {
+            let r = rd(m, x)
+            if r <= 1 {
+                // The general path frees this value and finishes the frame.
+                wr(m, f + F_BACK, 0)
+                frame_release(w, mut t, f, i, sp)
+                ran = true
+                break
+            }
+            if r < IMMORTAL_REF { wr(m, x, r - 1) }
+        }
+        i += 1
+    }
+    if !ran {
+        let _ = rdec(m, rd(m, f + F_CODE))
+        let _ = rdec(m, rd(m, f + F_FUNC))
+        wr(m, f + F_BACK, 0)
+        wr(m, f + F_CODE, 0)
+        wr(m, f + F_FUNC, 0)
+        wr(m, f + F_FLAGS, 0)
+        wr(m, f + F_LASTI, 0)
+        wr(m, f + F_TRACE_FLAGS, FTF_LINES)
+        wr(m, f + F_TRACE_LINE, 0xFFFF_FFFF_FFFF_FFFF)
+        wr(m, f + F_MON_LINE, 0xFFFF_FFFF_FFFF_FFFF)
+        t.alloc_blocks -= 1
+        t.frame_pool.push(f)
+    }
+
+    let code = rd(m, back + F_CODE)
+    let instr = rd(m, code + CODE_INSTR)
+    let fast = rd(m, code + CODE_FAST)
+    let base = if fast >= HEAP_BASE { fast } else { instr }
+    ev.f = back
+    ev.instr = instr
+    ev.lp = back + F_LOCALSPLUS
+    ev.consts = rd(m, code + CODE_CONSTS) + TUPLE_ITEMS
+    ev.names = rd(m, code + CODE_NAMES) + TUPLE_ITEMS
+    c.ip = base + rd(m, back + F_PC)
+    c.sp = rd(m, back + F_SP)
+    c.lp = ev.lp
+    c.f = back
+    c.icd = instr - base
+    c.consts = ev.consts
+    if !drops {
+        wr(m, c.sp, v)
+        c.sp += 1
+    }
+    ran
+}
+
+/// Ends a call that `jit_try_call` ran natively.
+@cold
+fn core_native_done(w: World, mut t: Thread, mut ev: Eval, argc: u64, r: Val)
+    needs { Sys } fails { PyErr } {
+    drop_n(w, mut t, mut ev, argc + 2)
+    push(w, mut ev, r)
+    eval_breaker(w, mut t)?
+}
+
+/// The call `d.get(key)` or `d.get(key, default)` on an exact dict, when no
+/// Python code has to compare keys. A miss with an int key takes the general
+/// path.
+@inline(always)
+@overflow(wrap)
+fn core_dict_get(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, argc: u64) -> u64 needs { Sys } {
+    if argc != 1 && argc != 2 { return ST_SLOW }
+    let slot = c.sp - argc - 2
+    let meth = rd(m, slot)
+    let d = rd(m, slot + 1)
+    let key = rd(m, slot + 2)
+    let other = if argc == 2 { rd(m, slot + 3) } else { NONE_ADDR }
+    if !is_ref(d) || rd(m, d + OB_TYPE) != T_DICT { return ST_SLOW }
+    // Only the dict and the key may die here, so these two need an owner.
+    if rd(m, meth) <= 1 || (is_ref(other) && rd(m, other) <= 1) {
+        return ST_SLOW
+    }
+    let v = core_item(w, m, d, key)
+    if v == 0 {
+        if !is_ref(key) || rd(m, key + OB_TYPE) != T_STR
+            || !dict_lacks_str(w, d, key) { return ST_SLOW }
+        v = other
+    }
+    rinc(m, v)
+    wr(m, slot, v)
+    c.sp = slot + 1
+    c.ip += 3
+    let _ = rdec(m, meth)
+    if argc == 2 { let _ = rdec(m, other) }
+    core_drop2(w, mut t, m, mut ev, c, at, d, key)
+}
+
+/// CALL. Python functions, `list.append` and `dict.get` run here. All other
+/// callables need the general path.
+@inline(always)
+@overflow(wrap)
+fn core_call(w: World, mut t: Thread, m: [std.sync.Atomic<u64>], mut ev: Eval,
+    mut c: Core, at: u64, argc: u64) -> u64 needs { Sys } fails { PyErr } {
+    let slot = c.sp - argc - 2
+    let m0 = rd(m, slot)
+    let callable = if m0 != 0 { m0 } else { rd(m, slot + 1) }
+    if !is_ref(callable) || ev.kwnames.bits != 0 { return ST_SLOW }
+    let tp = rd(m, callable + OB_TYPE)
+    if tp == T_FUNCTION {
+        let code = rd(m, callable + FN_CODE)
+        let total = if m0 != 0 { argc + 1 } else { argc }
+        if rd(m, code + CODE_FASTARGC) != total { return ST_SLOW }
+        let args = c.sp - total
+        c.ip += 3
+        core_out(m, mut ev, c, at)
+        if jit_try_call(w, mut t, callable, args, total) is .Done(r) {
+            core_native_done(w, mut t, mut ev, argc, r)?
+            return ST_TAIL
+        }
+        if core_enter(w, mut t, m, mut ev, mut c, callable, code, args, total,
+            slot) {
+            return ST_NEXT
+        }
+        frame_enter_fast(w, mut t, mut ev, Val { bits: callable }, code, slot,
+            args, total)?
+        return ST_TAIL
+    }
+    if tp != T_METHOD_DESCR || m0 == 0 { return ST_SLOW }
+    let native = rd(m, callable + MD_NATIVE)
+    if native == N_DICT_GET_M {
+        return core_dict_get(w, mut t, m, mut ev, mut c, at, argc)
+    }
+    if native != N_LIST_APPEND_METHOD || argc != 1 { return ST_SLOW }
+    let list = rd(m, slot + 1)
+    if !is_ref(list) || rd(m, list + OB_TYPE) != T_LIST { return ST_SLOW }
+    if !core_append(w, m, list, rd(m, slot + 2)) { return ST_SLOW }
+    c.ip += 3
+    c.sp = slot
+    if (rd(m, c.ip) & 0xFF) == OP_POP_TOP {
+        c.ip += 1
+    } else {
+        wr(m, slot, NONE_ADDR)
+        c.sp += 1
+    }
+    core_drop2(w, mut t, m, mut ev, c, at, callable, list)
+}
+
+/// The work that every 2048th backward jump owes: signals that arrived
+/// before the pump thread started.
+@cold
+fn core_poll_signals(w: World, t: Thread) needs { Sys } {
+    if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t)
+        && FcntlHost.peek_shim_signals() != 0 {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+    }
+}
+
+/// Counts a backward jump to `dst`, and serves the breaker. Returns whether
+/// the loop must go through its tail.
+@inline(always)
+@overflow(wrap)
+fn core_back_edge(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, dst: u64) -> bool
+    needs { Sys } fails { PyErr } {
+    c.ip = dst
+    t.sig_ticks += 1
+    if (t.sig_ticks & 2047) == 0 { core_poll_signals(w, t) }
+    // The watchdog thread of `faulthandler` reads the line of a busy loop.
+    wr(m, c.f + F_LASTI, at + c.icd - ev.instr + 1)
+    if rd(m, G_EVAL_BREAKER) == 0 { return false }
+    core_out(m, mut ev, c, at)
+    pending_work(w, mut t)?
+    true
+}
+
+/// Tries the loop JIT at the JUMP_BACKWARD in `ev` and warms up the code.
+/// Once the JIT has rejected the loop for good, the fused words jump back
+/// without asking again.
+@inline(never)
+fn core_while_loop(w: World, mut t: Thread, mut ev: Eval, at: u64, icd: u64)
+    needs { Sys } fails { PyErr } {
+    let dst = ev.pc
+    let jb = ev.ipc
+    let code = ld(w, ev.f + F_CODE)
+    let words = core_heat(w, mut t, code)
+    // The stack depth at a jump never changes, so this answer is final too.
+    let nested = ev.sp != ld(w, ev.f + F_STACK)
+    if !nested {
+        let _ = jit_try_run_while_loop(w, mut t, mut ev, dst, jb)?
+    }
+    if icd == 0 || words < HEAP_BASE || world_shared(w) { return }
+    let key = jit_make_key(ld(w, code + CODE_ID), JLK_WHILE, JT_NONE, JT_NONE,
+        dst)
+    let rejected = nested || jb <= dst || jb - dst > 260 || dst >= 0xF_FFFF
+        || (t.jit_index.lookup(key) ?? 1u64) == 0
+    if rejected { st(w, at, OPF_JB_PLAIN | (ld(w, at) & ~0xFFu64)) }
+}
+
+/// Steps an iterator that `core_next` does not know, or ends the loop.
+@inline(never)
+fn core_for_iter(w: World, mut t: Thread, mut ev: Eval, exit: u64)
+    needs { Sys } fails { PyErr } {
+    op_for_iter(w, mut t, mut ev, exit)?
+}
+
+// ---- instructions too long for the loop ----------------------------------------------
+
+/// Pushes a new reference to a borrowed value.
+@inline(always)
+@overflow(wrap)
+fn core_push(m: [std.sync.Atomic<u64>], mut c: Core, v: u64) {
+    rinc(m, v)
+    wr(m, c.sp, v)
+    c.sp += 1
+}
+
+/// Runs the LOAD_CONST that the fused word at `at` replaced.
+@inline(always)
+@overflow(wrap)
+fn core_const(m: [std.sync.Atomic<u64>], mut c: Core, at: u64) {
+    core_push(m, mut c, rd(m, c.consts + (rd(m, at + c.icd) >> 8)))
+}
+
+/// OPF_LFI_CMPJ and OPF_LFF_CMPJ.
+@inline(always)
+@overflow(wrap)
+fn core_cmp_jump(m: [std.sync.Atomic<u64>], mut c: Core, at: u64, ins: u64) {
+    let a = rd(m, c.lp + (ins >> 8 & 0xFFF))
+    let b = if (ins & 0xFF) == OPF_LFI_CMPJ {
+        ((ins >> 24 & 0xFFFF) ^ 0x8000) - 0x8000 + V_INT_BIAS
+    } else {
+        rd(m, c.lp + (ins >> 24 & 0xFFF))
+    }
+    if a < V_INT_LO || b < V_INT_LO {
+        core_push(m, mut c, a)
+        return
+    }
+    c.ip = at + 5
+    if (core_order(a, b) & (ins >> 20 & 7)) == 0 { c.ip += ins >> 40 }
+}
+
+/// OPF_LFI_ADD and OPF_LFI_ADD_SF.
+@inline(always)
+@overflow(wrap)
+fn core_local_add(m: [std.sync.Atomic<u64>], mut c: Core, at: u64, ins: u64) {
+    let a = rd(m, c.lp + (ins >> 8 & 0xFFF))
+    let r = a + (ins.to_i64() >> 32).to_u64()
+    if a >= V_INT_LO && r >= V_INT_LO {
+        if (ins & 0xFF) == OPF_LFI_ADD {
+            wr(m, c.sp, r)
+            c.sp += 1
+            c.ip = at + 4
+            return
+        }
+        let to = c.lp + (ins >> 20 & 0xFFF)
+        if !is_ref(rd(m, to)) {
+            wr(m, to, r)
+            c.ip = at + 5
+            return
+        }
+    }
+    core_push(m, mut c, a)
+}
+
+/// BINARY_OP and its fused forms. False when a BINARY_OP needs the general
+/// path; its operands are then just above the stack.
+@inline(always)
+@overflow(wrap)
+fn core_binary(m: [std.sync.Atomic<u64>], mut c: Core, at: u64, ins: u64)
+    -> bool {
+    let op = ins & 0xFF
+    let a: u64 = 0
+    let b: u64 = 0
+    let which: u64 = 0
+    if op == OP_BINARY_OP {
+        a = rd(m, c.sp - 2)
+        b = rd(m, c.sp - 1)
+        which = ins >> 8
+    } else if op == OPF_LFF_BIN {
+        a = rd(m, c.lp + (ins >> 8 & 0xFFF))
+        b = rd(m, c.lp + (ins >> 20 & 0xFFF))
+        which = ins >> 32
+    } else {
+        a = rd(m, c.sp - 1)
+        b = (ins.to_i64() >> 32).to_u64() + V_INT_BIAS
+        which = ins >> 8 & 0xFF
+    }
+    let r = core_arith(a, b, which)
+    if r != 0 {
+        if op == OP_BINARY_OP {
+            c.sp -= 1
+            c.ip = at + 2
+        } else if op == OPF_LFF_BIN {
+            c.sp += 1
+            c.ip = at + 4
+        } else {
+            c.ip = at + 3
+        }
+        wr(m, c.sp - 1, r)
+        return true
+    }
+    if op != OP_BINARY_OP {
+        core_push(m, mut c, if op == OPF_LFF_BIN { a } else { b })
+        return true
+    }
+    c.ip = at + 2
+    c.sp -= 2
+    false
+}
+
+/// COMPARE_OP, with the conditional jump behind it when both sides are
+/// numbers. After ST_SLOW the operands are just above the stack.
+@inline(always)
+@overflow(wrap)
+fn core_compare(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, cmp: u64) -> u64 needs { Sys } {
+    let a = rd(m, c.sp - 2)
+    let b = rd(m, c.sp - 1)
+    c.sp -= 2
+    c.ip = at + 2
+    if is_num(a) && is_num(b) {
+        let cond = if a >= V_INT_LO && b >= V_INT_LO {
+            // Two biased ints have the same sign and keep their order.
+            imm_compare(a.to_i64(), b.to_i64(), cmp)
+        } else {
+            core_cmp_float(a, b, cmp)
+        }
+        let next = rd(m, at + 2)
+        let nop = next & 0xFF
+        if nop == OP_POP_JUMP_IF_FALSE || nop == OP_POP_JUMP_IF_TRUE {
+            c.ip = at + 3
+            if cond == (nop == OP_POP_JUMP_IF_TRUE) { c.ip += next >> 8 }
+            return ST_NEXT
+        }
+        wr(m, c.sp, if cond { V_TRUE } else { V_FALSE })
+        c.sp += 1
+        return ST_NEXT
+    }
+    if (cmp != CMP_EQ && cmp != CMP_NE) || !is_ref(a) || !is_ref(b)
+        || rd(m, a + OB_TYPE) != T_STR || rd(m, b + OB_TYPE) != T_STR {
+        return ST_SLOW
+    }
+    let same = str_eq(w, a, b) == (cmp == CMP_EQ)
+    wr(m, c.sp, if same { V_TRUE } else { V_FALSE })
+    c.sp += 1
+    core_drop2(w, mut t, m, mut ev, c, at, a, b)
+}
+
+/// OPF_LF_ATTR and OPF_LF_METH.
+@inline(always)
+@overflow(wrap)
+fn core_local_attr(w: World, m: [std.sync.Atomic<u64>], ev: Eval,
+    mut c: Core, at: u64, ins: u64) {
+    let owner = rd(m, c.lp + (ins >> 8 & 0xFFF))
+    let name = rd(m, ev.names + (ins >> 20))
+    let ic = at + 2 + c.icd
+    if is_ref(owner) {
+        if (ins & 0xFF) == OPF_LF_METH {
+            let meth = core_method(w, m, owner, ic, name)
+            if meth != 0 {
+                core_push(m, mut c, meth)
+                c.ip = at + 11
+            }
+        } else if rd(m, ic) == 1 {
+            let (slot, _) = core_attr_slot(m, owner, rd(m, ic + 1), ic + 2,
+                name)
+            if slot != 0 {
+                // The local keeps the owner alive.
+                core_push(m, mut c, rd(m, slot))
+                c.ip = at + 11
+                return
+            }
+        }
+    }
+    core_push(m, mut c, owner)
+}
+
+@inline(always)
+@overflow(wrap)
+fn core_load_attr(w: World, mut t: Thread, m: [std.sync.Atomic<u64>],
+    mut ev: Eval, mut c: Core, at: u64, arg: u64) -> u64 needs { Sys } {
+    let owner = rd(m, c.sp - 1)
+    let ic = at + 1 + c.icd
+    let name = rd(m, ev.names + (arg >> 1))
+    c.ip = at + 10
+    if !is_ref(owner) { return ST_SLOW }
+    if (arg & 1) != 0 {
+        let meth = core_method(w, m, owner, ic, name)
+        if meth == 0 { return ST_SLOW }
+        rinc(m, meth)
+        wr(m, c.sp - 1, meth)
+        wr(m, c.sp, owner)
+        c.sp += 1
+        return ST_NEXT
+    }
+    if rd(m, ic) != 1 { return ST_SLOW }
+    let (slot, _) = core_attr_slot(m, owner, rd(m, ic + 1), ic + 2, name)
+    if slot == 0 { return ST_SLOW }
+    let v = rd(m, slot)
+    rinc(m, v)
+    wr(m, c.sp - 1, v)
+    core_drop(w, mut t, m, mut ev, c, at, owner)
+}
+
+/// OPF_FMT_INT.
+@inline(always)
+@overflow(wrap)
+fn core_fmt_int(m: [std.sync.Atomic<u64>], mut c: Core, at: u64, ins: u64) {
+    let v = rd(m, c.sp - 1)
+    let part = if v < V_INT_LO { 0 } else {
+        part_pack(Val { bits: v }.int(), ins >> 8 & PART_WIDTH_MAX,
+            (ins >> 16 & 1) != 0)
+    }
+    if part == 0 {
+        core_const(m, mut c, at)
+        return
+    }
+    wr(m, c.sp - 1, part)
+    c.ip = at + 2
+}
+
+// ---- the loop ----------------------------------------------------------------------
+
+/// Runs the frame in `ev` and the calls it makes. Returns the value of the
+/// entry frame when it returns or yields, or NULL, with `ev` up to date, when
+/// `run_hooked` must take over.
+@overflow(wrap)
+pub fn run_core(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } fails { PyErr } {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let c = core_load(w, mut t, m, ev)
+    loop {
+        let at = c.ip
+        let ins = rd(m, at)
+        let arg = ins >> 8
+        c.ip = at + 1
+        let step = ST_TAIL
+        match ins & 0xFF {
+            OP_LOAD_FAST => {
+                let v = rd(m, c.lp + arg)
+                rinc(m, v)
+                wr(m, c.sp, v)
+                c.sp += 1
+                continue
+            },
+            OP_LOAD_CONST => {
+                let v = rd(m, c.consts + arg)
+                rinc(m, v)
+                wr(m, c.sp, v)
+                c.sp += 1
+                continue
+            },
+            OPF_LF_LF => {
+                let a = rd(m, c.lp + (arg & 0xFF_FFFF))
+                let b = rd(m, c.lp + (ins >> 32))
+                rinc(m, a)
+                rinc(m, b)
+                wr(m, c.sp, a)
+                wr(m, c.sp + 1, b)
+                c.sp += 2
+                c.ip = at + 2
+                continue
+            },
+            OPF_LF_LC => {
+                let a = rd(m, c.lp + (arg & 0xFF_FFFF))
+                let b = rd(m, c.consts + (ins >> 32))
+                rinc(m, a)
+                rinc(m, b)
+                wr(m, c.sp, a)
+                wr(m, c.sp + 1, b)
+                c.sp += 2
+                c.ip = at + 2
+                continue
+            },
+            OP_STORE_FAST => {
+                let old = rd(m, c.lp + arg)
+                c.sp -= 1
+                wr(m, c.lp + arg, rd(m, c.sp))
+                step = core_drop(w, mut t, m, mut ev, c, at, old)
+            },
+            OPF_SF_LF => {
+                let to = c.lp + (arg & 0xFF_FFFF)
+                let old = rd(m, to)
+                wr(m, to, rd(m, c.sp - 1))
+                if is_ref(old) {
+                    c.sp -= 1
+                    step = core_drop(w, mut t, m, mut ev, c, at, old)
+                } else {
+                    let v = rd(m, c.lp + (ins >> 32))
+                    rinc(m, v)
+                    wr(m, c.sp - 1, v)
+                    c.ip = at + 2
+                    continue
+                }
+            },
+            OP_POP_TOP => {
+                c.sp -= 1
+                step = core_drop(w, mut t, m, mut ev, c, at, rd(m, c.sp))
+            },
+            OP_PUSH_NULL => {
+                wr(m, c.sp, 0)
+                c.sp += 1
+                continue
+            },
+            OP_NOP | OP_CACHE => { continue },
+            OP_RESUME => {
+                if arg >= 2 || rd(m, G_EVAL_BREAKER) == 0 { continue }
+                core_out(m, mut ev, c, at)
+                pending_work(w, mut t)?
+            },
+            OP_COPY => {
+                let v = rd(m, c.sp - arg)
+                rinc(m, v)
+                wr(m, c.sp, v)
+                c.sp += 1
+                continue
+            },
+            OP_SWAP => {
+                let top = rd(m, c.sp - 1)
+                wr(m, c.sp - 1, rd(m, c.sp - arg))
+                wr(m, c.sp - arg, top)
+                continue
+            },
+            OP_END_FOR => {
+                c.sp -= 2
+                step = core_drop2(w, mut t, m, mut ev, c, at,
+                    rd(m, c.sp + 1), rd(m, c.sp))
+            },
+
+            // Jumps.
+            OP_JUMP_FORWARD => { c.ip += arg; continue },
+            OP_JUMP_BACKWARD_NO_INTERRUPT => { c.ip -= arg; continue },
+            OPF_JB_FOR | OPF_JB_PLAIN => {
+                if !core_back_edge(w, mut t, m, mut ev, mut c, at,
+                    c.ip - arg)? { continue }
+            },
+            OP_JUMP_BACKWARD => {
+                let _ = core_back_edge(w, mut t, m, mut ev, mut c, at,
+                    c.ip - arg)?
+                core_out(m, mut ev, c, at)
+                if core_ready(w, t) {
+                    core_while_loop(w, mut t, mut ev, at, c.icd)?
+                    if c.icd == 0 { c = core_load(w, mut t, m, ev) }
+                }
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                let v = rd(m, c.sp - 1)
+                let on_true = (ins & 0xFF) == OP_POP_JUMP_IF_TRUE
+                c.sp -= 1
+                if v == V_TRUE || v == V_FALSE {
+                    if (v == V_TRUE) == on_true { c.ip += arg }
+                    continue
+                }
+                if v == NONE_ADDR || v >= V_INT_LO {
+                    let truth = v >= V_INT_LO && v != V_INT_BIAS
+                    if truth == on_true { c.ip += arg }
+                    continue
+                }
+                core_out(m, mut ev, c, at)
+                eval_jump_truth(w, mut t, mut ev, Val { bits: v }, arg,
+                    on_true)?
+            },
+            OP_POP_JUMP_IF_NONE | OP_POP_JUMP_IF_NOT_NONE => {
+                c.sp -= 1
+                let v = rd(m, c.sp)
+                if (v == NONE_ADDR) == ((ins & 0xFF) == OP_POP_JUMP_IF_NONE) {
+                    c.ip += arg
+                }
+                step = core_drop(w, mut t, m, mut ev, c, at, v)
+            },
+            OPF_LF_JNONE => {
+                let v = rd(m, c.lp + (arg & 0xFFF))
+                c.ip = at + 2
+                if (v == NONE_ADDR) == ((ins >> 20 & 1) != 0) {
+                    c.ip += ins >> 32
+                }
+                continue
+            },
+            OP_FOR_ITER | OPF_FOR_SF => {
+                let v = core_next(m, rd(m, c.sp - 1), at + 1 + c.icd)
+                let fused = (ins & 0xFF) == OPF_FOR_SF
+                if v == 0 {
+                    core_out(m, mut ev, c, at)
+                    let exit = if fused { arg & 0xFF_FFFF } else { arg }
+                    core_for_iter(w, mut t, mut ev, exit)?
+                } else {
+                    if fused {
+                        let to = c.lp + (ins >> 32)
+                        if !is_ref(rd(m, to)) {
+                            wr(m, to, v)
+                            c.ip = at + 3
+                            continue
+                        }
+                    }
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    c.ip = at + 2
+                    continue
+                }
+            },
+
+            // Arithmetic and comparison.
+            OPF_LFI_CMPJ | OPF_LFF_CMPJ => {
+                core_cmp_jump(m, mut c, at, ins)
+                continue
+            },
+            OPF_LFI_ADD | OPF_LFI_ADD_SF => {
+                core_local_add(m, mut c, at, ins)
+                continue
+            },
+            OPF_I_ADD => {
+                let a = rd(m, c.sp - 1)
+                let r = a + (ins.to_i64() >> 32).to_u64()
+                if a >= V_INT_LO && r >= V_INT_LO {
+                    wr(m, c.sp - 1, r)
+                    c.ip = at + 3
+                } else {
+                    core_const(m, mut c, at)
+                }
+                continue
+            },
+            OP_BINARY_OP | OPF_LFF_BIN | OPF_I_BIN => {
+                if core_binary(m, mut c, at, ins) { continue }
+                let a = Val { bits: rd(m, c.sp) }
+                let b = Val { bits: rd(m, c.sp + 1) }
+                core_out(m, mut ev, c, at)
+                if !eval_binary_wide2(w, mut t, mut ev, a, b, arg) {
+                    op_binary_slow(w, mut t, mut ev, a, b, arg)?
+                }
+            },
+            OP_COMPARE_OP => {
+                step = core_compare(w, mut t, m, mut ev, mut c, at, arg >> 4)
+                if step == ST_SLOW {
+                    core_out(m, mut ev, c, at)
+                    op_compare_slow(w, mut t, mut ev,
+                        Val { bits: rd(m, c.sp) },
+                        Val { bits: rd(m, c.sp + 1) }, arg >> 4)?
+                }
+            },
+            OP_IS_OP => {
+                let a = rd(m, c.sp - 2)
+                let b = rd(m, c.sp - 1)
+                c.sp -= 1
+                wr(m, c.sp - 1,
+                    if (a == b) != (arg != 0) { V_TRUE } else { V_FALSE })
+                step = core_drop2(w, mut t, m, mut ev, c, at, a, b)
+            },
+
+            // Names and attributes.
+            OP_LOAD_GLOBAL => {
+                let v = core_global(m, c.f, at + 1 + c.icd)
+                c.ip = at + 5
+                if v != 0 {
+                    rinc(m, v)
+                    if (arg & 1) != 0 {
+                        wr(m, c.sp, 0)
+                        c.sp += 1
+                    }
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    continue
+                }
+                core_out(m, mut ev, c, at)
+                op_load_global(w, mut t, mut ev, arg)?
+            },
+            OP_LOAD_NAME => {
+                let (slot, _) = core_name_slot(m, c.f, arg)
+                if slot != 0 {
+                    let v = rd(m, slot)
+                    rinc(m, v)
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    continue
+                }
+                core_out(m, mut ev, c, at)
+                op_load_name(w, mut t, mut ev, arg)?
+            },
+            OP_STORE_NAME => {
+                let (slot, ns) = core_name_slot(m, c.f, arg)
+                if slot != 0 {
+                    c.sp -= 1
+                    let v = rd(m, c.sp)
+                    let old = rd(m, slot)
+                    wr(m, slot, v)
+                    if is_ref(v) { dict_maybe_track_val(w, ns, Val { bits: v }) }
+                    step = core_drop(w, mut t, m, mut ev, c, at, old)
+                } else {
+                    core_out(m, mut ev, c, at)
+                    op_store_name(w, mut t, mut ev, arg)?
+                }
+            },
+            OPF_LF_ATTR | OPF_LF_METH => {
+                core_local_attr(w, m, ev, mut c, at, ins)
+                continue
+            },
+            OP_LOAD_ATTR => {
+                step = core_load_attr(w, mut t, m, mut ev, mut c, at, arg)
+                if step == ST_SLOW {
+                    core_out(m, mut ev, c, at)
+                    op_load_attr(w, mut t, mut ev, arg)?
+                }
+            },
+            OP_STORE_ATTR => {
+                step = core_store_attr(w, mut t, m, mut ev, mut c, at,
+                    rd(m, ev.names + arg))
+                if step == ST_SLOW {
+                    c.ip = at + 5
+                    core_out(m, mut ev, c, at)
+                    op_store_attr(w, mut t, mut ev, arg)?
+                }
+            },
+
+            // Cells.
+            OP_LOAD_FAST_CHECK | OP_LOAD_CLOSURE => {
+                let v = rd(m, c.lp + arg)
+                if v != 0 {
+                    rinc(m, v)
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    continue
+                }
+                core_out(m, mut ev, c, at)
+                fail unbound_local(w, mut t, ev, arg)
+            },
+            OP_LOAD_FAST_AND_CLEAR => {
+                wr(m, c.sp, rd(m, c.lp + arg))
+                wr(m, c.lp + arg, 0)
+                c.sp += 1
+                continue
+            },
+            OP_LOAD_DEREF => {
+                let v = rd(m, rd(m, c.lp + arg) + CELL_VALUE)
+                if v != 0 {
+                    rinc(m, v)
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    continue
+                }
+                core_out(m, mut ev, c, at)
+                fail unbound_deref(w, mut t, ev, arg)
+            },
+            OP_STORE_DEREF => {
+                let slot = rd(m, c.lp + arg) + CELL_VALUE
+                let old = rd(m, slot)
+                c.sp -= 1
+                wr(m, slot, rd(m, c.sp))
+                step = core_drop(w, mut t, m, mut ev, c, at, old)
+            },
+
+            // Containers.
+            OP_BINARY_SUBSCR => {
+                let key = rd(m, c.sp - 1)
+                let container = rd(m, c.sp - 2)
+                let v = core_item(w, m, container, key)
+                c.ip = at + 2
+                if v != 0 {
+                    rinc(m, v)
+                    wr(m, c.sp - 2, v)
+                    c.sp -= 1
+                    step = core_drop2(w, mut t, m, mut ev, c, at, container, key)
+                } else {
+                    core_out(m, mut ev, c, at)
+                    op_subscr(w, mut t, mut ev)?
+                }
+            },
+            OP_STORE_SUBSCR => {
+                step = core_store_item(w, mut t, m, mut ev, mut c, at)
+                if step == ST_SLOW {
+                    c.ip = at + 2
+                    core_out(m, mut ev, c, at)
+                    op_store_subscr(w, mut t, mut ev)?
+                }
+            },
+            OP_LIST_APPEND => {
+                c.sp -= 1
+                let v = rd(m, c.sp)
+                let list = rd(m, c.sp - arg)
+                if core_append(w, m, list, v) { continue }
+                core_out(m, mut ev, c, at)
+                list_push(w, mut t, list, Val { bits: v })
+            },
+            OP_UNPACK_SEQUENCE => {
+                step = core_unpack(w, mut t, m, mut ev, mut c, at, arg)
+                if step == ST_SLOW {
+                    c.ip = at + 2
+                    core_out(m, mut ev, c, at)
+                    op_unpack_sequence(w, mut t, mut ev, arg)?
+                }
+            },
+            OPF_FMT => {
+                let v = rd(m, c.sp - 1)
+                if v >= V_INT_LO || (is_ref(v)
+                    && rd(m, v + OB_TYPE) == T_STR) { continue }
+                core_out(m, mut ev, c, at)
+                op_format_value(w, mut t, mut ev, arg)?
+            },
+            OPF_FMT_INT => { core_fmt_int(m, mut c, at, ins); continue },
+            OP_BUILD_TUPLE | OP_BUILD_LIST | OP_BUILD_STRING
+                | OP_FORMAT_VALUE | OP_CONTAINS_OP | OP_GET_ITER => {
+                core_out(m, mut ev, c, at)
+                op_common(w, mut t, mut ev, ins & 0xFF, arg)?
+            },
+
+            // Calls.
+            OP_KW_NAMES => {
+                ev.kwnames = Val { bits: rd(m, c.consts + arg) }
+                continue
+            },
+            OP_CALL => {
+                step = core_call(w, mut t, m, mut ev, mut c, at, arg)?
+                if step == ST_SLOW {
+                    c.ip = at + 4
+                    core_out(m, mut ev, c, at)
+                    op_call(w, mut t, mut ev, arg)?
+                }
+            },
+            OP_RETURN_VALUE | OP_RETURN_CONST | OPF_LF_RET => {
+                let op = ins & 0xFF
+                let v: u64 = 0
+                if op == OP_RETURN_VALUE {
+                    v = rd(m, c.sp - 1)
+                } else if op == OP_RETURN_CONST {
+                    v = rd(m, c.consts + arg)
+                } else {
+                    v = rd(m, c.lp + arg)
+                }
+                if op != OP_RETURN_VALUE { rinc(m, v) }
+                if core_can_leave(t, m, c.f, v) {
+                    if op == OP_RETURN_VALUE { c.sp -= 1 }
+                    if !core_leave(w, mut t, m, mut ev, mut c, v) { continue }
+                    ev.pc = c.ip + c.icd - ev.instr
+                    ev.sp = c.sp
+                } else if op == OPF_LF_RET {
+                    wr(m, c.sp, v)
+                    c.sp += 1
+                    continue
+                } else {
+                    if op == OP_RETURN_VALUE { c.sp -= 1 }
+                    core_out(m, mut ev, c, at)
+                    let r = Val { bits: v }
+                    if do_return(w, mut t, mut ev, r)? { return r }
+                }
+            },
+            OP_YIELD_VALUE => {
+                c.sp -= 1
+                let v = Val { bits: rd(m, c.sp) }
+                core_out(m, mut ev, c, at)
+                do_yield(w, mut t, mut ev)
+                return v
+            },
+            OP_RETURN_GENERATOR => {
+                core_out(m, mut ev, c, at)
+                let gen = op_return_generator(w, mut t, mut ev)
+                if gen.bits != 0 { return gen }
+            },
+            _ => {
+                core_out(m, mut ev, c, at)
+                op_cold(w, mut t, mut ev, ins & 0xFF, arg)?
+            },
+        }
+        if step == ST_NEXT { continue }
+
+        // The tail: an instruction called out and `ev` is up to date.
+        if (t.tracing | rd(m, G_MON_ACTIVE) | rd(m, G_THREADED)) != 0 {
+            return NULL
+        }
+        if ev.f == c.f {
+            c.ip = ev.instr + ev.pc - c.icd
+            c.sp = ev.sp
+        } else {
+            c = core_load(w, mut t, m, ev)
+        }
+    }
+}

@@ -33,7 +33,88 @@ pub const CODE_HANDLERS: u64 = 25    // raw block of HANDLER_WORDS entries
 pub const CODE_NHANDLERS: u64 = 26
 pub const CODE_NAME_CACHE: u64 = 27  // lazy 2-word/name IC for LOAD/STORE_NAME
 pub const CODE_ID: u64 = 28          // globally unique monotonic code object id
-pub const CODE_WORDS: u64 = 29
+/// The words the register loop runs (`code_fuse`), or how often the code
+/// ran while that is still below `CODE_HEAT_MAX`.
+pub const CODE_FAST: u64 = 29
+/// The argument count when a plain positional call fits without binding,
+/// else a number no call has.
+pub const CODE_FASTARGC: u64 = 30
+/// The smallest size class that holds a frame of this code.
+pub const CODE_FRAMECLS: u64 = 31
+pub const CODE_WORDS: u64 = 32
+
+/// Runs or backward jumps before a code object gets its fused words.
+pub const CODE_HEAT_MAX: u64 = 8
+pub const CODE_NO_FASTARGC: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// How many instructions after a FORMAT_VALUE to search for its BUILD_STRING.
+const FUSE_JOIN_STEPS: u64 = 64
+
+// ---- fused instructions ---------------------------------------------------
+//
+// The register loop (`eval_core.blood`) runs a second array of words. It has
+// one word per code unit too, so every index means the same in both. A fused
+// word stands for the instruction at its index and the ones that follow. Each
+// component keeps its own word behind it, so a jump into the middle still
+// works and a handler whose guard fails runs only the first component.
+//
+// `CODE_INSTR` never holds these opcodes. The JIT, the tracer and `f_lineno`
+// read it, and it owns the inline caches.
+
+pub const OPF_MIN: u64 = 177
+/// LOAD_FAST a, LOAD_FAST b. `a` at bit 8, `b` at bit 32.
+pub const OPF_LF_LF: u64 = 177
+/// LOAD_FAST a, LOAD_CONST b. The same fields.
+pub const OPF_LF_LC: u64 = 178
+/// STORE_FAST a, LOAD_FAST b. The same fields.
+pub const OPF_SF_LF: u64 = 179
+/// LOAD_FAST a, LOAD_CONST k, COMPARE_OP, POP_JUMP_IF_FALSE or _TRUE for a
+/// small int `k`. `a` at bit 8, the outcomes that fall through at bit 20, `k`
+/// at bit 24, the jump at bit 40.
+pub const OPF_LFI_CMPJ: u64 = 180
+/// The same with a second local in place of `k`.
+pub const OPF_LFF_CMPJ: u64 = 181
+/// LOAD_FAST a, LOAD_CONST, BINARY_OP `+` or `-`. `a` at bit 8, the signed
+/// number to add at bit 32.
+pub const OPF_LFI_ADD: u64 = 182
+/// The same, then STORE_FAST at bit 20.
+pub const OPF_LFI_ADD_SF: u64 = 183
+/// LOAD_FAST a, LOAD_FAST b, BINARY_OP. `a` at bit 8, `b` at bit 20, the
+/// operator at bit 32.
+pub const OPF_LFF_BIN: u64 = 184
+/// LOAD_CONST, BINARY_OP `+` or `-`. The signed number to add at bit 32.
+pub const OPF_I_ADD: u64 = 185
+/// LOAD_CONST, BINARY_OP. The operator at bit 8, the number at bit 32.
+pub const OPF_I_BIN: u64 = 186
+/// LOAD_FAST a, RETURN_VALUE.
+pub const OPF_LF_RET: u64 = 187
+/// LOAD_FAST a, LOAD_ATTR. `a` at bit 8, the name index at bit 20.
+pub const OPF_LF_ATTR: u64 = 188
+/// The same for the method form of LOAD_ATTR.
+pub const OPF_LF_METH: u64 = 189
+/// LOAD_FAST a, POP_JUMP_IF_NONE or _NOT_NONE. `a` at bit 8, bit 20 set for
+/// NONE, the jump at bit 32.
+pub const OPF_LF_JNONE: u64 = 190
+/// JUMP_BACKWARD to a FOR_ITER.
+pub const OPF_JB_FOR: u64 = 191
+/// JUMP_BACKWARD of a `while` loop that the JIT rejected for good.
+pub const OPF_JB_PLAIN: u64 = 192
+/// FOR_ITER, STORE_FAST a. The jump at bit 8, `a` at bit 32.
+pub const OPF_FOR_SF: u64 = 193
+/// FORMAT_VALUE without a spec for a value that only a BUILD_STRING takes, so
+/// an int may stay an int (`strbuild.blood`).
+pub const OPF_FMT: u64 = 194
+/// LOAD_CONST of a spec such as `05d`, FORMAT_VALUE, likewise. The width at
+/// bit 8, bit 16 set to pad with zeros.
+pub const OPF_FMT_INT: u64 = 195
+pub const OPF_MAX: u64 = 195
+/// Takes the place of an opcode byte in the fused range, which no compiler
+/// emits. `bad_opcode` finds the byte for the message.
+pub const OP_BAD: u64 = 255
+
+/// Outcomes of a comparison, as the fused compare tests them.
+pub const CMPM_LT: u64 = 1
+pub const CMPM_GT: u64 = 2
+pub const CMPM_EQ: u64 = 4
 
 pub const CO_OPTIMIZED: u64 = 0x1
 pub const CO_NEWLOCALS: u64 = 0x2
@@ -121,7 +202,9 @@ fn predecode(w: World, mut t: Thread, code: u64) -> (u64, u64)
             i += 1
             continue
         }
-        st(w, block + i, op | (arg << 8))
+        // Crafted bytecode must not reach a fused handler.
+        let shown = if op >= OPF_MIN && op <= OPF_MAX { OP_BAD } else { op }
+        st(w, block + i, shown | (arg << 8))
         ext = 0
         i += 1
         for _ in 0..op_caches(op) {
@@ -131,6 +214,257 @@ fn predecode(w: World, mut t: Thread, code: u64) -> (u64, u64)
     }
     for k in n..alloc_n { st(w, block + k, OP_CACHE) }
     (block, n)
+}
+
+/// The opcode byte at instruction `pc`, for an unknown-opcode message.
+pub fn bad_opcode(w: World, code: u64, pc: u64) -> u64 {
+    let raw = ld(w, code + CODE_CODE)
+    if pc * 2 >= bytes_len(w, raw) { return OP_BAD }
+    bytes_get(w, raw, pc * 2).to_u64()
+}
+
+/// The outcomes that make comparison `op` true.
+fn cmp_mask(op: u64) -> u64 {
+    match op {
+        CMP_LT => CMPM_LT,
+        CMP_LE => CMPM_LT | CMPM_EQ,
+        CMP_EQ => CMPM_EQ,
+        CMP_NE => CMPM_LT | CMPM_GT,
+        CMP_GT => CMPM_GT,
+        _ => CMPM_GT | CMPM_EQ,
+    }
+}
+
+/// The fused compare-and-jump whose COMPARE_OP is at `at`, or 0. `op` and
+/// `b` are the finished opcode and middle field.
+fn fuse_cmp_jump(w: World, src: u64, at: u64, n: u64, op: u64, a: u64, b: u64)
+    -> u64 {
+    if at + 2 >= n { return 0 }
+    let cmp = ld(w, src + at)
+    let jump = ld(w, src + at + 2)
+    let jop = jump & 0xFF
+    let off = jump >> 8
+    if (cmp & 0xFF) != OP_COMPARE_OP || off > 0xFFFF { return 0 }
+    let mask = cmp_mask(cmp >> 12)
+    if jop == OP_POP_JUMP_IF_TRUE {
+        mask = mask ^ (CMPM_LT | CMPM_GT | CMPM_EQ)
+    } else if jop != OP_POP_JUMP_IF_FALSE {
+        return 0
+    }
+    op | (a << 8) | (mask << 20) | (b << 24) | (off << 40)
+}
+
+/// What `BINARY_OP op` with the small int `k` on the right adds, or `.None`
+/// when it is not an addition.
+fn fuse_addend(op: u64, k: i64) -> Option<i64> {
+    if op == BNB_ADD || op == BNB_INPLACE_ADD { return .Some(k) }
+    if op == BNB_SUBTRACT || op == BNB_INPLACE_SUBTRACT { return .Some(-k) }
+    .None
+}
+
+/// The word for a LOAD_FAST at `i`, fused with what follows it.
+fn fuse_load_fast(w: World, src: u64, consts: u64, n: u64, i: u64) -> u64 {
+    let ins = ld(w, src + i)
+    let a = ins >> 8
+    if i + 1 >= n || a >= 1 << 24 { return ins }
+    let next = ld(w, src + i + 1)
+    let arg = next >> 8
+    let small = a < 1 << 12
+    match next & 0xFF {
+        OP_LOAD_FAST => {
+            if small && arg < 1 << 12 {
+                let cj = fuse_cmp_jump(w, src, i + 2, n, OPF_LFF_CMPJ, a, arg)
+                if cj != 0 { return cj }
+                if i + 2 < n && (ld(w, src + i + 2) & 0xFF) == OP_BINARY_OP {
+                    return OPF_LFF_BIN | (a << 8) | (arg << 20)
+                        | ((ld(w, src + i + 2) >> 8) << 32)
+                }
+            }
+            if arg < 1 << 32 { return OPF_LF_LF | (a << 8) | (arg << 32) }
+        },
+        OP_LOAD_CONST => {
+            let v = ldv(w, consts + TUPLE_ITEMS + arg)
+            if small && v.is_int() {
+                let k = v.int()
+                if k >= -0x8000 && k <= 0x7FFF {
+                    let cj = fuse_cmp_jump(w, src, i + 2, n, OPF_LFI_CMPJ, a,
+                        k.to_u64() & 0xFFFF)
+                    if cj != 0 { return cj }
+                }
+                let add = fuse_const_binop(w, src, consts, n, i + 1)
+                if (add & 0xFF) == OPF_I_ADD {
+                    let word = OPF_LFI_ADD | (a << 8) | (add & ~0xFFFF_FFFFu64)
+                    if i + 4 >= n { return word }
+                    let store = ld(w, src + i + 4)
+                    if (store & 0xFF) != OP_STORE_FAST || store >> 8 >= 1 << 12 {
+                        return word
+                    }
+                    return (word ^ OPF_LFI_ADD) | OPF_LFI_ADD_SF
+                        | ((store >> 8) << 20)
+                }
+            }
+            if arg < 1 << 32 { return OPF_LF_LC | (a << 8) | (arg << 32) }
+        },
+        OP_RETURN_VALUE => { return OPF_LF_RET | (a << 8) },
+        OP_LOAD_ATTR => {
+            if small && arg < 1 << 32 {
+                let op = if (arg & 1) != 0 { OPF_LF_METH } else { OPF_LF_ATTR }
+                return op | (a << 8) | ((arg >> 1) << 20)
+            }
+        },
+        OP_POP_JUMP_IF_NONE | OP_POP_JUMP_IF_NOT_NONE => {
+            if small && arg < 1 << 32 {
+                let sense: u64 = if (next & 0xFF) == OP_POP_JUMP_IF_NONE { 1 }
+                    else { 0 }
+                return OPF_LF_JNONE | (a << 8) | (sense << 20) | (arg << 32)
+            }
+        },
+        _ => {},
+    }
+    ins
+}
+
+/// The word for a LOAD_CONST at `i`, fused with a BINARY_OP behind it.
+fn fuse_const_binop(w: World, src: u64, consts: u64, n: u64, i: u64) -> u64 {
+    let ins = ld(w, src + i)
+    if i + 1 >= n { return ins }
+    let next = ld(w, src + i + 1)
+    if (next & 0xFF) != OP_BINARY_OP { return ins }
+    let v = ldv(w, consts + TUPLE_ITEMS + (ins >> 8))
+    if !v.is_int() { return ins }
+    let k = v.int()
+    if k < -0x7FFF_FFFF || k > 0x7FFF_FFFF { return ins }
+    let op = next >> 8
+    if fuse_addend(op, k) is .Some(add) {
+        return OPF_I_ADD | (add.to_u64() << 32)
+    }
+    OPF_I_BIN | (op << 8) | (k.to_u64() << 32)
+}
+
+/// True when a BUILD_STRING takes the value that the instruction at `at`
+/// pushed, and nothing looks at it before. Follows straight code only.
+fn fuse_joins(w: World, src: u64, n: u64, at: u64) -> bool {
+    // Values on the stack above the one in question.
+    let above: u64 = 0
+    let i = at + 1
+    for _ in 0..FUSE_JOIN_STEPS {
+        if i >= n { return false }
+        let ins = ld(w, src + i)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        let (pops, pushes) = match op {
+            OP_NOP | OP_CACHE | OP_KW_NAMES => (0u64, 0u64),
+            OP_LOAD_CONST | OP_LOAD_FAST | OP_LOAD_FAST_CHECK | OP_LOAD_NAME
+                | OP_LOAD_DEREF | OP_PUSH_NULL => (0u64, 1u64),
+            OP_LOAD_GLOBAL => (0u64, 1 + (arg & 1)),
+            OP_LOAD_ATTR => (1u64, 1 + (arg & 1)),
+            OP_UNARY_NEGATIVE | OP_UNARY_INVERT => (1u64, 1u64),
+            OP_BINARY_OP | OP_BINARY_SUBSCR => (2u64, 1u64),
+            OP_FORMAT_VALUE => (if (arg & 4) != 0 { 2u64 } else { 1u64 }, 1u64),
+            OP_CALL => (arg + 2, 1u64),
+            OP_BUILD_STRING => {
+                if arg > above { return true }
+                (arg, 1u64)
+            },
+            _ => { return false },
+        }
+        if pops > above { return false }
+        above = above - pops + pushes
+        i += 1 + op_caches(op)
+    }
+    false
+}
+
+/// The word for a LOAD_CONST at `i` of a format spec for ints, or 0.
+fn fuse_int_spec(w: World, src: u64, consts: u64, n: u64, i: u64) -> u64 {
+    if i + 1 >= n || ld(w, src + i + 1) != (OP_FORMAT_VALUE | (4 << 8)) {
+        return 0
+    }
+    let spec = ldv(w, consts + TUPLE_ITEMS + (ld(w, src + i) >> 8))
+    if !is_exact(w, spec, T_STR) { return 0 }
+    let (width, zeros) = part_spec(w, spec.bits)
+    if width > PART_WIDTH_MAX || !fuse_joins(w, src, n, i + 1) { return 0 }
+    OPF_FMT_INT | (width << 8) | (if zeros { 1 << 16 } else { 0 })
+}
+
+fn fuse_at(w: World, src: u64, consts: u64, n: u64, i: u64) -> u64 {
+    let ins = ld(w, src + i)
+    let arg = ins >> 8
+    match ins & 0xFF {
+        OP_LOAD_FAST => fuse_load_fast(w, src, consts, n, i),
+        OP_LOAD_CONST => {
+            let spec = fuse_int_spec(w, src, consts, n, i)
+            if spec != 0 { spec } else {
+                fuse_const_binop(w, src, consts, n, i)
+            }
+        },
+        OP_FORMAT_VALUE => {
+            // `!s` and no conversion do the same to an int and to a str.
+            if arg <= 1 && fuse_joins(w, src, n, i) { OPF_FMT | (arg << 8) }
+                else { ins }
+        },
+        OP_STORE_FAST => {
+            if i + 1 >= n || arg >= 1 << 24 { return ins }
+            let next = ld(w, src + i + 1)
+            if (next & 0xFF) != OP_LOAD_FAST || next >> 8 >= 1 << 32 {
+                return ins
+            }
+            OPF_SF_LF | (arg << 8) | ((next >> 8) << 32)
+        },
+        OP_JUMP_BACKWARD => {
+            if arg <= i + 1 && (ld(w, src + i + 1 - arg) & 0xFF) == OP_FOR_ITER {
+                return OPF_JB_FOR | (arg << 8)
+            }
+            ins
+        },
+        OP_FOR_ITER => {
+            if i + 2 >= n || arg >= 1 << 24 { return ins }
+            let next = ld(w, src + i + 2)
+            if (next & 0xFF) != OP_STORE_FAST || next >> 8 >= 1 << 32 {
+                return ins
+            }
+            OPF_FOR_SF | (arg << 8) | ((next >> 8) << 32)
+        },
+        _ => ins,
+    }
+}
+
+/// Builds the fused words of a code object and returns their address. Only a
+/// thread that has the heap to itself does this.
+pub fn code_fuse(w: World, mut t: Thread, code: u64) -> u64 needs { Sys } {
+    let n = ld(w, code + CODE_NINSTR)
+    let src = ld(w, code + CODE_INSTR)
+    let consts = ld(w, code + CODE_CONSTS)
+    // `predecode` pads by the most caches an instruction has.
+    let block = alloc_raw(w, mut t, n + 9)
+    // `sys.getallocatedblocks` must not change because code got warm.
+    t.alloc_blocks -= 1
+    let i: u64 = 0
+    while i < n {
+        st(w, block + i, fuse_at(w, src, consts, n, i))
+        // The caches stay behind in `CODE_INSTR`.
+        let caches = op_caches(ld(w, src + i) & 0xFF)
+        for k in 0..caches { st(w, block + i + 1 + k, OP_CACHE) }
+        i += 1 + caches
+    }
+    while i < n + 9 {
+        st(w, block + i, OP_CACHE)
+        i += 1
+    }
+    st(w, code + CODE_FAST, block)
+    block
+}
+
+/// The argument count for which a call needs no binding.
+fn code_fastargc(w: World, init: CodeInit) -> u64 {
+    let plain = (init.flags & (CO_VARARGS | CO_VARKEYWORDS | CO_OPTIMIZED))
+        == CO_OPTIMIZED
+    if plain && init.kwonly == 0
+        && init.argcount <= tuple_len(w, init.lpnames.bits) {
+        init.argcount
+    } else {
+        CODE_NO_FASTARGC
+    }
 }
 
 /// Reads one 6-bit-per-byte big-endian varint of the exception table.
@@ -213,6 +547,9 @@ pub fn code_new(w: World, mut t: Thread, init: CodeInit) -> Val
         mem_add(w, G_CODE_ID, 1) + 1
     }
     st(w, a + CODE_ID, cid)
+    st(w, a + CODE_FASTARGC, code_fastargc(w, init))
+    st(w, a + CODE_FRAMECLS, size_class(PRE_GC + F_LOCALSPLUS
+        + tuple_len(w, init.lpnames.bits) + init.stacksize + 4))
     ptr(a)
 }
 
@@ -224,6 +561,10 @@ pub fn code_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     weakrefs_clear(w, mut t, a)
     for off in CODE_CODE..CODE_INSTR { clear_slot(w, mut t, a + off) }
     free_words(w, mut t, ld(w, a + CODE_INSTR))
+    if ld(w, a + CODE_FAST) >= HEAP_BASE {
+        t.alloc_blocks += 1
+        free_words(w, mut t, ld(w, a + CODE_FAST))
+    }
     if ld(w, a + CODE_HANDLERS) != 0 {
         free_words(w, mut t, ld(w, a + CODE_HANDLERS))
     }

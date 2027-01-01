@@ -910,3 +910,57 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   thread joins the main thread. CPython's code relies on the GIL there.
   A thread's last output was lost in 81 of 2,400 runs, and in 85 before
   this change.
+
+## Register loop, fused words and one-allocation f-strings (2027-01-01)
+
+- **Hypothesis:** most of the time in calls, attributes and containers goes
+  to the loop itself: every instruction loads and stores the program
+  counter, the stack pointer and the heap view through memory. A loop that
+  keeps them in locals, and writes them back only before a call-out, should
+  halve `fib(26)` and method calls.
+- **What we did:**
+  - `run_core` (`src/vm/eval_core.blood`) runs single-threaded code without
+    a tracer. `run_hooked` keeps the old behaviour for all other cases and
+    for `BPYTHON_OFF=core`. See "Code, frames, and the eval loop" in
+    `DESIGN.md`.
+  - `code_fuse` (`src/pyo/code.blood`) joins common instruction pairs and
+    triples after 8 runs of a code object.
+  - Python functions are entered and left in place. `list.append` and
+    `dict.get` run without a native call.
+  - `str_build` (`src/pyo/strbuild.blood`) writes an f-string into one
+    block. Integers go in without a temporary `str`.
+- **Method:** `python3.12 tools/moonshot_bench.py --compare
+  tools/moonshot_baseline.json`, macOS `arm64`, CPython 3.12.15, minimum
+  time in process. Whole processes were also compared with the base binary
+  by retired instructions and cycles, because the host was busy.
+- **Result (ms):**
+
+  | Row | Before | After | CPython |
+  |-----|-------:|------:|--------:|
+  | `fib26` | 17.43 | 7.48 | 6.93 |
+  | `method_calls` | 10.30 | 5.23 | 5.56 |
+  | `generator` | 7.70 | 4.04 | 6.97 |
+  | `fstrings` | 4.39 | 2.58 | 4.77 |
+  | `dict_list` | 2.91 | 1.84 | 2.10 |
+  | `float_math` | 8.55 | 7.03 | 11.61 |
+  | `attribute_read` | 1.75 | 0.58 | 0.80 |
+  | `small_call` | 3.88 | 1.81 | 1.74 |
+  | `list_append` | 2.98 | 1.54 | 1.09 |
+  | `dict_get_str` | 4.97 | 2.01 | 1.24 |
+
+  The `json`, `re`, `sqlite`, `try_except` and JIT rows stay within 5%
+  of the baseline. Cold `fib26` retires 50% fewer instructions, cold `pass`
+  the same number.
+- **What went wrong:** the second loop made the first one slower. Helpers
+  with one caller had been inlined into it, and a second caller ended that.
+  With one idle thread, f-strings cost 9% and method calls 3% more cycles.
+  Timings on a busy host did not show it clearly; instruction counts did.
+  `op_for_iter` is now inlined in `run_hooked` again, and f-strings with an
+  idle thread cost 16% fewer cycles than before.
+- **Bug found:** the attribute cache compared only the key at a cached
+  offset. In a dict of another size that offset can be inside an entry, so a
+  value that was the attribute's name could match, and a read returned the
+  wrong object or a store was lost. The cache now checks the dict size.
+- **Conclusion:** the loop was the cost for calls and attributes.
+  `list.append` and `dict.get` are about two times faster, and paired with
+  attached-thread mode (`L07`) an idle background thread keeps `run_core` active.

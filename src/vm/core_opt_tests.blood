@@ -1,0 +1,561 @@
+/// Laws and regressions of the register loop (`eval_core.blood`), the fused
+/// instructions (`code_fuse`) and the f-string builder (`strbuild.blood`).
+///
+/// Each law is a Python function that compares fast code with a slow model of
+/// its own. It runs many times in one world, so its code gets warm, and each
+/// input runs in both loops: with the core and with `BPYTHON_OFF=core`.
+namespace bpython
+
+fn core_laws() -> str {
+    r#"
+import sys
+def text_of(n):
+    # Digits without str() or a format.
+    if n < 0: return '-' + text_of(-n)
+    out = ''
+    while True:
+        out = '0123456789'[n % 10] + out
+        n //= 10
+        if not n: return out
+def padded(n, width, zeros):
+    t = text_of(n)
+    if zeros:
+        sign = '-' if n < 0 else ''
+        return sign + t[len(sign):].rjust(width - len(sign), '0')
+    return t.rjust(width)
+WORDS = ['', 'a', 'seven-7', 'eight--8', 'nine----9', 'sixteen-sixteen-',
+         '\xe9t\xe9', '\xff' * 9, '\u20ac uro', '\U0001f600', '\udc80', 'z' * 40]
+class Show:
+    def __init__(self, t): self.t = t
+    def __str__(self): return self.t
+    def __format__(self, spec): return '<' + spec + self.t + '>'
+def build3(a, n, b): return f'{a}{n}{b}'
+def build_spec(a, n, b): return f'{a}|{n:05d}|{n:3d}{n:0d}{b!s}{n:127d}'
+def build_mixed(a, n, o): return f'x{n}{a!r}{o}{n + 1:d}{o:q}{len(a)}'
+def build_wide(n): return f'{n}\u20ac{n:07d}\U0001f600{-n}'
+def fstrings(xs):
+    for i, n in enumerate(xs):
+        a = WORDS[n % len(WORDS)]; b = WORDS[i % len(WORDS)]
+        t = text_of(n)
+        r = build3(a, n, b)
+        assert r == ''.join([a, t, b]), (r, n)
+        # A canonical str: same hash, width and words as a str made slowly.
+        assert hash(r) == hash(''.join([a, t, b])) and {r: 1}[a + t + b] == 1
+        want = ''.join([a, '|', padded(n, 5, True), '|', padded(n, 3, False),
+                        t, b, padded(n, 127, False)])
+        assert build_spec(a, n, b) == want, (n, a, b)
+        o = Show(b)
+        want = ''.join(['x', t, repr(a), '<', b, '>', text_of(n + 1), '<q', b,
+                        '>', text_of(len(a))])
+        assert build_mixed(a, n, o) == want, (n, a, b)
+        want = ''.join([t, '\u20ac', padded(n, 7, True), '\U0001f600',
+                        text_of(-n)])
+        assert build_wide(n) == want, n
+    return len(xs)
+
+def grow(xs):
+    out = []
+    for x in xs: out.append(x)
+    return out
+def grow_last(xs):
+    out = []
+    add = out.append
+    for x in xs:
+        r = out.append([x])
+        assert r is None
+        add(x)
+    return out
+def appends(xs):
+    model = []
+    for x in xs: model = [*model, x]
+    assert grow(xs) == model and [x for x in xs] == model
+    nested = grow_last(xs)
+    assert nested[1::2] == model and [v[0] for v in nested[::2]] == model
+    back = list(xs)
+    for i in range(len(back)): back[i] = back[-1 - i]
+    want = list(model)
+    for i, _ in enumerate(model): want.__setitem__(i, want.__getitem__(-1 - i))
+    assert back == want
+    for i in range(-len(xs), len(xs)): assert xs[i] == model[i]
+    for bad in (len(xs), -len(xs) - 1):
+        try: xs[bad]
+        except IndexError: pass
+        else: assert False
+    return model
+
+class Same:
+    "All keys collide, with each other and with the str 'k1'."
+    def __init__(self, n): self.n = n
+    def __hash__(self): return hash('k1')
+    def __eq__(self, o):
+        if isinstance(o, Same): return self.n == o.n
+        return isinstance(o, str) and self.n == 1 and o == 'k1'
+class Str(str): pass
+def key_of(x):
+    k = x % 7; n = x // 7 % 12
+    if k == 0: return n
+    if k == 1: return Same(n)
+    if k == 2: return Str('k%d' % n)
+    if k == 3: return -n
+    return 'k%d' % n
+def read(d, k): return d[k]
+def get(d, k): return d.get(k)
+def get2(d, k, o): return d.get(k, o)
+def dicts(xs):
+    d = {}; names = []; values = []
+    for i, x in enumerate(xs):
+        k = key_of(x)
+        at = next((j for j, q in enumerate(names) if q == k and hash(q) == hash(k)), -1)
+        if x % 11 == 0 and at >= 0:
+            del d[k]; del names[at]; del values[at]
+            continue
+        d[k] = i
+        if at < 0: names.append(k); values.append(i)
+        else: values[at] = i
+        for q, v in zip(names, values):
+            assert read(d, q) == v and get(d, q) == v and q in d
+            assert get2(d, q, None) == v
+    assert list(map(id, d)) == list(map(id, names))
+    assert list(d.values()) == values
+    for x in xs:
+        k = key_of(x + 1)
+        here = any(q == k and hash(q) == hash(k) for q in names)
+        try: read(d, k); hit = True
+        except KeyError as e: hit = False; assert e.args[0] is k
+        assert hit == here == (k in d)
+        if not hit: assert get(d, k) is None and get2(d, k, x) == x
+        assert get2(d, 'k%d' % (x + 99), [x]) == [x]
+        assert get2({key_of(x): [x]}, key_of(x), 0) == [x]
+    a, b = 'x%d' % len(xs), Str('y')
+    assert list({a: 1, b: 2, 3: 3, -1: 4, 2.5: 5, a + '': 6, (): 7}.items()) == [
+        (a, 6), ('y', 2), (3, 3), (-1, 4), (2.5, 5), ((), 7)]
+    return values
+
+def add_k(a): return a + 1, a - 1, a + 70000, a - 2000000000
+def zero(a): return a + 0, a - 0
+def add_store(a):
+    a = a + 1; b = a - 3; a = b + 1
+    return a
+def ops(a, b): return a + b, a - b, a * b, a & b, a | b, a ^ b
+def order(a, b):
+    out = ''
+    if a < b: out += '<'
+    if a <= b: out += 'l'
+    if a == b: out += '='
+    if a != b: out += '!'
+    if a > b: out += '>'
+    if a >= b: out += 'g'
+    return out
+def order_k(a):
+    out = ''
+    if a < 5: out += '<'
+    if a <= -5: out += 'l'
+    if a == 0: out += '='
+    if a != 32767: out += '!'
+    if a > -32768: out += '>'
+    if not a >= 1: out += 'g'
+    return out
+def numbers(xs):
+    A = int.__add__; S = int.__sub__
+    for a in xs:
+        assert add_k(a) == (A(a, 1), S(a, 1), A(a, 70000), S(a, 2000000000))
+        assert add_store(a) == S(a, 1)
+        want = ''.join(c for c, y in zip('<l=!>g', (
+            int.__lt__(a, 5), int.__le__(a, -5), int.__eq__(a, 0),
+            int.__ne__(a, 32767), int.__gt__(a, -32768), int.__lt__(a, 1))) if y)
+        assert order_k(a) == want == order_k(a * 1.0), a
+        for b in xs[:6]:
+            assert ops(a, b) == (A(a, b), S(a, b), int.__mul__(a, b),
+                int.__and__(a, b), int.__or__(a, b), int.__xor__(a, b))
+            want = ''.join(c for c, y in zip('<l=!>g', (
+                int.__lt__(a, b), int.__le__(a, b), int.__eq__(a, b),
+                int.__ne__(a, b), int.__gt__(a, b), int.__ge__(a, b))) if y)
+            assert order(a, b) == want == order(float(a), b), (a, b)
+    assert repr(zero(-0.0)) == '(0.0, -0.0)'
+    return [repr(add_k(x * 0.5)) for x in xs]
+
+def fib(n): return n if n < 2 else fib(n - 1) + fib(n - 2)
+def even(n):
+    if n == 0: return True
+    return odd(n - 1)
+def odd(n):
+    if n == 0: return False
+    return even(n - 1)
+def sink(n, *rest, k=0): return n + len(rest) + k
+def sends(n, a=5): return sink(n, a, k=a) + sink(n)
+def dive(n):
+    return dive(n - 1)
+class P:
+    def __init__(self, v): self.v = v
+    def up(self, n):
+        self.v += n
+        return self
+    def get(self): return self.v
+def calls(xs):
+    out = []
+    for x in xs:
+        n = x % 15
+        a, b = 0, 1
+        for _ in range(n): a, b = b, a + b
+        assert fib(n) == a and even(n) == (n % 2 == 0)
+        assert sends(n) == 2 * n + 6 and sends(n, 2) == 2 * n + 3
+        assert P(n).up(x).up(1).get() == n + x + 1
+        out.append(a)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(90)
+    try: dive(1)
+    except RecursionError as e:
+        tb = e.__traceback__; depth = 0
+        while tb: depth += 1; tb = tb.tb_next
+    sys.setrecursionlimit(limit)
+    assert fib(10) == 55
+    return out, depth
+
+def where(kind, x, o, z):
+    line = sys._getframe().f_lineno
+    try:
+        if kind == 0:
+            return 1, line, x + 'a'
+        if kind == 1:
+            x = 1
+            return o.missing
+        if kind == 2:
+            x = x + 1
+            y = x // z
+        if kind == 3:
+            for i in [1, 2]:
+                x = o[i]
+        if kind == 4:
+            return [
+                len(o),
+                undefined_name,
+            ]
+        if kind == 5:
+            o.up(
+                1)
+        if kind == 6:
+            return f'{x}{x:05d}{o}{x / z}'
+        if kind == 7:
+            return sink()
+        if kind == 8:
+            while x > 1:
+                x = x - 1
+            o.v.w = 1
+        if kind == 9:
+            del line
+            return line
+        return 99
+    finally:
+        x = z
+class Bad:
+    def __len__(self): return 1
+    def __getitem__(self, i): raise ValueError(sys._getframe(1).f_lineno)
+    def up(self, n): raise OSError(sys._getframe(1).f_lineno)
+    def __format__(self, s): return '.'
+    v = 0
+def lines(xs):
+    first = where.__code__.co_firstlineno
+    want = [4, 7, 10, 13, 17, 20, 23, 25, 29, 32]
+    for x in xs:
+        kind = x % 11
+        try: assert where(kind, 7, Bad(), 0) == 99 and kind == 10
+        except AssertionError: raise
+        except Exception as e:
+            tb = e.__traceback__.tb_next
+            got = tb.tb_lineno - first
+            assert got == want[kind], (kind, got)
+            # The frame went on to its `finally` line.
+            assert tb.tb_frame.f_lineno - first == 35
+            if kind in (3, 5): assert e.args[0] - first == want[kind], e.args
+    return len(xs)
+"#
+}
+
+/// Runs `src` as a main module and returns its globals.
+fn core_run(w: World, mut t: Thread, src: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let co = compile_str(w, mut t, src, "<core>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    let name = str_new(w, mut t, "__main__")
+    dict_put_text(w, mut t, g.bits, "__name__", name)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    g
+}
+
+/// The repr of what Python function `name` returns for `xs`, or the error.
+fn core_law_text(w: World, mut t: Thread, g: Val, name: str, xs: Vec<u64>)
+    -> str needs { Sys } {
+    let key = str_new(w, mut t, name)
+    defer decref(w, mut t, key)
+    let f = dict_get_str(w, t, g.bits, key)
+    defer decref(w, mut t, f)
+    let l = list_new(w, mut t)
+    defer decref(w, mut t, l)
+    for x in xs { list_push(w, mut t, l.bits, imm(x.to_i64() + IMM_MIN)) }
+    let r = try { call1(w, mut t, f, l)? } catch {
+        PyErr { .. } => {
+            let e = err_take(mut t)
+            let text = repr_text(w, mut t, e) ?? "?"
+            decref(w, mut t, e)
+            return "failed: $text"
+        }
+    }
+    defer decref(w, mut t, r)
+    repr_text(w, mut t, r) ?? "failed: no repr"
+}
+
+/// A law holds when both loops run it without an error and agree.
+fn core_law_holds(w: World, mut t: Thread, g: Val, name: str, xs: Vec<u64>)
+    -> bool needs { Sys } {
+    switches_set(w, 0)
+    let fast = core_law_text(w, mut t, g, name, xs)
+    switches_set(w, OFF_CORE)
+    let slow = core_law_text(w, mut t, g, name, xs)
+    switches_set(w, 0)
+    if fast != slow || fast.starts_with("failed") {
+        std.sys.Stdio.eprintln("$name\n  core: $fast\n  off:  $slow")
+        return false
+    }
+    true
+}
+
+/// Offsets from `IMM_MIN` of ints near 0, near powers of two and near both
+/// ends of the immediate range.
+fn core_ints(mut r: PropRng, max: u64) -> Vec<u64> {
+    let mid: u64 = 1 << 50
+    let out: Vec<u64> = []
+    for _ in 0..prop_below(mut r, max + 1) {
+        let d = prop_edgy(mut r) % mid
+        out.push(match prop_below(mut r, 6) {
+            0 => d,
+            1 => 2 * mid - 1 - d,
+            2 => mid - 1 - d,
+            _ => mid + d,
+        })
+    }
+    out
+}
+
+fn core_small(mut r: PropRng, max: u64) -> Vec<u64> {
+    let mid: u64 = 1 << 50
+    [mid + x for x in prop_list(mut r, max, 400)]
+}
+
+test "core law: f-strings equal a join of their parts" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("fstrings", 101, 60,
+            { mut r => core_ints(mut r, 12) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "fstrings", xs) }))
+    }
+}
+
+test "core law: list.append, indexing and item stores keep every item" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("appends", 102, 60,
+            { mut r => core_ints(mut r, 70) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "appends", xs) }))
+    }
+}
+
+test "core law: dict reads and insertion order with colliding keys" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("dicts", 103, 60,
+            { mut r => core_small(mut r, 40) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "dicts", xs) }))
+    }
+}
+
+test "core law: fused arithmetic and comparisons at the immediate edges" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("numbers", 104, 80,
+            { mut r => core_ints(mut r, 12) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "numbers", xs) }))
+    }
+}
+
+test "core law: recursive calls, methods and the recursion limit" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("calls", 105, 25,
+            { mut r => core_small(mut r, 8) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "calls", xs) }))
+    }
+}
+
+test "core law: tracebacks and f_lineno name the line that runs" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        let g = core_run(w, mut t, core_laws())?
+        assert_prop(prop_check("lines", 106, 60,
+            { mut r => core_small(mut r, 24) }, prop_shrink_list,
+            { xs => core_law_holds(w, mut t, g, "lines", xs) }))
+    }
+}
+
+/// Runs a program that leaves `res` in its globals, with and without the core.
+fn core_both(src: str) -> (i64, i64) needs { Sys } fails { PyErr } {
+    let out: [i64; 2] = [0, 0]
+    for k in 0..2u64 {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        builtins_init(w, mut t)
+        switches_set(w, if k == 0 { 0 } else { OFF_CORE })
+        let g = core_run(w, mut t, src)?
+        let key = str_new(w, mut t, "res")
+        let v = dict_get_str(w, t, g.bits, key)
+        assert v.is_int()
+        out[k] = v.int()
+        decref(w, mut t, key)
+        decref(w, mut t, g)
+    }
+    (out[0], out[1])
+}
+
+test "an attribute cache never matches inside an entry of a larger dict" {
+    provide { Sys } {
+        // The offset of `xname` in a 16-slot table is a value word of a
+        // 32-slot table, and that value is the str 'xname'.
+        let src = r#"
+class A: pass
+def get(o): return o.xname
+def put(o, v): o.xname = v
+def make(n, extra):
+    o = A()
+    for i in range(n): setattr(o, 'k%d' % i, extra)
+    return o
+bad = 0
+for n in range(4, 12):
+    small = make(n, 0); small.xname = 7
+    for big_n in range(4, 24):
+        big = make(big_n, 'xname')
+        for _ in range(10): assert get(small) == 7; put(small, 7)
+        try: get(big); bad += 1
+        except AttributeError: pass
+        put(small, 7); put(big, 8)
+        if get(big) != 8 or len(big.__dict__) != big_n + 1: bad += 1
+        if any(getattr(big, 'k%d' % i) != 'xname' for i in range(big_n)): bad += 1
+res = bad
+"#
+        let (fast, slow) = core_both(src)?
+        assert fast == 0 && slow == 0
+    }
+}
+
+test "crafted bytecode cannot reach a fused instruction" {
+    provide { Sys } {
+        let src = r#"
+def f(): return 1
+res = 0
+for op in range(177, 200):
+    code = f.__code__.replace(co_code=bytes([151, 0, op, 0, 83, 0]))
+    f2 = type(f)(code, {})
+    for _ in range(20):
+        try: f2()
+        except SystemError as e:
+            if str(e) == 'unknown opcode %d' % op: res += 1
+"#
+        let (fast, slow) = core_both(src)?
+        assert fast == slow && fast == 23 * 20
+    }
+}
+
+test "a tracer that starts inside a warm loop sees the following lines" {
+    provide { Sys } {
+        let src = r#"
+import sys
+seen = []
+def tr(f, e, a):
+    seen.append((e, f.f_lineno - f.f_code.co_firstlineno))
+    return tr
+def leaf(x):
+    return x
+def work(n, at):
+    s = 0
+    i = 0
+    while i < n:
+        if i == at:
+            sys._getframe().f_trace = tr
+            sys.settrace(tr)
+        s = leaf(s) + i
+        i = i + 1
+        if i == at + 2: sys.settrace(None)
+    return s
+for _ in range(30): assert work(20, -5) == 190
+assert work(20, 10) == 190
+assert work(20, -5) == 190
+res = len(seen)
+for e, n in seen: res = (res * 31 + len(e) * 7 + n) % 1000003
+"#
+        let (fast, slow) = core_both(src)?
+        assert fast == slow && fast != 0
+    }
+}
+
+test "finalizers that run inside the core may call, raise and replace code" {
+    provide { Sys } {
+        let src = r#"
+log = []
+class D:
+    def __init__(self, n): self.n = n
+    def __del__(self):
+        log.append(self.n)
+        helper(self.n)
+def helper(n):
+    d = {str(i): i for i in range(n % 5)}
+    return f'{n}{len(d):03d}'
+def local(n):
+    a = D(n); b = [a]; c = a
+    return helper(n)
+def swap(n):
+    x = D(n)
+    x = n
+    return x
+def item(n):
+    xs = [D(n), 1]
+    xs[0] = 2
+    o = D(n); o.child = D(n + 1)
+    o.child = None
+    return xs[0] + xs[1]
+for i in range(40):
+    assert local(i) == f'{i}{i % 5:03d}'
+    assert swap(i) == i and item(i) == 3
+def self_edit():
+    self_edit.__code__ = (lambda: 5).__code__
+    return 4
+assert self_edit() == 4 and self_edit() == 5
+res = len(log) * 1000 + sum(log) % 1000
+"#
+        let (fast, slow) = core_both(src)?
+        assert fast == slow && fast / 1000 == 40 * 5
+    }
+}
