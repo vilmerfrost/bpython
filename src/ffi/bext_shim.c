@@ -1,23 +1,11 @@
 /*
- * Pure C11 dlopen host shim for Blood Native Shared-Library Extensions
- * (`bext` v1 ABI: `.bext.dylib` on macOS, `.bext.so` on Linux).
+ * Minimal C11 dlopen, raw-buffer, and 9-arg indirect-call host shim for:
+ *   - Blood Native Shared-Library Extensions (`bext` v1 ABI)
+ *   - Pure-Blood `_ctypes` core seam (`CDLL`, buffers, integer/pointer FFI)
  *
- * Zero CPython C API dependency.  Each extension exports:
- *   uint32_t bext_abi_version(void);
- *   int64_t  bext_manifest(uint8_t *out, size_t out_len);
- *   int64_t  bext_call(const uint8_t *fn, size_t fn_len,
- *                      const uint8_t *args_json, size_t args_len,
- *                      uint8_t *out, size_t out_len,
- *                      uint8_t *err, size_t err_len);
- *   int64_t  bext_call_bytes(const uint8_t *fn, size_t fn_len,
- *                            const uint8_t *in_bytes, size_t in_len,
- *                            uint8_t *out, size_t out_len,
- *                            uint8_t *err, size_t err_len); // optional
- *
- * Trap safety: Blood cdylib entries return 0 on a Blood trap and record
- * the trap in `<rt_prefix>_last_trap_code()` / `<rt_prefix>_last_trap_msg()`.
- * We resolve those symbols dynamically via dlsym() and report traps cleanly
- * without crashing the host interpreter.
+ * Registry, JSON manifest parsing, loaded-module listing, runtime-symbol
+ * prefix resolution, and buffer growth live in pure Blood (`bext_mod.blood`,
+ * `ctypes_mod.blood`).
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -28,668 +16,236 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __APPLE__
-#define BP_BEXT_SUFFIX ".bext.dylib"
-#else
-#define BP_BEXT_SUFFIX ".bext.so"
-#endif
+static pthread_mutex_t g_seam_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_seam_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_seam_slots[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-#define BP_BEXT_ABI_VERSION 1u
-#define BP_BEXT_MAX_BUF (256u * 1024u * 1024u)
+void bp_seam_lock(void) { pthread_mutex_lock(&g_seam_reg_mu); }
+void bp_seam_unlock(void) { pthread_mutex_unlock(&g_seam_reg_mu); }
 
-#define BP_BEXT_LOAD_SYM(handle, dst, sym_name) do { \
-    void *_bp_s = dlsym((handle), (sym_name)); \
-    if (_bp_s != NULL) { \
-        memcpy(&(dst), &_bp_s, sizeof(dst)); \
-    } else { \
-        (dst) = NULL; \
-    } \
-} while (0)
-
-typedef uint32_t (*fn_bext_abi_version)(void);
-typedef int64_t  (*fn_bext_manifest)(uint8_t *, size_t);
-typedef int64_t  (*fn_bext_call)(
-    const uint8_t *, size_t,
-    const uint8_t *, size_t,
-    uint8_t *, size_t,
-    uint8_t *, size_t);
-typedef int64_t  (*fn_bext_call_bytes)(
-    const uint8_t *, size_t,
-    const uint8_t *, size_t,
-    uint8_t *, size_t,
-    uint8_t *, size_t);
-typedef int32_t     (*fn_bext_trap_code)(void);
-typedef const char *(*fn_bext_trap_msg)(void);
-typedef int32_t     (*fn_bext_thread_enter)(void);
-typedef void        (*fn_bext_thread_leave)(void);
-
-/* ---- Detached output buffer for responses exceeding caller small buf --- */
-
-typedef struct {
-    uint8_t *data;
-    size_t len;
-} bp_bext_buf;
-
-static uint64_t bp_bext_buf_wrap(uint8_t *owned_data, size_t len) {
-    bp_bext_buf *b = (bp_bext_buf *)malloc(sizeof(bp_bext_buf));
-    if (b == NULL) {
-        free(owned_data);
-        return 0;
-    }
-    b->data = owned_data;
-    b->len = len;
-    return (uint64_t)(uintptr_t)b;
-}
-
-void bp_bext_buf_take(uint64_t bid, uint8_t *dst, size_t cap) {
-    if (bid == 0) { return; }
-    bp_bext_buf *b = (bp_bext_buf *)(uintptr_t)bid;
-    size_t n = b->len < cap ? b->len : cap;
-    if (dst != NULL && n > 0 && b->data != NULL) {
-        memcpy(dst, b->data, n);
-    }
-    free(b->data);
-    free(b);
-}
-
-void bp_bext_buf_drop(uint64_t bid) {
-    if (bid == 0) { return; }
-    bp_bext_buf *b = (bp_bext_buf *)(uintptr_t)bid;
-    free(b->data);
-    free(b);
-}
-
-/* ---- Loaded extension handle & registry -------------------------------- */
-
-typedef struct bp_bext_handle {
-    void *so;
-    char *path;
-    char *name;
-    char *version;
-    uint8_t *manifest;
-    size_t manifest_len;
-    fn_bext_call p_call;
-    fn_bext_call_bytes p_call_bytes;
-    fn_bext_trap_code p_trap_code;
-    fn_bext_trap_code p_cdylib_trap;
-    fn_bext_trap_msg p_trap_msg;
-    fn_bext_thread_enter p_thread_enter;
-    fn_bext_thread_leave p_thread_leave;
-    int closed;
-    struct bp_bext_handle *next;
-} bp_bext_handle;
-
-static pthread_mutex_t g_bext_mu = PTHREAD_MUTEX_INITIALIZER;
-static bp_bext_handle *g_bext_head = NULL;
-
-static void bp_bext_set_err(uint8_t *err_buf, size_t ecap,
+static void bp_set_err(uint8_t *err_buf, size_t ecap,
     int32_t *err_len_out, const char *msg) {
-    if (msg == NULL) { msg = "bext error"; }
+    if (msg == NULL) { msg = "ffi error"; }
     size_t n = strlen(msg);
     if (n > ecap) { n = ecap; }
     if (err_buf != NULL && n > 0) { memcpy(err_buf, msg, n); }
     if (err_len_out != NULL) { *err_len_out = (int32_t)n; }
 }
 
-static int bp_bext_check_trap(bp_bext_handle *h, uint8_t *err_buf,
-    size_t ecap, int32_t *err_len_out, int32_t *is_trap_out) {
-    int32_t code = 0;
-    if (h->p_trap_code != NULL) {
-        code = h->p_trap_code();
+/* ---- Thread-safe opaque slot storage for std.hot handles --------------- */
+
+uint64_t bp_seam_slot_get(uint32_t idx) {
+    if (idx >= 8u) { return 0; }
+    pthread_mutex_lock(&g_seam_slot_mu);
+    uint64_t v = g_seam_slots[idx];
+    pthread_mutex_unlock(&g_seam_slot_mu);
+    return v;
+}
+
+uint64_t bp_seam_slot_cas(uint32_t idx, uint64_t expected, uint64_t desired) {
+    if (idx >= 8u) { return 0; }
+    pthread_mutex_lock(&g_seam_slot_mu);
+    uint64_t cur = g_seam_slots[idx];
+    if (cur == expected) {
+        g_seam_slots[idx] = desired;
+        cur = desired;
     }
-    if (code == 0 && h->p_cdylib_trap != NULL) {
-        code = h->p_cdylib_trap();
+    pthread_mutex_unlock(&g_seam_slot_mu);
+    return cur;
+}
+
+/* ---- Dynamic library loader (`dlopen`/`dlsym`/`dlclose`) --------------- */
+
+uint64_t bp_dl_open(const uint8_t *path, size_t plen, int32_t flags,
+    uint8_t *err_buf, size_t ecap, int32_t *err_len_out) {
+    if (err_len_out != NULL) { *err_len_out = 0; }
+    int mode = RTLD_LAZY | ((flags & 1) ? RTLD_GLOBAL : RTLD_LOCAL);
+    void *so = NULL;
+    if (path == NULL || plen == 0) {
+        so = dlopen(NULL, mode);
+    } else {
+        char *cpath = (char *)malloc(plen + 1);
+        if (cpath == NULL) {
+            bp_set_err(err_buf, ecap, err_len_out, "out of memory");
+            return 0;
+        }
+        memcpy(cpath, path, plen);
+        cpath[plen] = '\0';
+        so = dlopen(cpath, mode);
+        free(cpath);
     }
-    if (code == 0) {
+    if (so == NULL) {
+        const char *de = dlerror();
+        bp_set_err(err_buf, ecap, err_len_out, de != NULL ? de : "dlopen failed");
         return 0;
     }
-    if (is_trap_out != NULL) { *is_trap_out = 1; }
-    const char *tmsg = NULL;
-    if (h->p_trap_msg != NULL) {
-        tmsg = h->p_trap_msg();
+    return (uint64_t)(uintptr_t)so;
+}
+
+int32_t bp_dl_close(uint64_t handle) {
+    if (handle == 0) { return 0; }
+    return dlclose((void *)(uintptr_t)handle) == 0 ? 0 : -1;
+}
+
+uint64_t bp_dl_sym(uint64_t handle, const uint8_t *name, size_t nlen,
+    uint8_t *err_buf, size_t ecap, int32_t *err_len_out) {
+    if (err_len_out != NULL) { *err_len_out = 0; }
+    if (name == NULL || nlen == 0) {
+        bp_set_err(err_buf, ecap, err_len_out, "empty symbol name");
+        return 0;
     }
-    char fallback[128];
+    char *cname = (char *)malloc(nlen + 1);
+    if (cname == NULL) {
+        bp_set_err(err_buf, ecap, err_len_out, "out of memory");
+        return 0;
+    }
+    memcpy(cname, name, nlen);
+    cname[nlen] = '\0';
+    (void)dlerror();
+    void *sym = dlsym(handle == 0 ? RTLD_DEFAULT : (void *)(uintptr_t)handle,
+        cname);
+    const char *de = dlerror();
+    free(cname);
+    if (sym == NULL && de != NULL) {
+        bp_set_err(err_buf, ecap, err_len_out, de);
+        return 0;
+    }
+    if (sym == NULL) {
+        bp_set_err(err_buf, ecap, err_len_out, "symbol not found");
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)sym;
+}
+
+uint64_t bp_dl_realpath(const uint8_t *path, size_t plen,
+    uint8_t *dst, size_t cap) {
+    if (path == NULL || plen == 0 || dst == NULL || cap == 0) { return 0; }
+    char *raw = (char *)malloc(plen + 1);
+    if (raw == NULL) { return 0; }
+    memcpy(raw, path, plen);
+    raw[plen] = '\0';
+    char resolved[PATH_MAX];
+    const char *res = realpath(raw, resolved);
+    const char *out = (res != NULL) ? res : raw;
+    size_t n = strlen(out);
+    size_t cp = n < cap ? n : cap;
+    memcpy(dst, out, cp);
+    free(raw);
+    return (uint64_t)cp;
+}
+
+/* ---- Native memory buffer primitives for `_ctypes` --------------------- */
+
+uint64_t bp_mem_alloc(uint64_t size) {
+    size_t n = size == 0 ? 1u : (size_t)size;
+    void *p = calloc(1u, n);
+    return (uint64_t)(uintptr_t)p;
+}
+
+void bp_mem_free(uint64_t addr) {
+    if (addr != 0) { free((void *)(uintptr_t)addr); }
+}
+
+void bp_mem_read(uint64_t addr, uint8_t *dst, size_t len) {
+    if (addr != 0 && dst != NULL && len > 0) {
+        memcpy(dst, (const void *)(uintptr_t)addr, len);
+    }
+}
+
+void bp_mem_write(uint64_t addr, const uint8_t *src, size_t len) {
+    if (addr != 0 && src != NULL && len > 0) {
+        memcpy((void *)(uintptr_t)addr, src, len);
+    }
+}
+
+uint64_t bp_mem_cstr_len(uint64_t addr, uint64_t max_len) {
+    if (addr == 0 || max_len == 0) { return 0; }
+    return (uint64_t)strnlen((const char *)(uintptr_t)addr, (size_t)max_len);
+}
+
+/* ---- 9-arg integer/pointer indirect C ABI call ------------------------- */
+
+typedef uint64_t (*bp_fn0)(void);
+typedef uint64_t (*bp_fn1)(uint64_t);
+typedef uint64_t (*bp_fn2)(uint64_t, uint64_t);
+typedef uint64_t (*bp_fn3)(uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bp_fn4)(uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bp_fn5)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bp_fn6)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t);
+typedef uint64_t (*bp_fn7)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t);
+typedef uint64_t (*bp_fn8)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*bp_fn9)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t, uint64_t);
+
+uint64_t bp_ffi_call9(uint64_t fn_addr, uint32_t nargs,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    if (fn_addr == 0) { return 0; }
+    switch (nargs) {
+        case 0: return ((bp_fn0)(uintptr_t)fn_addr)();
+        case 1: return ((bp_fn1)(uintptr_t)fn_addr)(a0);
+        case 2: return ((bp_fn2)(uintptr_t)fn_addr)(a0, a1);
+        case 3: return ((bp_fn3)(uintptr_t)fn_addr)(a0, a1, a2);
+        case 4: return ((bp_fn4)(uintptr_t)fn_addr)(a0, a1, a2, a3);
+        case 5: return ((bp_fn5)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4);
+        case 6: return ((bp_fn6)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5);
+        case 7: return ((bp_fn7)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5, a6);
+        case 8: return ((bp_fn8)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5, a6,
+            a7);
+        case 9: return ((bp_fn9)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5, a6,
+            a7, a8);
+        default: return 0;
+    }
+}
+
+/* ---- Minimal `bext` v1 slice-forwarding trampolines -------------------- */
+
+typedef int64_t (*fn_bext_manifest)(uint8_t *, size_t);
+typedef int64_t (*fn_bext_call)(
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    uint8_t *, size_t, uint8_t *, size_t);
+typedef int32_t (*fn_bext_trap_code)(void);
+typedef const char *(*fn_bext_trap_msg)(void);
+
+int64_t bp_bext_manifest_call(uint64_t fn_addr, uint8_t *out, size_t cap) {
+    if (fn_addr == 0) { return -1; }
+    fn_bext_manifest p = (fn_bext_manifest)(uintptr_t)fn_addr;
+    return p(cap > 0 ? out : NULL, cap);
+}
+
+int64_t bp_bext_invoke_once(uint64_t fn_addr,
+    const uint8_t *fn_name, size_t fn_len,
+    const uint8_t *in_ptr, size_t in_len,
+    uint8_t *out_ptr, size_t out_cap,
+    uint8_t *err_buf, size_t err_cap) {
+    if (fn_addr == 0) { return -1; }
+    fn_bext_call p = (fn_bext_call)(uintptr_t)fn_addr;
+    return p(
+        fn_len > 0 ? fn_name : NULL, fn_len,
+        in_len > 0 ? in_ptr : NULL, in_len,
+        out_cap > 0 ? out_ptr : NULL, out_cap,
+        err_cap > 0 ? err_buf : NULL, err_cap);
+}
+
+int32_t bp_bext_trap_check(uint64_t p_code, uint64_t p_cdylib, uint64_t p_msg,
+    uint8_t *err_buf, size_t ecap, int32_t *err_len_out) {
+    int32_t code = 0;
+    if (p_code != 0) { code = ((fn_bext_trap_code)(uintptr_t)p_code)(); }
+    if (code == 0 && p_cdylib != 0) {
+        code = ((fn_bext_trap_code)(uintptr_t)p_cdylib)();
+    }
+    if (code == 0) { return 0; }
+    const char *tmsg = p_msg != 0
+        ? ((fn_bext_trap_msg)(uintptr_t)p_msg)() : NULL;
+    char fallback[96];
     if (tmsg == NULL || tmsg[0] == '\0') {
         snprintf(fallback, sizeof(fallback),
             "Blood extension trap (code %d)", (int)code);
         tmsg = fallback;
     }
-    bp_bext_set_err(err_buf, ecap, err_len_out, tmsg);
+    bp_set_err(err_buf, ecap, err_len_out, tmsg);
     return 1;
-}
-
-/* Extract a simple top-level JSON string value for key `"key":"value"`. */
-static char *bp_bext_json_field(const uint8_t *buf, size_t len,
-    const char *key) {
-    if (buf == NULL || key == NULL) { return NULL; }
-    size_t klen = strlen(key);
-    if (len < klen + 4) { return NULL; }
-    for (size_t i = 0; i + klen + 2 < len; i++) {
-        if (buf[i] != '"') { continue; }
-        if (memcmp(buf + i + 1, key, klen) != 0) { continue; }
-        if (buf[i + 1 + klen] != '"') { continue; }
-        size_t j = i + 2 + klen;
-        while (j < len && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n'
-            || buf[j] == '\r')) { j++; }
-        if (j >= len || buf[j] != ':') { continue; }
-        j++;
-        while (j < len && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n'
-            || buf[j] == '\r')) { j++; }
-        if (j >= len || buf[j] != '"') { continue; }
-        j++;
-        size_t start = j;
-        while (j < len && buf[j] != '"') {
-            if (buf[j] == '\\' && j + 1 < len) { j += 2; } else { j++; }
-        }
-        size_t vlen = j - start;
-        char *out = (char *)malloc(vlen + 1);
-        if (out == NULL) { return NULL; }
-        if (vlen > 0) { memcpy(out, buf + start, vlen); }
-        out[vlen] = '\0';
-        return out;
-    }
-    return NULL;
-}
-
-static int bp_bext_try_rt_prefix(void *so, bp_bext_handle *h,
-    const char *prefix) {
-    if (prefix == NULL || prefix[0] == '\0') { return 0; }
-    size_t plen = strlen(prefix);
-    if (plen > 96) { return 0; }
-    char sym[160];
-
-    snprintf(sym, sizeof(sym), "%s_last_trap_code", prefix);
-    BP_BEXT_LOAD_SYM(so, h->p_trap_code, sym);
-    if (h->p_trap_code == NULL) {
-        return 0;
-    }
-    snprintf(sym, sizeof(sym), "%s_last_trap_msg", prefix);
-    BP_BEXT_LOAD_SYM(so, h->p_trap_msg, sym);
-    snprintf(sym, sizeof(sym), "%s_cdylib_last_trap", prefix);
-    BP_BEXT_LOAD_SYM(so, h->p_cdylib_trap, sym);
-    snprintf(sym, sizeof(sym), "%s_thread_enter", prefix);
-    BP_BEXT_LOAD_SYM(so, h->p_thread_enter, sym);
-    snprintf(sym, sizeof(sym), "%s_thread_leave", prefix);
-    BP_BEXT_LOAD_SYM(so, h->p_thread_leave, sym);
-    return 1;
-}
-
-static void bp_bext_resolve_runtime_syms(void *so, bp_bext_handle *h,
-    const char *cpath, const char *rt_prefix) {
-    if (bp_bext_try_rt_prefix(so, h, rt_prefix)) { return; }
-    if (bp_bext_try_rt_prefix(so, h, h->name)) { return; }
-    if (h->name != NULL && strncmp(h->name, "bext_", 5) != 0) {
-        char prefixed[128];
-        snprintf(prefixed, sizeof(prefixed), "bext_%s", h->name);
-        if (bp_bext_try_rt_prefix(so, h, prefixed)) { return; }
-    }
-    /* Derive stem from filename: /dir/foo.bext.dylib -> foo */
-    const char *slash = strrchr(cpath, '/');
-    const char *base = slash != NULL ? slash + 1 : cpath;
-    size_t blen = strlen(base);
-    size_t slen = strlen(BP_BEXT_SUFFIX);
-    if (blen > slen && strcmp(base + blen - slen, BP_BEXT_SUFFIX) == 0) {
-        size_t stem_len = blen - slen;
-        if (stem_len < 96) {
-            char stem[100];
-            memcpy(stem, base, stem_len);
-            stem[stem_len] = '\0';
-            if (bp_bext_try_rt_prefix(so, h, stem)) { return; }
-        }
-    }
-    (void)bp_bext_try_rt_prefix(so, h, "blood");
-}
-
-static char *bp_bext_strdup(const char *s) {
-    if (s == NULL) { return NULL; }
-    size_t n = strlen(s);
-    char *p = (char *)malloc(n + 1);
-    if (p == NULL) { return NULL; }
-    memcpy(p, s, n + 1);
-    return p;
-}
-
-/* ---- Public FFI functions ---------------------------------------------- */
-
-uint64_t bp_bext_suffix(uint8_t *dst, size_t cap) {
-    const char *s = BP_BEXT_SUFFIX;
-    size_t n = strlen(s);
-    if (dst != NULL && cap > 0) {
-        size_t cp = n < cap ? n : cap;
-        memcpy(dst, s, cp);
-    }
-    return (uint64_t)n;
-}
-
-uint64_t bp_bext_open(const uint8_t *path, size_t plen, uint8_t *err_buf,
-    size_t ecap, int32_t *err_len_out) {
-    if (err_len_out != NULL) { *err_len_out = 0; }
-    if (path == NULL || plen == 0) {
-        bp_bext_set_err(err_buf, ecap, err_len_out, "empty extension path");
-        return 0;
-    }
-    char *raw_path = (char *)malloc(plen + 1);
-    if (raw_path == NULL) {
-        bp_bext_set_err(err_buf, ecap, err_len_out, "out of memory");
-        return 0;
-    }
-    memcpy(raw_path, path, plen);
-    raw_path[plen] = '\0';
-
-    char resolved_buf[PATH_MAX];
-    const char *key_path = raw_path;
-    if (realpath(raw_path, resolved_buf) != NULL) {
-        key_path = resolved_buf;
-    }
-
-    pthread_mutex_lock(&g_bext_mu);
-    for (bp_bext_handle *cur = g_bext_head; cur != NULL; cur = cur->next) {
-        if (!cur->closed && cur->path != NULL
-            && strcmp(cur->path, key_path) == 0) {
-            pthread_mutex_unlock(&g_bext_mu);
-            free(raw_path);
-            return (uint64_t)(uintptr_t)cur;
-        }
-    }
-    pthread_mutex_unlock(&g_bext_mu);
-
-    void *so = dlopen(key_path, RTLD_LAZY | RTLD_LOCAL);
-    if (so == NULL) {
-        const char *de = dlerror();
-        bp_bext_set_err(err_buf, ecap, err_len_out,
-            de != NULL ? de : "dlopen failed");
-        free(raw_path);
-        return 0;
-    }
-
-    fn_bext_abi_version p_ver = NULL;
-    fn_bext_manifest p_man = NULL;
-    fn_bext_call p_call = NULL;
-    fn_bext_call_bytes p_call_bytes = NULL;
-
-    BP_BEXT_LOAD_SYM(so, p_ver, "bext_abi_version");
-    BP_BEXT_LOAD_SYM(so, p_man, "bext_manifest");
-    BP_BEXT_LOAD_SYM(so, p_call, "bext_call");
-    BP_BEXT_LOAD_SYM(so, p_call_bytes, "bext_call_bytes");
-
-    if (p_ver == NULL || p_man == NULL || p_call == NULL) {
-        dlclose(so);
-        free(raw_path);
-        bp_bext_set_err(err_buf, ecap, err_len_out,
-            "missing required bext v1 ABI symbols");
-        return 0;
-    }
-
-    uint32_t abi = p_ver();
-    if (abi != BP_BEXT_ABI_VERSION) {
-        char msg[96];
-        snprintf(msg, sizeof(msg),
-            "unsupported bext ABI version %u (expected %u)",
-            (unsigned)abi, (unsigned)BP_BEXT_ABI_VERSION);
-        dlclose(so);
-        free(raw_path);
-        bp_bext_set_err(err_buf, ecap, err_len_out, msg);
-        return 0;
-    }
-
-    size_t mcap = 4096;
-    uint8_t *mbuf = (uint8_t *)malloc(mcap);
-    if (mbuf == NULL) {
-        dlclose(so);
-        free(raw_path);
-        bp_bext_set_err(err_buf, ecap, err_len_out, "out of memory");
-        return 0;
-    }
-    int64_t mlen = p_man(mbuf, mcap);
-    if (mlen > (int64_t)mcap) {
-        if ((uint64_t)mlen > (uint64_t)BP_BEXT_MAX_BUF) {
-            free(mbuf);
-            dlclose(so);
-            free(raw_path);
-            bp_bext_set_err(err_buf, ecap, err_len_out,
-                "bext manifest exceeds maximum size");
-            return 0;
-        }
-        mcap = (size_t)mlen;
-        uint8_t *grown = (uint8_t *)realloc(mbuf, mcap);
-        if (grown == NULL) {
-            free(mbuf);
-            dlclose(so);
-            free(raw_path);
-            bp_bext_set_err(err_buf, ecap, err_len_out, "out of memory");
-            return 0;
-        }
-        mbuf = grown;
-        mlen = p_man(mbuf, mcap);
-    }
-    if (mlen <= 0 || mlen > (int64_t)mcap) {
-        free(mbuf);
-        dlclose(so);
-        free(raw_path);
-        bp_bext_set_err(err_buf, ecap, err_len_out,
-            "bext_manifest() failed");
-        return 0;
-    }
-
-    bp_bext_handle *h = (bp_bext_handle *)calloc(1, sizeof(bp_bext_handle));
-    if (h == NULL) {
-        free(mbuf);
-        dlclose(so);
-        free(raw_path);
-        bp_bext_set_err(err_buf, ecap, err_len_out, "out of memory");
-        return 0;
-    }
-    h->so = so;
-    h->path = bp_bext_strdup(key_path);
-    h->name = bp_bext_json_field(mbuf, (size_t)mlen, "name");
-    h->version = bp_bext_json_field(mbuf, (size_t)mlen, "version");
-    char *rt_prefix = bp_bext_json_field(mbuf, (size_t)mlen, "rt_prefix");
-    h->manifest = mbuf;
-    h->manifest_len = (size_t)mlen;
-    h->p_call = p_call;
-    h->p_call_bytes = p_call_bytes;
-    bp_bext_resolve_runtime_syms(so, h, key_path, rt_prefix);
-    free(rt_prefix);
-    free(raw_path);
-
-    if (h->p_thread_enter != NULL) {
-        (void)h->p_thread_enter();
-    }
-
-    pthread_mutex_lock(&g_bext_mu);
-    /* Double-check cache in case another thread raced open() on same path. */
-    for (bp_bext_handle *cur = g_bext_head; cur != NULL; cur = cur->next) {
-        if (!cur->closed && cur->path != NULL && h->path != NULL
-            && strcmp(cur->path, h->path) == 0) {
-            pthread_mutex_unlock(&g_bext_mu);
-            dlclose(h->so);
-            free(h->path);
-            free(h->name);
-            free(h->version);
-            free(h->manifest);
-            free(h);
-            return (uint64_t)(uintptr_t)cur;
-        }
-    }
-    h->next = g_bext_head;
-    g_bext_head = h;
-    pthread_mutex_unlock(&g_bext_mu);
-
-    return (uint64_t)(uintptr_t)h;
-}
-
-uint64_t bp_bext_manifest_len(uint64_t hid) {
-    if (hid == 0) { return 0; }
-    bp_bext_handle *h = (bp_bext_handle *)(uintptr_t)hid;
-    return (uint64_t)h->manifest_len;
-}
-
-void bp_bext_manifest_copy(uint64_t hid, uint8_t *dst, size_t cap) {
-    if (hid == 0 || dst == NULL || cap == 0) { return; }
-    bp_bext_handle *h = (bp_bext_handle *)(uintptr_t)hid;
-    size_t n = h->manifest_len < cap ? h->manifest_len : cap;
-    if (n > 0 && h->manifest != NULL) {
-        memcpy(dst, h->manifest, n);
-    }
-}
-
-int32_t bp_bext_has_bytes(uint64_t hid) {
-    if (hid == 0) { return 0; }
-    bp_bext_handle *h = (bp_bext_handle *)(uintptr_t)hid;
-    return h->p_call_bytes != NULL ? 1 : 0;
-}
-
-static int64_t bp_bext_invoke_common(
-    bp_bext_handle *h,
-    int is_bytes,
-    const uint8_t *fn_name, size_t fn_len,
-    const uint8_t *in_ptr, size_t in_len,
-    uint8_t *small_out, size_t small_cap,
-    uint64_t *big_out_id,
-    uint8_t *err_buf, size_t err_cap,
-    int32_t *err_len_out,
-    int32_t *is_trap_out) {
-    if (big_out_id != NULL) { *big_out_id = 0; }
-    if (err_len_out != NULL) { *err_len_out = 0; }
-    if (is_trap_out != NULL) { *is_trap_out = 0; }
-
-    if (h == NULL || h->closed) {
-        bp_bext_set_err(err_buf, err_cap, err_len_out,
-            "bext handle is closed");
-        return -1;
-    }
-    fn_bext_call fn_ptr = is_bytes ? h->p_call_bytes : h->p_call;
-    if (fn_ptr == NULL) {
-        bp_bext_set_err(err_buf, err_cap, err_len_out,
-            is_bytes ? "extension does not export bext_call_bytes"
-                     : "extension does not export bext_call");
-        return -1;
-    }
-
-    const uint8_t *safe_fn = fn_len > 0 ? fn_name : NULL;
-    const uint8_t *safe_in = in_len > 0 ? in_ptr : NULL;
-    uint8_t *safe_err = err_cap > 0 ? err_buf : NULL;
-    uint8_t *safe_out = small_cap > 0 ? small_out : NULL;
-
-    int64_t rc = fn_ptr(safe_fn, fn_len, safe_in, in_len,
-        safe_out, small_cap, safe_err, err_cap);
-
-    if (rc == 0) {
-        if (bp_bext_check_trap(h, err_buf, err_cap, err_len_out, is_trap_out)) {
-            return -1;
-        }
-        return 0;
-    }
-    if (rc < 0) {
-        int64_t elen = -rc;
-        if (elen > (int64_t)err_cap) { elen = (int64_t)err_cap; }
-        if (err_len_out != NULL) { *err_len_out = (int32_t)elen; }
-        return -1;
-    }
-    if ((uint64_t)rc <= (uint64_t)small_cap) {
-        return rc;
-    }
-
-    /* Output exceeded small_out: auto-grow heap buffer and retry. */
-    size_t cap = (size_t)rc;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        if (cap > BP_BEXT_MAX_BUF) {
-            bp_bext_set_err(err_buf, err_cap, err_len_out,
-                "bext output exceeds maximum buffer limit");
-            return -1;
-        }
-        uint8_t *heap = (uint8_t *)malloc(cap > 0 ? cap : 1);
-        if (heap == NULL) {
-            bp_bext_set_err(err_buf, err_cap, err_len_out,
-                "out of memory allocating bext output buffer");
-            return -1;
-        }
-        rc = fn_ptr(safe_fn, fn_len, safe_in, in_len,
-            heap, cap, safe_err, err_cap);
-        if (rc == 0) {
-            free(heap);
-            if (bp_bext_check_trap(h, err_buf, err_cap, err_len_out,
-                is_trap_out)) {
-                return -1;
-            }
-            return 0;
-        }
-        if (rc < 0) {
-            free(heap);
-            int64_t elen = -rc;
-            if (elen > (int64_t)err_cap) { elen = (int64_t)err_cap; }
-            if (err_len_out != NULL) { *err_len_out = (int32_t)elen; }
-            return -1;
-        }
-        if ((uint64_t)rc <= (uint64_t)cap) {
-            uint64_t bid = bp_bext_buf_wrap(heap, (size_t)rc);
-            if (bid == 0) {
-                bp_bext_set_err(err_buf, err_cap, err_len_out,
-                    "out of memory wrapping bext output buffer");
-                return -1;
-            }
-            if (big_out_id != NULL) { *big_out_id = bid; }
-            return rc;
-        }
-        free(heap);
-        cap = (size_t)rc;
-    }
-    bp_bext_set_err(err_buf, err_cap, err_len_out,
-        "bext output buffer growth did not converge");
-    return -1;
-}
-
-int64_t bp_bext_call_json(
-    uint64_t hid,
-    const uint8_t *fn_name, size_t fn_len,
-    const uint8_t *args_json, size_t args_len,
-    uint8_t *small_out, size_t small_cap,
-    uint64_t *big_out_id,
-    uint8_t *err_buf, size_t err_cap,
-    int32_t *err_len_out,
-    int32_t *is_trap_out) {
-    if (hid == 0) {
-        bp_bext_set_err(err_buf, err_cap, err_len_out, "null bext handle");
-        return -1;
-    }
-    bp_bext_handle *h = (bp_bext_handle *)(uintptr_t)hid;
-    return bp_bext_invoke_common(h, 0, fn_name, fn_len, args_json, args_len,
-        small_out, small_cap, big_out_id, err_buf, err_cap, err_len_out,
-        is_trap_out);
-}
-
-int64_t bp_bext_call_bytes(
-    uint64_t hid,
-    const uint8_t *fn_name, size_t fn_len,
-    const uint8_t *in_bytes, size_t in_len,
-    uint8_t *small_out, size_t small_cap,
-    uint64_t *big_out_id,
-    uint8_t *err_buf, size_t err_cap,
-    int32_t *err_len_out,
-    int32_t *is_trap_out) {
-    if (hid == 0) {
-        bp_bext_set_err(err_buf, err_cap, err_len_out, "null bext handle");
-        return -1;
-    }
-    bp_bext_handle *h = (bp_bext_handle *)(uintptr_t)hid;
-    return bp_bext_invoke_common(h, 1, fn_name, fn_len, in_bytes, in_len,
-        small_out, small_cap, big_out_id, err_buf, err_cap, err_len_out,
-        is_trap_out);
-}
-
-int32_t bp_bext_close(uint64_t hid) {
-    if (hid == 0) { return 0; }
-    bp_bext_handle *target = (bp_bext_handle *)(uintptr_t)hid;
-    pthread_mutex_lock(&g_bext_mu);
-    bp_bext_handle **pp = &g_bext_head;
-    while (*pp != NULL) {
-        if (*pp == target) {
-            *pp = target->next;
-            target->closed = 1;
-            pthread_mutex_unlock(&g_bext_mu);
-            if (target->so != NULL) { dlclose(target->so); }
-            free(target->path);
-            free(target->name);
-            free(target->version);
-            free(target->manifest);
-            free(target);
-            return 1;
-        }
-        pp = &(*pp)->next;
-    }
-    pthread_mutex_unlock(&g_bext_mu);
-    return 0;
-}
-
-static int bp_json_append_byte(uint8_t **buf, size_t *len, size_t *cap,
-    uint8_t c) {
-    if (*len + 1 > *cap) {
-        size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
-        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
-        if (nb == NULL) { return 0; }
-        *buf = nb;
-        *cap = ncap;
-    }
-    (*buf)[(*len)++] = c;
-    return 1;
-}
-
-static int bp_json_append_raw(uint8_t **buf, size_t *len, size_t *cap,
-    const char *s) {
-    while (*s != '\0') {
-        if (!bp_json_append_byte(buf, len, cap, (uint8_t)*s++)) { return 0; }
-    }
-    return 1;
-}
-
-static int bp_json_append_str(uint8_t **buf, size_t *len, size_t *cap,
-    const char *s) {
-    if (!bp_json_append_byte(buf, len, cap, '"')) { return 0; }
-    if (s != NULL) {
-        for (const unsigned char *p = (const unsigned char *)s; *p != 0; p++) {
-            unsigned char c = *p;
-            if (c == '"' || c == '\\') {
-                if (!bp_json_append_byte(buf, len, cap, '\\')) { return 0; }
-                if (!bp_json_append_byte(buf, len, cap, c)) { return 0; }
-            } else if (c == '\n') {
-                if (!bp_json_append_raw(buf, len, cap, "\\n")) { return 0; }
-            } else if (c == '\r') {
-                if (!bp_json_append_raw(buf, len, cap, "\\r")) { return 0; }
-            } else if (c == '\t') {
-                if (!bp_json_append_raw(buf, len, cap, "\\t")) { return 0; }
-            } else if (c < 0x20) {
-                char esc[8];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                if (!bp_json_append_raw(buf, len, cap, esc)) { return 0; }
-            } else {
-                if (!bp_json_append_byte(buf, len, cap, c)) { return 0; }
-            }
-        }
-    }
-    return bp_json_append_byte(buf, len, cap, '"');
-}
-
-uint64_t bp_bext_loaded_json(uint8_t *small_out, size_t small_cap,
-    uint64_t *big_out_id) {
-    if (big_out_id != NULL) { *big_out_id = 0; }
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    size_t cap = 0;
-    if (!bp_json_append_byte(&buf, &len, &cap, '[')) { return 0; }
-
-    pthread_mutex_lock(&g_bext_mu);
-    int first = 1;
-    for (bp_bext_handle *cur = g_bext_head; cur != NULL; cur = cur->next) {
-        if (cur->closed) { continue; }
-        if (!first) {
-            if (!bp_json_append_byte(&buf, &len, &cap, ',')) { break; }
-        }
-        first = 0;
-        if (!bp_json_append_raw(&buf, &len, &cap, "{\"name\":")) { break; }
-        if (!bp_json_append_str(&buf, &len, &cap,
-            cur->name != NULL ? cur->name : "")) { break; }
-        if (!bp_json_append_raw(&buf, &len, &cap, ",\"version\":")) { break; }
-        if (!bp_json_append_str(&buf, &len, &cap,
-            cur->version != NULL ? cur->version : "")) { break; }
-        if (!bp_json_append_raw(&buf, &len, &cap, ",\"path\":")) { break; }
-        if (!bp_json_append_str(&buf, &len, &cap,
-            cur->path != NULL ? cur->path : "")) { break; }
-        if (!bp_json_append_byte(&buf, &len, &cap, '}')) { break; }
-    }
-    pthread_mutex_unlock(&g_bext_mu);
-
-    if (!bp_json_append_byte(&buf, &len, &cap, ']')) {
-        free(buf);
-        return 0;
-    }
-
-    if (len <= small_cap && small_out != NULL) {
-        memcpy(small_out, buf, len);
-        free(buf);
-        return (uint64_t)len;
-    }
-    uint64_t bid = bp_bext_buf_wrap(buf, len);
-    if (bid == 0) { return 0; }
-    if (big_out_id != NULL) { *big_out_id = bid; }
-    return (uint64_t)len;
 }

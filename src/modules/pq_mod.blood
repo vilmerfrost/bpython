@@ -1,0 +1,2196 @@
+/// Pure-Blood `psycopg.pq` PostgreSQL Wire-v3 Protocol Seam (Phase 5 Wave 3 Lane L12).
+///
+/// Implements PostgreSQL Frontend/Backend Protocol v3.0 directly over
+/// `std.sys.Net` and `std.sys.Dns`:
+///   - `StartupMessage` (196608), `AuthenticationOk` / `CleartextPassword` / `MD5Password`
+///   - Simple Query (`Q`) & Extended Query (`P` Parse / `B` Bind / `D` Describe / `E` Execute / `S` Sync)
+///   - `RowDescription`, `DataRow`, `CommandComplete`, `ReadyForQuery`, `ErrorResponse` (SQLSTATE), `Terminate`
+///   - Transaction status (`IDLE`, `ACTIVE`, `INTRANS`, `INERROR`, `UNKNOWN`)
+///   - Connection parameter parsing (`key=value` conninfo & `postgresql://` URIs)
+///   - Parameter escaping (`escape_literal`, `escape_identifier`, `escape_string`)
+///   - Explicit refusal of unsupported options (e.g. `sslmode=require`/`verify-ca`/`verify-full`)
+///   - Clean Python-callable `PGconn`, `PGresult`, `ExecStatus`, `TransactionStatus` bindings
+namespace bpython
+
+// ---- libpq / psycopg.pq status constants -------------------------------
+
+pub const PQ_EXEC_EMPTY_QUERY: i64 = 0
+pub const PQ_EXEC_COMMAND_OK: i64 = 1
+pub const PQ_EXEC_TUPLES_OK: i64 = 2
+pub const PQ_EXEC_COPY_OUT: i64 = 3
+pub const PQ_EXEC_COPY_IN: i64 = 4
+pub const PQ_EXEC_BAD_RESPONSE: i64 = 5
+pub const PQ_EXEC_NONFATAL_ERROR: i64 = 6
+pub const PQ_EXEC_FATAL_ERROR: i64 = 7
+pub const PQ_EXEC_COPY_BOTH: i64 = 8
+pub const PQ_EXEC_SINGLE_TUPLE: i64 = 9
+pub const PQ_EXEC_PIPELINE_SYNC: i64 = 10
+pub const PQ_EXEC_PIPELINE_ABORTED: i64 = 11
+
+pub const PQ_TX_IDLE: i64 = 0
+pub const PQ_TX_ACTIVE: i64 = 1
+pub const PQ_TX_INTRANS: i64 = 2
+pub const PQ_TX_INERROR: i64 = 3
+pub const PQ_TX_UNKNOWN: i64 = 4
+
+pub const PQ_CONN_OK: i64 = 0
+pub const PQ_CONN_BAD: i64 = 1
+
+pub const PQ_FMT_TEXT: u16 = 0
+pub const PQ_FMT_BINARY: u16 = 1
+
+pub const PQ_PROTOCOL_V3: u32 = 196608u32
+pub const PQ_MAX_FRAME_LEN: u64 = 64 * 1024 * 1024
+
+// ---- Wire & Connection Types -------------------------------------------
+
+@derive(Copy, std.Eq)
+pub enum PgErrKind {
+    Unsupported,
+    Invalid,
+    Operational,
+    Protocol,
+}
+
+pub struct PgWireError {
+    pub kind: PgErrKind
+    pub sqlstate: str
+    pub message: str
+}
+
+pub struct PgConnParams {
+    pub host: str
+    pub port: u16
+    pub dbname: str
+    pub user: str
+    pub password: str
+    pub connect_timeout: i64
+    pub sslmode: str
+    pub application_name: str
+    pub options: str
+    pub client_encoding: str
+}
+
+pub struct PgFieldDesc {
+    pub name: str
+    pub table_oid: u32
+    pub col_attr: i16
+    pub type_oid: u32
+    pub type_size: i16
+    pub type_mod: i32
+    pub format: u16
+}
+
+pub struct PgErrorFields {
+    pub severity: str
+    pub severity_nonlocalized: str
+    pub sqlstate: str
+    pub message: str
+    pub detail: str
+    pub hint: str
+    pub constraint_name: str
+    pub table_name: str
+    pub column_name: str
+    pub schema_name: str
+    pub datatype_name: str
+}
+
+@derive(Copy)
+pub enum PgAuthMsg {
+    Ok,
+    Cleartext,
+    Md5([u8; 4]),
+    Unsupported(u32),
+}
+
+pub enum PgBackendMsg {
+    Auth(PgAuthMsg),
+    ParamStatus { name: str, value: str },
+    BackendKeyData { pid: u32, secret: u32 },
+    ReadyForQuery(u8),
+    RowDescription(Vec<PgFieldDesc>),
+    DataRow(Vec<Option<Vec<u8>>>),
+    CommandComplete(str),
+    EmptyQueryResponse,
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    NoData,
+    NoticeResponse(PgErrorFields),
+    ErrorResponse(PgErrorFields),
+    Unknown(u8),
+}
+
+pub struct PqResult {
+    pub status: i64
+    pub fields: Vec<PgFieldDesc>
+    pub rows: Vec<Vec<Option<Vec<u8>>>>
+    pub command_status: str
+    pub error: Option<PgErrorFields>
+}
+
+pub linear struct PqConn {
+    pub fd: Option<std.os.Fd>
+    pub rx_buf: std.bytes.Bytes
+    pub status: i64
+    pub tx_status: i64
+    pub backend_pid: u32
+    pub backend_secret: u32
+    pub params: PgConnParams
+    pub server_params: Map<str, str>
+    pub error_message: str
+    pub closed: bool
+}
+
+fn pq_err(kind: PgErrKind, sqlstate: str, msg: str) -> PgWireError {
+    PgWireError { kind, sqlstate: sqlstate.clone(), message: msg.clone() }
+}
+
+pub fn pq_default_params() -> PgConnParams {
+    PgConnParams {
+        host: "127.0.0.1",
+        port: 5432,
+        dbname: "postgres",
+        user: "postgres",
+        password: "",
+        connect_timeout: 0,
+        sslmode: "",
+        application_name: "",
+        options: "",
+        client_encoding: "UTF8",
+    }
+}
+
+pub fn pq_tx_status_from_wire(b: u8) -> i64 {
+    if b == 'I' { return PQ_TX_IDLE }
+    if b == 'T' { return PQ_TX_INTRANS }
+    if b == 'E' { return PQ_TX_INERROR }
+    PQ_TX_UNKNOWN
+}
+
+// ---- Pure-Blood RFC 1321 MD5 (for PostgreSQL MD5Password auth) ---------
+
+const PQ_MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+    0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+    0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+    0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+
+const PQ_MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+@overflow(wrap)
+fn pq_md5_rotl(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@overflow(wrap)
+pub fn pq_md5_digest(msg: [u8]) -> [u8; 16] {
+    let orig_len = msg.len()
+    let padded = std.bytes.Bytes.with_capacity(orig_len + 72)
+    padded.push_bytes(msg)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64) != 56 { padded.push_byte(0u8) }
+    let bit_len: u64 = orig_len * 8
+    for i in 0..8u64 {
+        padded.push_byte(((bit_len >> (i * 8)) & 0xFFu64).to_u8())
+    }
+    let bs = padded.view_of()
+
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let off: u64 = 0
+    while off < bs.len() {
+        let m: [u32; 16] = [0u32; 16]
+        for j in 0..16u64 {
+            let p = off + j * 4
+            m[j] = bs[p].to_u32()
+                | (bs[p + 1].to_u32() << 8)
+                | (bs[p + 2].to_u32() << 16)
+                | (bs[p + 3].to_u32() << 24)
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        for i in 0..64u64 {
+            let f: u32 = 0
+            let g: u64 = 0
+            if i < 16 {
+                f = (b & c) | ((~b) & d)
+                g = i
+            } else if i < 32 {
+                f = (d & b) | ((~d) & c)
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
+            } else {
+                f = c ^ (b | (~d))
+                g = (7 * i) % 16
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + pq_md5_rotl(a + f + PQ_MD5_K[i] + m[g], PQ_MD5_S[i])
+            a = tmp
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        off += 64
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [a0, b0, c0, d0]
+    for wi in 0..4u64 {
+        let w = words[wi]
+        out[wi * 4] = (w & 0xFFu32).to_u8()
+        out[wi * 4 + 1] = ((w >> 8) & 0xFFu32).to_u8()
+        out[wi * 4 + 2] = ((w >> 16) & 0xFFu32).to_u8()
+        out[wi * 4 + 3] = ((w >> 24) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+fn pq_hex_lower(bs: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2)
+    for b in bs {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes PostgreSQL's `md5<hex>` authentication response for a 4-byte salt.
+pub fn pq_md5_password(user: str, password: str, salt: [u8]) -> str {
+    let inner = std.bytes.Bytes.with_capacity(password.len() + user.len())
+    inner.push_str(password)
+    inner.push_str(user)
+    let inner_dig = pq_md5_digest(inner.view_of())
+    let inner_hex = pq_hex_lower(inner_dig)
+
+    let outer = std.bytes.Bytes.with_capacity(inner_hex.len() + salt.len())
+    outer.push_str(inner_hex)
+    outer.push_bytes(salt)
+    let outer_dig = pq_md5_digest(outer.view_of())
+    "md5${pq_hex_lower(outer_dig)}"
+}
+
+// ---- Connection Parameter Parsing (conninfo & postgresql:// URI) -------
+
+fn pq_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+fn pq_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '%' && i + 2 < n {
+            let hi = pq_hex_nibble(s.byte(i + 1))
+            let lo = pq_hex_nibble(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn pq_apply_param(mut p: PgConnParams, key: str, val: str)
+    -> Result<(), PgWireError> {
+    if key == "host" || key == "hostaddr" {
+        if val.len() > 0 { p.host = val.clone() }
+        return .Ok(())
+    }
+    if key == "port" {
+        let pnum = std.num.parse_u64(val) catch {
+            std.Malformed { .. } =>
+                return .Err(pq_err(PgErrKind.Invalid, "08001",
+                    "invalid integer value '$val' for connection option 'port'"))
+            std.Overflow { .. } =>
+                return .Err(pq_err(PgErrKind.Invalid, "08001",
+                    "port '$val' out of range"))
+        }
+        if pnum == 0 || pnum > 65535 {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "port '$val' out of range (1..65535)"))
+        }
+        p.port = pnum.to_u16()
+        return .Ok(())
+    }
+    if key == "dbname" {
+        if val.len() > 0 { p.dbname = val.clone() }
+        return .Ok(())
+    }
+    if key == "user" {
+        if val.len() > 0 { p.user = val.clone() }
+        return .Ok(())
+    }
+    if key == "password" {
+        p.password = val.clone()
+        return .Ok(())
+    }
+    if key == "connect_timeout" {
+        let secs = std.num.parse_i64(val) catch {
+            std.Malformed { .. } =>
+                return .Err(pq_err(PgErrKind.Invalid, "08001",
+                    "invalid integer value '$val' for 'connect_timeout'"))
+            std.Overflow { .. } =>
+                return .Err(pq_err(PgErrKind.Invalid, "08001",
+                    "connect_timeout '$val' out of range"))
+        }
+        if secs < 0 {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "connect_timeout must be non-negative (got $secs)"))
+        }
+        p.connect_timeout = secs
+        return .Ok(())
+    }
+    if key == "sslmode" {
+        if val == "require" || val == "verify-ca" || val == "verify-full" {
+            return .Err(pq_err(PgErrKind.Unsupported, "0A000",
+                "sslmode=$val requires TLS/SSL, which is not supported by pure-Blood psycopg.pq seam"))
+        }
+        if val != "" && val != "disable" && val != "allow" && val != "prefer" {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "invalid sslmode value: '$val'"))
+        }
+        p.sslmode = val.clone()
+        return .Ok(())
+    }
+    if key == "sslcert" || key == "sslkey" || key == "sslrootcert"
+        || key == "sslcrl" || key == "sslpassword" || key == "sslnegotiation"
+        || key == "krbsrvname" || key == "service" {
+        return .Err(pq_err(PgErrKind.Unsupported, "0A000",
+            "connection option '$key' is not supported by pure-Blood psycopg.pq seam"))
+    }
+    if key == "gssencmode" || key == "channel_binding" {
+        if val == "require" {
+            return .Err(pq_err(PgErrKind.Unsupported, "0A000",
+                "$key=require is not supported by pure-Blood psycopg.pq seam"))
+        }
+        if val != "" && val != "disable" && val != "prefer" {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "invalid $key value: '$val'"))
+        }
+        return .Ok(())
+    }
+    if key == "application_name" {
+        p.application_name = val.clone()
+        return .Ok(())
+    }
+    if key == "options" {
+        p.options = val.clone()
+        return .Ok(())
+    }
+    if key == "client_encoding" {
+        p.client_encoding = val.clone()
+        return .Ok(())
+    }
+    .Err(pq_err(PgErrKind.Invalid, "08001",
+        "invalid connection option '$key'"))
+}
+
+fn pq_split_conninfo(s: str) -> Result<Vec<(str, str)>, PgWireError> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t'
+            || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= n { return .Ok(out) }
+        let eq = s.find_from("=", i) catch {
+            std.NotFound { .. } =>
+                return .Err(pq_err(PgErrKind.Invalid, "08001",
+                    "missing '=' after '${s[i..n]}' in connection info string"))
+        }
+        let key = s[i..eq].trim()
+        if key.len() == 0 {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "empty option name in connection info string"))
+        }
+        i = eq + 1
+        while i < n && s.byte(i) == ' ' { i += 1 }
+        let quoted = i < n && s.byte(i) == '\''
+        if quoted { i += 1 }
+        let buf = std.bytes.Bytes.new()
+        let closed = !quoted
+        while i < n {
+            let c = s.byte(i)
+            if c == '\\' && i + 1 < n {
+                buf.push_byte(s.byte(i + 1))
+                i += 2
+                continue
+            }
+            if quoted && c == '\'' {
+                closed = true
+                i += 1
+                break
+            }
+            if !quoted && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                break
+            }
+            buf.push_byte(c)
+            i += 1
+        }
+        if !closed {
+            return .Err(pq_err(PgErrKind.Invalid, "08001",
+                "unterminated quoted string in connection info string"))
+        }
+        out.push((key, std.text.from_utf8_lossy(buf.view_of())))
+    }
+}
+
+fn pq_parse_uri(trimmed: str) -> Result<PgConnParams, PgWireError> {
+    let p = pq_default_params()
+    let scheme_len: u64 = if trimmed.starts_with("postgresql://") { 13 }
+        else { 11 }
+    let rest = "${trimmed[scheme_len..]}"
+    let query = ""
+    let main_part = rest.clone()
+    if (try rest.find("?")) is .Ok(qpos) {
+        main_part = "${rest[0..qpos]}"
+        query = "${rest[(qpos + 1)..]}"
+    }
+    let authority = main_part.clone()
+    if (try main_part.find("/")) is .Ok(spos) {
+        authority = "${main_part[0..spos]}"
+        let db_raw = "${main_part[(spos + 1)..]}"
+        if db_raw.len() > 0 { p.dbname = pq_percent_decode(db_raw) }
+    }
+    let hostport = authority.clone()
+    if (try authority.find("@")) is .Ok(first_at) {
+        let last_at = first_at
+        let scan = first_at + 1
+        while scan < authority.len() {
+            if authority.byte(scan) == '@' { last_at = scan }
+            scan += 1
+        }
+        let userinfo = "${authority[0..last_at]}"
+        hostport = "${authority[(last_at + 1)..]}"
+        if (try userinfo.find(":")) is .Ok(cpos) {
+            let u = pq_percent_decode("${userinfo[0..cpos]}")
+            if u.len() > 0 { p.user = u }
+            p.password = pq_percent_decode("${userinfo[(cpos + 1)..]}")
+        } else if userinfo.len() > 0 {
+            p.user = pq_percent_decode(userinfo)
+        }
+    }
+    if hostport.len() > 0 {
+        if hostport.starts_with("[") {
+            let rb = hostport.find("]") catch {
+                std.NotFound { .. } =>
+                    return .Err(pq_err(PgErrKind.Invalid, "08001",
+                        "unterminated IPv6 host in URI"))
+            }
+            p.host = "${hostport[1..rb]}"
+            if rb + 1 < hostport.len() {
+                if hostport.byte(rb + 1) != ':' {
+                    return .Err(pq_err(PgErrKind.Invalid, "08001",
+                        "malformed hostport in URI"))
+                }
+                pq_apply_param(mut p, "port", "${hostport[(rb + 2)..]}")?
+            }
+        } else if (try hostport.find(":")) is .Ok(cpos) {
+            let h = "${hostport[0..cpos]}"
+            if h.len() > 0 { p.host = h }
+            let pstr = "${hostport[(cpos + 1)..]}"
+            if pstr.len() > 0 { pq_apply_param(mut p, "port", pstr)? }
+        } else {
+            p.host = hostport
+        }
+    }
+    if query.len() > 0 {
+        for kv in query.split("&") {
+            if kv.len() == 0 { continue }
+            let eq = kv.find("=") catch {
+                std.NotFound { .. } =>
+                    return .Err(pq_err(PgErrKind.Invalid, "08001",
+                        "missing '=' in URI query parameter '$kv'"))
+            }
+            let k = kv[0..eq].trim()
+            let v = pq_percent_decode(kv[(eq + 1)..].trim())
+            pq_apply_param(mut p, k, v)?
+        }
+    }
+    if p.host == "localhost" { p.host = "127.0.0.1" }
+    .Ok(p)
+}
+
+/// Parses a PostgreSQL `key=value` conninfo string or `postgresql://` URI.
+pub fn pq_parse_conninfo(raw: str) -> Result<PgConnParams, PgWireError> {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("postgresql://") || trimmed.starts_with("postgres://") {
+        return pq_parse_uri(trimmed)
+    }
+    let p = pq_default_params()
+    if trimmed.len() == 0 { return .Ok(p) }
+    let pairs = pq_split_conninfo(trimmed)?
+    for (k, v) in pairs {
+        pq_apply_param(mut p, k, v)?
+    }
+    if p.host == "localhost" { p.host = "127.0.0.1" }
+    .Ok(p)
+}
+
+// ---- Parameter Escaping (libpq compatible) -----------------------------
+
+/// Escapes a SQL string literal (`'...'` or `E'...'`), rejecting NUL bytes.
+pub fn pq_escape_literal(raw: [u8]) -> Result<Vec<u8>, str> {
+    let has_bs = false
+    for b in raw {
+        if b == 0u8 { return .Err("NUL byte not allowed in SQL literal") }
+        if b == '\\' { has_bs = true }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    if has_bs { out.push_byte('E') }
+    out.push_byte('\'')
+    for b in raw {
+        if b == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else if has_bs && b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Escapes a SQL identifier (`"..."`), doubling internal `"` and rejecting NUL.
+pub fn pq_escape_identifier(raw: [u8]) -> Result<Vec<u8>, str> {
+    for b in raw {
+        if b == 0u8 { return .Err("NUL byte not allowed in SQL identifier") }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    out.push_byte('"')
+    for b in raw {
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Escapes string contents for embedding inside `'...'` (standard_conforming_strings).
+pub fn pq_escape_string(raw: [u8]) -> Result<Vec<u8>, str> {
+    for b in raw {
+        if b == 0u8 { return .Err("NUL byte not allowed in SQL string") }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    for b in raw {
+        if b == '\'' {
+            out.push_byte('\'')
+            out.push_byte('\'')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---- Wire-v3 Frontend Message Encoders ---------------------------------
+
+fn pq_frame_tagged(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5 + body.len())
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading type byte).
+pub fn pq_encode_startup(params: [(str, str)]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_u32_be(PQ_PROTOCOL_V3)
+    for (k, v) in params {
+        body.push_str(k)
+        body.push_byte(0u8)
+        body.push_str(v)
+        body.push_byte(0u8)
+    }
+    body.push_byte(0u8)
+    let frame = std.bytes.Bytes.with_capacity(4 + body.len())
+    frame.push_u32_be((body.len() + 4).to_u32())
+    frame.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+/// Encodes a `PasswordMessage` (`'p'`).
+pub fn pq_encode_password(pw: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(pw.len() + 1)
+    body.push_str(pw)
+    body.push_byte(0u8)
+    pq_frame_tagged('p', body.view_of())
+}
+
+/// Encodes a Simple Query message (`'Q'`).
+pub fn pq_encode_query(sql: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    body.push_str(sql)
+    body.push_byte(0u8)
+    pq_frame_tagged('Q', body.view_of())
+}
+
+/// Encodes an Extended Query `Parse` message (`'P'`).
+pub fn pq_encode_parse(stmt_name: str, sql: str, param_oids: [u32])
+    -> Result<Vec<u8>, str> {
+    if param_oids.len() > 65535 {
+        return .Err("too many parameter types for Parse (max 65535)")
+    }
+    let body = std.bytes.Bytes.with_capacity(stmt_name.len() + sql.len() + 16)
+    body.push_str(stmt_name)
+    body.push_byte(0u8)
+    body.push_str(sql)
+    body.push_byte(0u8)
+    body.push_u16_be(param_oids.len().to_u16())
+    for oid in param_oids { body.push_u32_be(oid) }
+    .Ok(pq_frame_tagged('P', body.view_of()))
+}
+
+/// Encodes an Extended Query `Bind` message (`'B'`).
+pub fn pq_encode_bind(portal: str, stmt_name: str, param_formats: [u16],
+    params: [Option<Vec<u8>>], result_formats: [u16]) -> Result<Vec<u8>, str> {
+    if param_formats.len() > 65535 || params.len() > 65535
+        || result_formats.len() > 65535 {
+        return .Err("too many parameters or formats for Bind (max 65535)")
+    }
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_str(portal)
+    body.push_byte(0u8)
+    body.push_str(stmt_name)
+    body.push_byte(0u8)
+    body.push_u16_be(param_formats.len().to_u16())
+    for f in param_formats { body.push_u16_be(f) }
+    body.push_u16_be(params.len().to_u16())
+    for p in params {
+        match p {
+            .None => body.push_u32_be(0xFFFF_FFFFu32),
+            .Some(bs) => {
+                if bs.len() > 0x7FFF_FFFFu64 {
+                    return .Err("bound parameter exceeds 2 GiB wire limit")
+                }
+                body.push_u32_be(bs.len().to_u32())
+                body.push_bytes(bs.view_of())
+            }
+        }
+    }
+    body.push_u16_be(result_formats.len().to_u16())
+    for rf in result_formats { body.push_u16_be(rf) }
+    .Ok(pq_frame_tagged('B', body.view_of()))
+}
+
+/// Encodes `Describe` (`'D'`, `kind` is `'S'` for statement or `'P'` for portal).
+pub fn pq_encode_describe(kind: u8, name: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(name.len() + 2)
+    body.push_byte(kind)
+    body.push_str(name)
+    body.push_byte(0u8)
+    pq_frame_tagged('D', body.view_of())
+}
+
+/// Encodes `Execute` (`'E'`, `max_rows == 0` means unlimited).
+pub fn pq_encode_execute(portal: str, max_rows: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(portal.len() + 5)
+    body.push_str(portal)
+    body.push_byte(0u8)
+    body.push_u32_be(max_rows)
+    pq_frame_tagged('E', body.view_of())
+}
+
+/// Encodes `Close` (`'C'`, `kind` is `'S'` or `'P'`).
+pub fn pq_encode_close(kind: u8, name: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(name.len() + 2)
+    body.push_byte(kind)
+    body.push_str(name)
+    body.push_byte(0u8)
+    pq_frame_tagged('C', body.view_of())
+}
+
+/// Encodes `Sync` (`'S'`).
+pub fn pq_encode_sync() -> Vec<u8> {
+    pq_frame_tagged('S', [])
+}
+
+/// Encodes `Terminate` (`'X'`).
+pub fn pq_encode_terminate() -> Vec<u8> {
+    pq_frame_tagged('X', [])
+}
+
+// ---- Wire-v3 Bounds-Safe Backend Decoders ------------------------------
+
+fn pq_rd_u16_be(bs: [u8], off: u64) -> Result<u16, str> {
+    if off > bs.len() || bs.len() - off < 2 {
+        return .Err("truncated u16 in wire-v3 message")
+    }
+    .Ok(((bs[off].to_u16()) << 8) | (bs[off + 1].to_u16()))
+}
+
+fn pq_rd_u32_be(bs: [u8], off: u64) -> Result<u32, str> {
+    if off > bs.len() || bs.len() - off < 4 {
+        return .Err("truncated u32 in wire-v3 message")
+    }
+    .Ok(((bs[off].to_u32()) << 24)
+        | ((bs[off + 1].to_u32()) << 16)
+        | ((bs[off + 2].to_u32()) << 8)
+        | (bs[off + 3].to_u32()))
+}
+
+fn pq_rd_cstr(bs: [u8], start: u64) -> Result<(str, u64), str> {
+    if start > bs.len() { return .Err("cstr offset past end of frame") }
+    let i = start
+    while i < bs.len() && bs[i] != 0u8 { i += 1 }
+    if i >= bs.len() {
+        return .Err("unterminated C-string in wire-v3 message")
+    }
+    .Ok((std.text.from_utf8_lossy(bs[start..i]), i + 1))
+}
+
+/// Decodes one complete backend wire-v3 frame from `buf`.
+/// Returns `(tag, payload, consumed_bytes)` or an explicit protocol error.
+pub fn pq_decode_frame(buf: [u8]) -> Result<(u8, Vec<u8>, u64), str> {
+    if buf.len() < 5 {
+        return .Err("truncated wire-v3 frame header")
+    }
+    let tag = buf[0]
+    let total_len = pq_rd_u32_be(buf, 1)?.to_u64()
+    if total_len < 4 {
+        return .Err("invalid wire-v3 frame length $total_len (< 4)")
+    }
+    if total_len > PQ_MAX_FRAME_LEN {
+        return .Err("wire-v3 frame length $total_len exceeds limit")
+    }
+    let need = total_len + 1
+    if buf.len() < need {
+        return .Err("truncated wire-v3 frame body")
+    }
+    let plen = total_len - 4
+    let payload = Vec.with_capacity<u8>(plen)
+    for i in 0..plen { payload.push(buf[5 + i]) }
+    .Ok((tag, payload, need))
+}
+
+/// Parses an `ErrorResponse` (`'E'`) or `NoticeResponse` (`'N'`) payload.
+pub fn pq_parse_error_response(payload: [u8]) -> Result<PgErrorFields, str> {
+    let ef = PgErrorFields {
+        severity: "",
+        severity_nonlocalized: "",
+        sqlstate: "",
+        message: "",
+        detail: "",
+        hint: "",
+        constraint_name: "",
+        table_name: "",
+        column_name: "",
+        schema_name: "",
+        datatype_name: "",
+    }
+    let i: u64 = 0
+    let saw_term = false
+    while i < payload.len() {
+        let code = payload[i]
+        i += 1
+        if code == 0u8 {
+            saw_term = true
+            break
+        }
+        let (val, next) = pq_rd_cstr(payload, i)?
+        i = next
+        if code == 'S' { ef.severity = val }
+        else if code == 'V' { ef.severity_nonlocalized = val }
+        else if code == 'C' { ef.sqlstate = val }
+        else if code == 'M' { ef.message = val }
+        else if code == 'D' { ef.detail = val }
+        else if code == 'H' { ef.hint = val }
+        else if code == 'n' { ef.constraint_name = val }
+        else if code == 't' { ef.table_name = val }
+        else if code == 'c' { ef.column_name = val }
+        else if code == 's' { ef.schema_name = val }
+        else if code == 'd' { ef.datatype_name = val }
+    }
+    if !saw_term {
+        return .Err("ErrorResponse missing NUL terminator")
+    }
+    .Ok(ef)
+}
+
+/// Parses a `RowDescription` (`'T'`) payload into typed field descriptors.
+pub fn pq_parse_row_description(payload: [u8])
+    -> Result<Vec<PgFieldDesc>, str> {
+    let nfields = pq_rd_u16_be(payload, 0)?.to_u64()
+    let pos: u64 = 2
+    let cols = Vec.with_capacity<PgFieldDesc>(nfields)
+    for _ in 0..nfields {
+        let (name, next) = pq_rd_cstr(payload, pos)?
+        pos = next
+        if pos > payload.len() || payload.len() - pos < 18 {
+            return .Err("truncated column metadata in RowDescription")
+        }
+        let table_oid = pq_rd_u32_be(payload, pos)?
+        let col_attr = pq_rd_u16_be(payload, pos + 4)?.to_i16()
+        let type_oid = pq_rd_u32_be(payload, pos + 6)?
+        let type_size = pq_rd_u16_be(payload, pos + 10)?.to_i16()
+        let type_mod = pq_rd_u32_be(payload, pos + 12)?.to_i32()
+        let format = pq_rd_u16_be(payload, pos + 16)?
+        pos += 18
+        cols.push(PgFieldDesc {
+            name, table_oid, col_attr, type_oid, type_size, type_mod, format,
+        })
+    }
+    .Ok(cols)
+}
+
+/// Parses a `DataRow` (`'D'`) payload into a vector of optional cell byte slices.
+pub fn pq_parse_data_row(payload: [u8])
+    -> Result<Vec<Option<Vec<u8>>>, str> {
+    let nfields = pq_rd_u16_be(payload, 0)?.to_u64()
+    let pos: u64 = 2
+    let row = Vec.with_capacity<Option<Vec<u8>>>(nfields)
+    for _ in 0..nfields {
+        let flen = pq_rd_u32_be(payload, pos)?.to_i32()
+        pos += 4
+        if flen == -1 {
+            row.push(.None)
+        } else if flen < -1 {
+            return .Err("invalid negative DataRow field length $flen")
+        } else {
+            let ulen = flen.to_u64()
+            if pos > payload.len() || payload.len() - pos < ulen {
+                return .Err("truncated DataRow field value")
+            }
+            let cell = Vec.with_capacity<u8>(ulen)
+            for k in 0..ulen { cell.push(payload[pos + k]) }
+            pos += ulen
+            row.push(.Some(cell))
+        }
+    }
+    .Ok(row)
+}
+
+/// Parses an `Authentication` (`'R'`) payload.
+pub fn pq_parse_auth(payload: [u8]) -> Result<PgAuthMsg, str> {
+    let code = pq_rd_u32_be(payload, 0)?
+    if code == 0 { return .Ok(PgAuthMsg.Ok) }
+    if code == 3 { return .Ok(PgAuthMsg.Cleartext) }
+    if code == 5 {
+        if payload.len() < 8 {
+            return .Err("truncated MD5Password salt")
+        }
+        let salt: [u8; 4] = [payload[4], payload[5], payload[6], payload[7]]
+        return .Ok(PgAuthMsg.Md5(salt))
+    }
+    .Ok(PgAuthMsg.Unsupported(code))
+}
+
+/// Decodes any backend wire-v3 message payload given its tag byte.
+pub fn pq_parse_backend_msg(tag: u8, payload: [u8])
+    -> Result<PgBackendMsg, str> {
+    if tag == 'R' { return .Ok(PgBackendMsg.Auth(pq_parse_auth(payload)?)) }
+    if tag == 'S' {
+        let (name, next) = pq_rd_cstr(payload, 0)?
+        let (value, _) = pq_rd_cstr(payload, next)?
+        return .Ok(PgBackendMsg.ParamStatus { name, value })
+    }
+    if tag == 'K' {
+        let pid = pq_rd_u32_be(payload, 0)?
+        let secret = pq_rd_u32_be(payload, 4)?
+        return .Ok(PgBackendMsg.BackendKeyData { pid, secret })
+    }
+    if tag == 'Z' {
+        if payload.len() < 1 {
+            return .Err("truncated ReadyForQuery status byte")
+        }
+        return .Ok(PgBackendMsg.ReadyForQuery(payload[0]))
+    }
+    if tag == 'T' {
+        return .Ok(PgBackendMsg.RowDescription(
+            pq_parse_row_description(payload)?))
+    }
+    if tag == 'D' {
+        return .Ok(PgBackendMsg.DataRow(pq_parse_data_row(payload)?))
+    }
+    if tag == 'C' {
+        let (ct, _) = pq_rd_cstr(payload, 0)?
+        return .Ok(PgBackendMsg.CommandComplete(ct))
+    }
+    if tag == 'I' { return .Ok(PgBackendMsg.EmptyQueryResponse) }
+    if tag == '1' { return .Ok(PgBackendMsg.ParseComplete) }
+    if tag == '2' { return .Ok(PgBackendMsg.BindComplete) }
+    if tag == '3' { return .Ok(PgBackendMsg.CloseComplete) }
+    if tag == 'n' { return .Ok(PgBackendMsg.NoData) }
+    if tag == 'N' {
+        return .Ok(PgBackendMsg.NoticeResponse(
+            pq_parse_error_response(payload)?))
+    }
+    if tag == 'E' {
+        return .Ok(PgBackendMsg.ErrorResponse(
+            pq_parse_error_response(payload)?))
+    }
+    .Ok(PgBackendMsg.Unknown(tag))
+}
+
+// ---- Socket I/O & Live PostgreSQL Client (`PqConn`) --------------------
+
+fn pq_recv_exact(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64)
+    -> Result<Vec<u8>, PgWireError> needs { Sys } {
+    while rx.len() < n {
+        let got = std.sys.Net.recv(fd, mut rx) catch {
+            e => return .Err(pq_err(PgErrKind.Operational, "08006",
+                "postgres socket read error: ${std.text.show(e)}"))
+        }
+        if got == 0 {
+            return .Err(pq_err(PgErrKind.Operational, "08006",
+                "unexpected EOF from postgres server"))
+        }
+    }
+    let slice = rx.view_of()[0..n]
+    let out = Vec.with_capacity<u8>(n)
+    for b in slice { out.push(b) }
+    rx.consume(n)
+    .Ok(out)
+}
+
+fn pq_read_msg(fd: std.os.Fd, mut rx: std.bytes.Bytes)
+    -> Result<PgBackendMsg, PgWireError> needs { Sys } {
+    let hdr = pq_recv_exact(fd, mut rx, 5)?
+    let total_len = match pq_rd_u32_be(hdr.view_of(), 1) {
+        .Ok(n) => n.to_u64(),
+        .Err(m) => return .Err(pq_err(PgErrKind.Protocol, "08P01", m)),
+    }
+    if total_len < 4 || total_len > PQ_MAX_FRAME_LEN {
+        return .Err(pq_err(PgErrKind.Protocol, "08P01",
+            "invalid backend frame length $total_len"))
+    }
+    let plen = total_len - 4
+    let frame = std.bytes.Bytes.with_capacity(5 + plen)
+    frame.push_bytes(hdr.view_of())
+    if plen > 0 {
+        let rest = pq_recv_exact(fd, mut rx, plen)?
+        frame.push_bytes(rest.view_of())
+    }
+    let (tag, payload, _) = match pq_decode_frame(frame.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(pq_err(PgErrKind.Protocol, "08P01", e)),
+    }
+    match pq_parse_backend_msg(tag, payload.view_of()) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(pq_err(PgErrKind.Protocol, "08P01", e)),
+    }
+}
+
+fn pq_send_all(fd: std.os.Fd, frame: [u8]) -> Result<(), PgWireError>
+    needs { Sys } {
+    std.sys.Net.send(fd, frame) catch {
+        e => return .Err(pq_err(PgErrKind.Operational, "08006",
+            "postgres socket write error: ${std.text.show(e)}"))
+    }
+    .Ok(())
+}
+
+fn pq_resolve_addr(host: str, port: u16)
+    -> Result<std.sys.SocketAddr, PgWireError> needs { Sys } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
+        return .Ok(addr)
+    }
+    let ips = std.sys.Dns.resolve(host) catch {
+        e => return .Err(pq_err(PgErrKind.Operational, "08001",
+            "cannot resolve postgres host '$host': ${std.text.show(e)}"))
+    }
+    for ip in ips {
+        if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(addr) {
+            return .Ok(addr)
+        }
+    }
+    .Err(pq_err(PgErrKind.Operational, "08001",
+        "no usable IP address resolved for postgres host '$host'"))
+}
+
+fn pq_build_startup_pairs(p: PgConnParams) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = [
+        ("user", p.user.clone()),
+        ("database", p.dbname.clone()),
+        ("client_encoding", p.client_encoding.clone()),
+    ]
+    if p.application_name.len() > 0 {
+        pairs.push(("application_name", p.application_name.clone()))
+    }
+    if p.options.len() > 0 {
+        pairs.push(("options", p.options.clone()))
+    }
+    pairs
+}
+
+/// Connects to a PostgreSQL wire-v3 server and completes startup/auth.
+pub fn pq_connect(conninfo: str) -> Result<PqConn, PgWireError> needs { Sys } {
+    let params = pq_parse_conninfo(conninfo)?
+    let addr = pq_resolve_addr(params.host, params.port)?
+    let timeout: Option<std.os.Timespec> = if params.connect_timeout > 0 {
+        .Some(std.os.Timespec { sec: params.connect_timeout, nsec: 0 })
+    } else { .None }
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        e => return .Err(pq_err(PgErrKind.Operational, "08001",
+            "cannot connect to postgres at ${params.host}:${params.port}: ${std.text.show(e)}"))
+    }
+
+    let startup = pq_encode_startup(pq_build_startup_pairs(params).view_of())
+    if pq_send_all(fd, startup.view_of()) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e)
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let tx_status = PQ_TX_UNKNOWN
+    let backend_pid: u32 = 0
+    let backend_secret: u32 = 0
+    let server_params = Map.new<str, str>()
+
+    loop {
+        let msg = match pq_read_msg(fd, mut rx) {
+            .Ok(m) => m,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+        }
+        match msg {
+            PgBackendMsg.Auth(auth) => {
+                match auth {
+                    PgAuthMsg.Ok => {}
+                    PgAuthMsg.Cleartext => {
+                        let pw = pq_encode_password(params.password)
+                        if pq_send_all(fd, pw.view_of()) is .Err(e) {
+                            std.sys.Net.close_quiet(move fd)
+                            return .Err(e)
+                        }
+                    }
+                    PgAuthMsg.Md5(salt) => {
+                        let hash = pq_md5_password(params.user,
+                            params.password, salt)
+                        let pw = pq_encode_password(hash)
+                        if pq_send_all(fd, pw.view_of()) is .Err(e) {
+                            std.sys.Net.close_quiet(move fd)
+                            return .Err(e)
+                        }
+                    }
+                    PgAuthMsg.Unsupported(code) => {
+                        std.sys.Net.close_quiet(move fd)
+                        return .Err(pq_err(PgErrKind.Unsupported, "0A000",
+                            "unsupported PostgreSQL authentication method $code"))
+                    }
+                }
+            }
+            PgBackendMsg.ParamStatus { name, value } => {
+                server_params.insert(name, value)
+            }
+            PgBackendMsg.BackendKeyData { pid, secret } => {
+                backend_pid = pid
+                backend_secret = secret
+            }
+            PgBackendMsg.ReadyForQuery(st_byte) => {
+                tx_status = pq_tx_status_from_wire(st_byte)
+                break
+            }
+            PgBackendMsg.ErrorResponse(ef) => {
+                std.sys.Net.close_quiet(move fd)
+                let st_code = if ef.sqlstate.len() > 0 { ef.sqlstate }
+                    else { "08001" }
+                return .Err(pq_err(PgErrKind.Operational, st_code,
+                    ef.message))
+            }
+            _ => {}
+        }
+    }
+
+    .Ok(PqConn {
+        fd: .Some(move fd),
+        rx_buf: rx,
+        status: PQ_CONN_OK,
+        tx_status,
+        backend_pid,
+        backend_secret,
+        params,
+        server_params,
+        error_message: "",
+        closed: false,
+    })
+}
+
+/// Sends `Terminate` (`'X'`) and closes the connection socket cleanly.
+pub fn pq_conn_finish(mut c: PqConn) needs { Sys } {
+    if !c.closed {
+        let old = std.mem.replace(mut c.fd, .None)
+        if move old is .Some(f) {
+            let term = pq_encode_terminate()
+            let _ = pq_send_all(f, term.view_of())
+            if (try std.sys.Net.shutdown_write(f)) is .Err(_) {
+                // Peer may have already closed the socket.
+            }
+            std.sys.Net.close_quiet(move f)
+        }
+        c.closed = true
+        c.status = PQ_CONN_BAD
+        c.tx_status = PQ_TX_UNKNOWN
+    }
+}
+
+/// Consumes a `PqConn`, terminating and closing any live socket.
+pub fn pq_conn_close(move c: PqConn) needs { Sys } {
+    let PqConn {
+        fd, rx_buf: _, status: _, tx_status: _, backend_pid: _,
+        backend_secret: _, params: _, server_params: _, error_message: _,
+        closed,
+    } = move c
+    if move fd is .Some(f) {
+        if !closed {
+            let term = pq_encode_terminate()
+            let _ = pq_send_all(f, term.view_of())
+            if (try std.sys.Net.shutdown_write(f)) is .Err(_) {
+                // Peer may have already closed the socket.
+            }
+        }
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+fn pq_collect_result(mut c: PqConn) -> Result<PqResult, PgWireError>
+    needs { Sys } {
+    let fields: Vec<PgFieldDesc> = []
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let cmd_status = ""
+    let has_rows_desc = false
+    let is_empty_query = false
+    let first_err: Option<PgErrorFields> = .None
+
+    loop {
+        let msg = match c.fd {
+            .Some(f) => match pq_read_msg(f, mut c.rx_buf) {
+                .Ok(m) => m,
+                .Err(e) => {
+                    c.error_message = e.message.clone()
+                    pq_conn_finish(mut c)
+                    return .Err(e)
+                }
+            }
+            .None => return .Err(pq_err(PgErrKind.Operational, "08003",
+                "connection is closed")),
+        }
+        match msg {
+            PgBackendMsg.RowDescription(cols) => {
+                fields = cols
+                has_rows_desc = true
+            }
+            PgBackendMsg.DataRow(row) => {
+                rows.push(row)
+            }
+            PgBackendMsg.CommandComplete(tag) => {
+                cmd_status = tag
+            }
+            PgBackendMsg.EmptyQueryResponse => {
+                is_empty_query = true
+            }
+            PgBackendMsg.ErrorResponse(ef) => {
+                c.error_message = ef.message.clone()
+                if first_err is .None { first_err = .Some(ef) }
+            }
+            PgBackendMsg.ParamStatus { name, value } => {
+                c.server_params.insert(name, value)
+            }
+            PgBackendMsg.ReadyForQuery(st_byte) => {
+                c.tx_status = pq_tx_status_from_wire(st_byte)
+                break
+            }
+            _ => {}
+        }
+    }
+
+    if first_err is .Some(ef) {
+        return .Ok(PqResult {
+            status: PQ_EXEC_FATAL_ERROR,
+            fields: [],
+            rows: [],
+            command_status: "",
+            error: .Some(ef),
+        })
+    }
+    let st_code = if is_empty_query {
+        PQ_EXEC_EMPTY_QUERY
+    } else if has_rows_desc {
+        PQ_EXEC_TUPLES_OK
+    } else {
+        PQ_EXEC_COMMAND_OK
+    }
+    .Ok(PqResult {
+        status: st_code,
+        fields,
+        rows,
+        command_status: cmd_status,
+        error: .None,
+    })
+}
+
+/// Executes a SQL command via the Simple Query protocol (`'Q'`).
+pub fn pq_conn_exec(mut c: PqConn, sql: str) -> Result<PqResult, PgWireError>
+    needs { Sys } {
+    if c.closed {
+        return .Err(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed"))
+    }
+    let frame = pq_encode_query(sql)
+    let send_err: Option<PgWireError> = match c.fd {
+        .Some(f) => match pq_send_all(f, frame.view_of()) {
+            .Ok(()) => .None,
+            .Err(e) => .Some(e),
+        }
+        .None => .Some(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed")),
+    }
+    if send_err is .Some(e) {
+        c.error_message = e.message.clone()
+        pq_conn_finish(mut c)
+        return .Err(e)
+    }
+    pq_collect_result(mut c)
+}
+
+/// Executes a parameterized SQL command via Extended Query (`P`/`B`/`D`/`E`/`S`).
+pub fn pq_conn_exec_params(mut c: PqConn, sql: str, param_types: [u32],
+    param_values: [Option<Vec<u8>>], param_formats: [u16],
+    result_format: u16) -> Result<PqResult, PgWireError> needs { Sys } {
+    if c.closed {
+        return .Err(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed"))
+    }
+    let p_frame = match pq_encode_parse("", sql, param_types) {
+        .Ok(f) => f,
+        .Err(m) => return .Err(pq_err(PgErrKind.Invalid, "54023", m)),
+    }
+    let res_fmts: Vec<u16> = if result_format == PQ_FMT_BINARY {
+        [PQ_FMT_BINARY]
+    } else { [] }
+    let b_frame = match pq_encode_bind("", "", param_formats, param_values,
+        res_fmts.view_of()) {
+        .Ok(f) => f,
+        .Err(m) => return .Err(pq_err(PgErrKind.Invalid, "54023", m)),
+    }
+    let d_frame = pq_encode_describe('P', "")
+    let e_frame = pq_encode_execute("", 0u32)
+    let s_frame = pq_encode_sync()
+
+    let batch = std.bytes.Bytes.with_capacity(
+        p_frame.len() + b_frame.len() + d_frame.len() + e_frame.len()
+        + s_frame.len())
+    batch.push_bytes(p_frame.view_of())
+    batch.push_bytes(b_frame.view_of())
+    batch.push_bytes(d_frame.view_of())
+    batch.push_bytes(e_frame.view_of())
+    batch.push_bytes(s_frame.view_of())
+
+    let send_err: Option<PgWireError> = match c.fd {
+        .Some(f) => match pq_send_all(f, batch.view_of()) {
+            .Ok(()) => .None,
+            .Err(e) => .Some(e),
+        }
+        .None => .Some(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed")),
+    }
+    if send_err is .Some(e) {
+        c.error_message = e.message.clone()
+        pq_conn_finish(mut c)
+        return .Err(e)
+    }
+    pq_collect_result(mut c)
+}
+
+/// Prepares a named statement via Extended Query (`Parse` + `Sync`).
+pub fn pq_conn_prepare(mut c: PqConn, name: str, sql: str,
+    param_types: [u32]) -> Result<PqResult, PgWireError> needs { Sys } {
+    if c.closed {
+        return .Err(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed"))
+    }
+    let p_frame = match pq_encode_parse(name, sql, param_types) {
+        .Ok(f) => f,
+        .Err(m) => return .Err(pq_err(PgErrKind.Invalid, "54023", m)),
+    }
+    let s_frame = pq_encode_sync()
+    let batch = std.bytes.Bytes.with_capacity(p_frame.len() + s_frame.len())
+    batch.push_bytes(p_frame.view_of())
+    batch.push_bytes(s_frame.view_of())
+    let send_err: Option<PgWireError> = match c.fd {
+        .Some(f) => match pq_send_all(f, batch.view_of()) {
+            .Ok(()) => .None,
+            .Err(e) => .Some(e),
+        }
+        .None => .Some(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed")),
+    }
+    if send_err is .Some(e) {
+        c.error_message = e.message.clone()
+        pq_conn_finish(mut c)
+        return .Err(e)
+    }
+    pq_collect_result(mut c)
+}
+
+/// Executes a previously prepared statement (`Bind`/`Describe`/`Execute`/`Sync`).
+pub fn pq_conn_exec_prepared(mut c: PqConn, name: str,
+    param_values: [Option<Vec<u8>>], param_formats: [u16],
+    result_format: u16) -> Result<PqResult, PgWireError> needs { Sys } {
+    if c.closed {
+        return .Err(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed"))
+    }
+    let res_fmts: Vec<u16> = if result_format == PQ_FMT_BINARY {
+        [PQ_FMT_BINARY]
+    } else { [] }
+    let b_frame = match pq_encode_bind("", name, param_formats, param_values,
+        res_fmts.view_of()) {
+        .Ok(f) => f,
+        .Err(m) => return .Err(pq_err(PgErrKind.Invalid, "54023", m)),
+    }
+    let d_frame = pq_encode_describe('P', "")
+    let e_frame = pq_encode_execute("", 0u32)
+    let s_frame = pq_encode_sync()
+    let batch = std.bytes.Bytes.with_capacity(
+        b_frame.len() + d_frame.len() + e_frame.len() + s_frame.len())
+    batch.push_bytes(b_frame.view_of())
+    batch.push_bytes(d_frame.view_of())
+    batch.push_bytes(e_frame.view_of())
+    batch.push_bytes(s_frame.view_of())
+    let send_err: Option<PgWireError> = match c.fd {
+        .Some(f) => match pq_send_all(f, batch.view_of()) {
+            .Ok(()) => .None,
+            .Err(e) => .Some(e),
+        }
+        .None => .Some(pq_err(PgErrKind.Operational, "08003",
+            "connection is closed")),
+    }
+    if send_err is .Some(e) {
+        c.error_message = e.message.clone()
+        pq_conn_finish(mut c)
+        return .Err(e)
+    }
+    pq_collect_result(mut c)
+}
+
+/// Extracts an `ErrorResponse` field by libpq diagnostic code (`'S'`, `'C'`, `'M'`, ...).
+pub fn pq_result_error_field(res: PqResult, field_code: u8) -> Option<str> {
+    let .Some(ef) = res.error else { return .None }
+    let v = if field_code == 'S' { ef.severity.clone() }
+        else if field_code == 'V' { ef.severity_nonlocalized.clone() }
+        else if field_code == 'C' { ef.sqlstate.clone() }
+        else if field_code == 'M' { ef.message.clone() }
+        else if field_code == 'D' { ef.detail.clone() }
+        else if field_code == 'H' { ef.hint.clone() }
+        else if field_code == 'n' { ef.constraint_name.clone() }
+        else if field_code == 't' { ef.table_name.clone() }
+        else if field_code == 'c' { ef.column_name.clone() }
+        else if field_code == 's' { ef.schema_name.clone() }
+        else if field_code == 'd' { ef.datatype_name.clone() }
+        else { "" }
+    if v.len() == 0 { .None } else { .Some(v) }
+}
+
+// ---- T_BEXT_FUNC seam dispatcher (BEXT_MODE_PQ) ------------------------
+
+const PQ_OP_REGISTER: u64 = 0
+const PQ_OP_CONNECT: u64 = 1
+const PQ_OP_FINISH: u64 = 2
+const PQ_OP_DROP_CONN: u64 = 3
+const PQ_OP_CONN_INFO: u64 = 4
+const PQ_OP_PARAM_STATUS: u64 = 5
+const PQ_OP_EXEC: u64 = 6
+const PQ_OP_EXEC_PARAMS: u64 = 7
+const PQ_OP_PREPARE: u64 = 8
+const PQ_OP_EXEC_PREPARED: u64 = 9
+const PQ_OP_RES_DROP: u64 = 10
+const PQ_OP_RES_META: u64 = 11
+const PQ_OP_RES_FINFO: u64 = 12
+const PQ_OP_RES_CELL: u64 = 13
+const PQ_OP_RES_ERR_FIELD: u64 = 14
+const PQ_OP_ESCAPE_LIT: u64 = 15
+const PQ_OP_ESCAPE_IDENT: u64 = 16
+const PQ_OP_ESCAPE_STR: u64 = 17
+const PQ_OP_PARSE_CONNINFO: u64 = 18
+
+fn pq_raise_wire_err(w: World, mut t: Thread, e: PgWireError) -> PyErr
+    needs { Sys } {
+    match e.kind {
+        PgErrKind.Unsupported =>
+            raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR, e.message),
+        PgErrKind.Invalid => value_error(w, mut t, e.message),
+        PgErrKind.Operational | PgErrKind.Protocol =>
+            raise_msg(w, mut t, T_OS_ERROR, e.message),
+    }
+}
+
+fn pq_py_bytes_or_str(w: World, mut t: Thread, v: Val, what: str) -> Vec<u8>
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) { return mod_str_bytes(str_text(w, v.bits)) }
+    if is_bytes_like(w, v) { return bytes_like_vec(w, mut t, v)? }
+    fail type_error(w, mut t, "$what must be bytes or str, not ${tname(w, v)}")
+}
+
+fn pq_py_str_or_bytes(w: World, mut t: Thread, v: Val, what: str) -> str
+    needs { Sys } fails { PyErr } {
+    if is_str(w, v) { return str_text(w, v.bits) }
+    if is_bytes_like(w, v) {
+        let raw = bytes_like_vec(w, mut t, v)?
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    fail type_error(w, mut t, "$what must be bytes or str, not ${tname(w, v)}")
+}
+
+fn pq_py_u64(w: World, mut t: Thread, v: Val, what: str) -> u64
+    needs { Sys } fails { PyErr } {
+    if !is_int(w, v) {
+        fail type_error(w, mut t, "$what must be int")
+    }
+    int_as_u64_mask(w, v)
+}
+
+fn pq_unpack_param_values(w: World, mut t: Thread, v: Val)
+    -> Vec<Option<Vec<u8>>> needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return [] }
+    let is_lst = has_flag(w, v, TPF_LIST)
+    let is_tup = has_flag(w, v, TPF_TUPLE)
+    if !is_lst && !is_tup {
+        fail type_error(w, mut t, "param_values must be list, tuple, or None")
+    }
+    let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
+    let out = Vec.with_capacity<Option<Vec<u8>>>(n)
+    for i in 0..n {
+        let item = if is_lst { list_get(w, v.bits, i) }
+            else { tuple_get(w, v.bits, i) }
+        if item.bits == NONE.bits {
+            out.push(.None)
+        } else {
+            out.push(.Some(pq_py_bytes_or_str(w, mut t, item,
+                "parameter value")?))
+        }
+    }
+    out
+}
+
+fn pq_unpack_u32_seq(w: World, mut t: Thread, v: Val, what: str) -> Vec<u32>
+    needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return [] }
+    let is_lst = has_flag(w, v, TPF_LIST)
+    let is_tup = has_flag(w, v, TPF_TUPLE)
+    if !is_lst && !is_tup {
+        fail type_error(w, mut t, "$what must be list, tuple, or None")
+    }
+    let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let item = if is_lst { list_get(w, v.bits, i) }
+            else { tuple_get(w, v.bits, i) }
+        let iv = mod_as_ssize(w, mut t, item)?
+        if iv < 0 || iv > 0xFFFF_FFFF {
+            fail value_error(w, mut t, "$what element out of u32 range")
+        }
+        out.push(iv.to_u32())
+    }
+    out
+}
+
+fn pq_unpack_u16_seq(w: World, mut t: Thread, v: Val, what: str) -> Vec<u16>
+    needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return [] }
+    let is_lst = has_flag(w, v, TPF_LIST)
+    let is_tup = has_flag(w, v, TPF_TUPLE)
+    if !is_lst && !is_tup {
+        fail type_error(w, mut t, "$what must be list, tuple, or None")
+    }
+    let n = if is_lst { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0..n {
+        let item = if is_lst { list_get(w, v.bits, i) }
+            else { tuple_get(w, v.bits, i) }
+        let iv = mod_as_i32(w, mut t, item)?
+        if iv < 0 || iv > 65535 {
+            fail value_error(w, mut t, "$what element out of u16 range")
+        }
+        out.push(iv.to_u16())
+    }
+    out
+}
+
+fn pq_box_result(w: World, mut t: Thread, move res: PqResult) -> Val
+    needs { Sys } fails { PyErr } {
+    let .Ok(rid) = std.hot.try_box_new_shared(move res) else {
+        fail raise_msg(w, mut t, T_MEMORY_ERROR,
+            "failed to store PGresult handle")
+    }
+    int_from_u64(w, mut t, rid)
+}
+
+fn pq_seam_conn_ops(w: World, mut t: Thread, op: u64, fn_name: str,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    match op {
+        PQ_OP_CONNECT => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let ci = pq_py_str_or_bytes(w, mut t, arg(w, args, 0),
+                "conninfo")?
+            let conn = match pq_connect(ci) {
+                .Ok(c) => move c,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+            match std.hot.try_box_new_shared(move conn) {
+                .Ok(cid) => int_from_u64(w, mut t, cid),
+                .Err(c) => {
+                    pq_conn_close(move c)
+                    fail raise_msg(w, mut t, T_MEMORY_ERROR,
+                        "failed to store PGconn handle")
+                }
+            }
+        }
+        PQ_OP_FINISH => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            if cid != 0 {
+                let _ = std.hot.try_with_box_mut<PqConn, ()>(cid, { mut c =>
+                    pq_conn_finish(mut c)
+                })
+            }
+            NONE
+        }
+        PQ_OP_DROP_CONN => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            if cid != 0 {
+                if std.hot.try_box_into_inner<PqConn>(cid) is .Some(c) {
+                    pq_conn_close(move c)
+                }
+            }
+            NONE
+        }
+        PQ_OP_CONN_INFO => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let snap = std.hot.try_with_box<PqConn, (i64, i64, u32, str, str, str, str, u16)>(cid, { c =>
+                (c.status, c.tx_status, c.backend_pid, c.error_message.clone(),
+                 c.params.dbname.clone(), c.params.user.clone(),
+                 c.params.host.clone(), c.params.port)
+            })
+            let .Some((st_c, tx_c, pid, emsg, db, usr, host, port)) = snap else {
+                fail value_error(w, mut t, "invalid PGconn handle")
+            }
+            let pid_v = int_from_u64(w, mut t, pid.to_u64())
+            let emsg_v = str_new(w, mut t, emsg)
+            let db_v = str_new(w, mut t, db)
+            let usr_v = str_new(w, mut t, usr)
+            let host_v = str_new(w, mut t, host)
+            tuple_from_owned(w, mut t, [
+                imm(st_c), imm(tx_c), pid_v, emsg_v, db_v, usr_v, host_v,
+                imm(port.to_i64()),
+            ])
+        }
+        PQ_OP_PARAM_STATUS => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let name = pq_py_str_or_bytes(w, mut t, arg(w, args, 1),
+                "parameter name")?
+            let found = std.hot.try_with_box<PqConn, Option<str>>(cid, { c =>
+                c.server_params.lookup(name)
+            }) ?? .None
+            match found {
+                .Some(s) => bytes_new(w, mut t, std.bytes.of_str(s).view_of()),
+                .None => NONE,
+            }
+        }
+        PQ_OP_EXEC => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let sql = pq_py_str_or_bytes(w, mut t, arg(w, args, 1), "command")?
+            let r_opt = std.hot.try_with_box_mut<PqConn, Result<PqResult, PgWireError>>(cid, { mut c =>
+                pq_conn_exec(mut c, sql)
+            })
+            let .Some(res) = r_opt else {
+                fail value_error(w, mut t, "invalid PGconn handle")
+            }
+            match res {
+                .Ok(pr) => pq_box_result(w, mut t, move pr)?,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+        }
+        PQ_OP_EXEC_PARAMS => {
+            check_args(w, mut t, args, fn_name, 6, 6)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let sql = pq_py_str_or_bytes(w, mut t, arg(w, args, 1), "command")?
+            let pvals = pq_unpack_param_values(w, mut t, arg(w, args, 2))?
+            let ptypes = pq_unpack_u32_seq(w, mut t, arg(w, args, 3),
+                "param_types")?
+            let pfmts = pq_unpack_u16_seq(w, mut t, arg(w, args, 4),
+                "param_formats")?
+            let rfmt = mod_as_i32(w, mut t, arg(w, args, 5))?
+            if rfmt != 0 && rfmt != 1 {
+                fail value_error(w, mut t, "result_format must be 0 or 1")
+            }
+            let r_opt = std.hot.try_with_box_mut<PqConn, Result<PqResult, PgWireError>>(cid, { mut c =>
+                pq_conn_exec_params(mut c, sql, ptypes.view_of(),
+                    pvals.view_of(), pfmts.view_of(), rfmt.to_u16())
+            })
+            let .Some(res) = r_opt else {
+                fail value_error(w, mut t, "invalid PGconn handle")
+            }
+            match res {
+                .Ok(pr) => pq_box_result(w, mut t, move pr)?,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+        }
+        PQ_OP_PREPARE => {
+            check_args(w, mut t, args, fn_name, 4, 4)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let name = pq_py_str_or_bytes(w, mut t, arg(w, args, 1), "name")?
+            let sql = pq_py_str_or_bytes(w, mut t, arg(w, args, 2), "command")?
+            let ptypes = pq_unpack_u32_seq(w, mut t, arg(w, args, 3),
+                "param_types")?
+            let r_opt = std.hot.try_with_box_mut<PqConn, Result<PqResult, PgWireError>>(cid, { mut c =>
+                pq_conn_prepare(mut c, name, sql, ptypes.view_of())
+            })
+            let .Some(res) = r_opt else {
+                fail value_error(w, mut t, "invalid PGconn handle")
+            }
+            match res {
+                .Ok(pr) => pq_box_result(w, mut t, move pr)?,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+        }
+        PQ_OP_EXEC_PREPARED => {
+            check_args(w, mut t, args, fn_name, 5, 5)?
+            let cid = pq_py_u64(w, mut t, arg(w, args, 0), "conn handle")?
+            let name = pq_py_str_or_bytes(w, mut t, arg(w, args, 1), "name")?
+            let pvals = pq_unpack_param_values(w, mut t, arg(w, args, 2))?
+            let pfmts = pq_unpack_u16_seq(w, mut t, arg(w, args, 3),
+                "param_formats")?
+            let rfmt = mod_as_i32(w, mut t, arg(w, args, 4))?
+            if rfmt != 0 && rfmt != 1 {
+                fail value_error(w, mut t, "result_format must be 0 or 1")
+            }
+            let r_opt = std.hot.try_with_box_mut<PqConn, Result<PqResult, PgWireError>>(cid, { mut c =>
+                pq_conn_exec_prepared(mut c, name, pvals.view_of(),
+                    pfmts.view_of(), rfmt.to_u16())
+            })
+            let .Some(res) = r_opt else {
+                fail value_error(w, mut t, "invalid PGconn handle")
+            }
+            match res {
+                .Ok(pr) => pq_box_result(w, mut t, move pr)?,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+        }
+        _ => fail runtime_error(w, mut t, "unknown pq conn op $op"),
+    }
+}
+
+fn pq_seam_res_ops(w: World, mut t: Thread, op: u64, fn_name: str,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    match op {
+        PQ_OP_RES_DROP => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let rid = pq_py_u64(w, mut t, arg(w, args, 0), "result handle")?
+            if rid != 0 { let _ = std.hot.try_box_drop<PqResult>(rid) }
+            NONE
+        }
+        PQ_OP_RES_META => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let rid = pq_py_u64(w, mut t, arg(w, args, 0), "result handle")?
+            let snap = std.hot.try_with_box<PqResult, (i64, u64, u64, str, str)>(rid, { r =>
+                let emsg = match r.error {
+                    .Some(ef) => ef.message.clone(),
+                    .None => "",
+                }
+                (r.status, r.rows.len(), r.fields.len(),
+                 r.command_status.clone(), emsg)
+            })
+            let .Some((st_c, nr, nf, cstat, emsg)) = snap else {
+                fail value_error(w, mut t, "invalid PGresult handle")
+            }
+            let cstat_v = bytes_new(w, mut t, std.bytes.of_str(cstat).view_of())
+            let emsg_v = bytes_new(w, mut t, std.bytes.of_str(emsg).view_of())
+            tuple_from_owned(w, mut t, [
+                imm(st_c), imm(nr.to_i64()), imm(nf.to_i64()), cstat_v, emsg_v,
+            ])
+        }
+        PQ_OP_RES_FINFO => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let rid = pq_py_u64(w, mut t, arg(w, args, 0), "result handle")?
+            let col = mod_as_ssize(w, mut t, arg(w, args, 1))?
+            let snap = std.hot.try_with_box<PqResult, Option<(str, u32, i16, u32, i16, i32, u16)>>(rid, { r =>
+                if col < 0 || col.to_u64() >= r.fields.len() { return .None }
+                let f = r.fields[col.to_u64()]
+                .Some((f.name.clone(), f.table_oid, f.col_attr, f.type_oid,
+                    f.type_size, f.type_mod, f.format))
+            }) ?? .None
+            let .Some((nm, toid, cattr, foid, fsz, fmod, ffmt)) = snap else {
+                return NONE
+            }
+            let nm_v = bytes_new(w, mut t, std.bytes.of_str(nm).view_of())
+            let toid_v = int_from_u64(w, mut t, toid.to_u64())
+            let foid_v = int_from_u64(w, mut t, foid.to_u64())
+            tuple_from_owned(w, mut t, [
+                nm_v, toid_v, imm(cattr.to_i64()), foid_v,
+                imm(fsz.to_i64()), imm(fmod.to_i64()), imm(ffmt.to_i64()),
+            ])
+        }
+        PQ_OP_RES_CELL => {
+            check_args(w, mut t, args, fn_name, 3, 3)?
+            let rid = pq_py_u64(w, mut t, arg(w, args, 0), "result handle")?
+            let row = mod_as_ssize(w, mut t, arg(w, args, 1))?
+            let col = mod_as_ssize(w, mut t, arg(w, args, 2))?
+            let snap = std.hot.try_with_box<PqResult, Result<Option<Vec<u8>>, str>>(rid, { r =>
+                if row < 0 || row.to_u64() >= r.rows.len() {
+                    return .Err("row index out of range")
+                }
+                let rrow = r.rows[row.to_u64()]
+                if col < 0 || col.to_u64() >= rrow.len() {
+                    return .Err("column index out of range")
+                }
+                .Ok(rrow[col.to_u64()].clone())
+            })
+            let .Some(res) = snap else {
+                fail value_error(w, mut t, "invalid PGresult handle")
+            }
+            match res {
+                .Ok(.Some(bs)) => bytes_new(w, mut t, bs.view_of()),
+                .Ok(.None) => NONE,
+                .Err(m) => fail index_error(w, mut t, m),
+            }
+        }
+        PQ_OP_RES_ERR_FIELD => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let rid = pq_py_u64(w, mut t, arg(w, args, 0), "result handle")?
+            let code = mod_as_i32(w, mut t, arg(w, args, 1))?
+            if code < 0 || code > 255 { return NONE }
+            let found = std.hot.try_with_box<PqResult, Option<str>>(rid, { r =>
+                pq_result_error_field(r, code.to_u8())
+            }) ?? .None
+            match found {
+                .Some(s) => bytes_new(w, mut t, std.bytes.of_str(s).view_of()),
+                .None => NONE,
+            }
+        }
+        _ => fail runtime_error(w, mut t, "unknown pq result op $op"),
+    }
+}
+
+/// Dispatches native `psycopg.pq` operations registered on `T_BEXT_FUNC`.
+pub fn pq_seam_call(w: World, mut t: Thread, op: u64, fn_name: str,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, fn_name)?
+    if op == PQ_OP_REGISTER {
+        check_args(w, mut t, args, fn_name, 0, 0)?
+        return register_pq_mod(w, mut t)?
+    }
+    if op >= PQ_OP_CONNECT && op <= PQ_OP_EXEC_PREPARED {
+        return pq_seam_conn_ops(w, mut t, op, fn_name, args)?
+    }
+    if op >= PQ_OP_RES_DROP && op <= PQ_OP_RES_ERR_FIELD {
+        return pq_seam_res_ops(w, mut t, op, fn_name, args)?
+    }
+    match op {
+        PQ_OP_ESCAPE_LIT => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let raw = pq_py_bytes_or_str(w, mut t, arg(w, args, 0), "data")?
+            match pq_escape_literal(raw.view_of()) {
+                .Ok(v) => bytes_new(w, mut t, v.view_of()),
+                .Err(m) => fail value_error(w, mut t, m),
+            }
+        }
+        PQ_OP_ESCAPE_IDENT => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let raw = pq_py_bytes_or_str(w, mut t, arg(w, args, 0), "data")?
+            match pq_escape_identifier(raw.view_of()) {
+                .Ok(v) => bytes_new(w, mut t, v.view_of()),
+                .Err(m) => fail value_error(w, mut t, m),
+            }
+        }
+        PQ_OP_ESCAPE_STR => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let raw = pq_py_bytes_or_str(w, mut t, arg(w, args, 0), "data")?
+            match pq_escape_string(raw.view_of()) {
+                .Ok(v) => bytes_new(w, mut t, v.view_of()),
+                .Err(m) => fail value_error(w, mut t, m),
+            }
+        }
+        PQ_OP_PARSE_CONNINFO => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let ci = pq_py_str_or_bytes(w, mut t, arg(w, args, 0),
+                "conninfo")?
+            let p = match pq_parse_conninfo(ci) {
+                .Ok(v) => v,
+                .Err(e) => fail pq_raise_wire_err(w, mut t, e),
+            }
+            let d = dict_new(w, mut t)
+            let hv = str_new(w, mut t, p.host)
+            dict_put_text(w, mut t, d.bits, "host", hv)
+            dict_put_text(w, mut t, d.bits, "port", imm(p.port.to_i64()))
+            let dbv = str_new(w, mut t, p.dbname)
+            dict_put_text(w, mut t, d.bits, "dbname", dbv)
+            let uv = str_new(w, mut t, p.user)
+            dict_put_text(w, mut t, d.bits, "user", uv)
+            let pwv = str_new(w, mut t, p.password)
+            dict_put_text(w, mut t, d.bits, "password", pwv)
+            dict_put_text(w, mut t, d.bits, "connect_timeout",
+                imm(p.connect_timeout))
+            let smv = str_new(w, mut t, p.sslmode)
+            dict_put_text(w, mut t, d.bits, "sslmode", smv)
+            d
+        }
+        _ => fail runtime_error(w, mut t, "unknown psycopg.pq seam op $op"),
+    }
+}
+
+// ---- Python module registration (`register_pq_mod`) --------------------
+
+fn pq_py_surface() -> str {
+    r#"
+__impl__ = "bpython-blood"
+
+class ExecStatus:
+    EMPTY_QUERY = 0
+    COMMAND_OK = 1
+    TUPLES_OK = 2
+    COPY_OUT = 3
+    COPY_IN = 4
+    BAD_RESPONSE = 5
+    NONFATAL_ERROR = 6
+    FATAL_ERROR = 7
+    COPY_BOTH = 8
+    SINGLE_TUPLE = 9
+    PIPELINE_SYNC = 10
+    PIPELINE_ABORTED = 11
+
+class TransactionStatus:
+    IDLE = 0
+    ACTIVE = 1
+    INTRANS = 2
+    INERROR = 3
+    UNKNOWN = 4
+
+class ConnStatus:
+    OK = 0
+    BAD = 1
+
+class Format:
+    TEXT = 0
+    BINARY = 1
+
+class DiagnosticField:
+    SEVERITY = ord("S")
+    SEVERITY_NONLOCALIZED = ord("V")
+    SQLSTATE = ord("C")
+    MESSAGE_PRIMARY = ord("M")
+    MESSAGE_DETAIL = ord("D")
+    MESSAGE_HINT = ord("H")
+    CONSTRAINT_NAME = ord("n")
+    TABLE_NAME = ord("t")
+    COLUMN_NAME = ord("c")
+    SCHEMA_NAME = ord("s")
+    DATATYPE_NAME = ord("d")
+
+class PGresult:
+    def __init__(self, handle):
+        self._handle = handle
+        meta = _pq_res_meta(handle)
+        self._status = meta[0]
+        self._ntuples = meta[1]
+        self._nfields = meta[2]
+        self._command_status = meta[3]
+        self._error_message = meta[4]
+
+    def __del__(self):
+        h = getattr(self, "_handle", 0)
+        if h:
+            self._handle = 0
+            _pq_res_drop(h)
+
+    @property
+    def status(self):
+        return self._status
+
+    @property
+    def ntuples(self):
+        return self._ntuples
+
+    @property
+    def nfields(self):
+        return self._nfields
+
+    @property
+    def command_status(self):
+        return self._command_status if self._command_status else None
+
+    @property
+    def command_tuples(self):
+        if not self._command_status:
+            return None
+        parts = self._command_status.split(b" ")
+        if parts:
+            try:
+                return int(parts[-1])
+            except ValueError:
+                return None
+        return None
+
+    @property
+    def error_message(self):
+        return self._error_message
+
+    def fname(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return None if info is None else info[0]
+
+    def ftable(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return 0 if info is None else info[1]
+
+    def ftablecol(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return 0 if info is None else info[2]
+
+    def ftype(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return 0 if info is None else info[3]
+
+    def fsize(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return -1 if info is None else info[4]
+
+    def fmod(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return -1 if info is None else info[5]
+
+    def fformat(self, column_number):
+        info = _pq_res_finfo(self._handle, int(column_number))
+        return 0 if info is None else info[6]
+
+    def get_value(self, row_number, column_number):
+        return _pq_res_cell(self._handle, int(row_number), int(column_number))
+
+    def get_isnull(self, row_number, column_number):
+        return self.get_value(row_number, column_number) is None
+
+    def get_length(self, row_number, column_number):
+        v = self.get_value(row_number, column_number)
+        return 0 if v is None else len(v)
+
+    def error_field(self, fieldcode):
+        code = ord(fieldcode) if isinstance(fieldcode, str) else int(fieldcode)
+        return _pq_res_err_field(self._handle, code)
+
+class PGconn:
+    def __init__(self, handle):
+        self._handle = handle
+
+    def __del__(self):
+        h = getattr(self, "_handle", 0)
+        if h:
+            self._handle = 0
+            _pq_drop_conn(h)
+
+    @classmethod
+    def connect(cls, conninfo=b""):
+        h = _pq_connect(conninfo)
+        return cls(h)
+
+    def finish(self):
+        if self._handle:
+            _pq_finish(self._handle)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.finish()
+        return False
+
+    def _info(self):
+        return _pq_conn_info(self._handle)
+
+    @property
+    def status(self):
+        return self._info()[0]
+
+    @property
+    def transaction_status(self):
+        return self._info()[1]
+
+    @property
+    def backend_pid(self):
+        return self._info()[2]
+
+    @property
+    def error_message(self):
+        return self._info()[3].encode("utf-8")
+
+    @property
+    def db(self):
+        return self._info()[4].encode("utf-8")
+
+    @property
+    def user(self):
+        return self._info()[5].encode("utf-8")
+
+    @property
+    def host(self):
+        return self._info()[6].encode("utf-8")
+
+    @property
+    def port(self):
+        return str(self._info()[7]).encode("utf-8")
+
+    @property
+    def protocol_version(self):
+        return 3
+
+    def parameter_status(self, name):
+        return _pq_param_status(self._handle, name)
+
+    def exec_(self, command):
+        return PGresult(_pq_exec(self._handle, command))
+
+    def exec_params(self, command, param_values, param_types=None,
+                    param_formats=None, result_format=0):
+        vals = list(param_values) if param_values is not None else []
+        types = list(param_types) if param_types is not None else []
+        fmts = list(param_formats) if param_formats is not None else []
+        return PGresult(_pq_exec_params(
+            self._handle, command, vals, types, fmts, int(result_format)
+        ))
+
+    def prepare(self, name, command, param_types=None):
+        types = list(param_types) if param_types is not None else []
+        return PGresult(_pq_prepare(self._handle, name, command, types))
+
+    def exec_prepared(self, name, param_values, param_formats=None,
+                      result_format=0):
+        vals = list(param_values) if param_values is not None else []
+        fmts = list(param_formats) if param_formats is not None else []
+        return PGresult(_pq_exec_prepared(
+            self._handle, name, vals, fmts, int(result_format)
+        ))
+
+    def escape_literal(self, data):
+        return _pq_escape_lit(data)
+
+    def escape_identifier(self, data):
+        return _pq_escape_ident(data)
+
+    def escape_string(self, data):
+        return _pq_escape_str(data)
+
+def escape_literal(data):
+    return _pq_escape_lit(data)
+
+def escape_identifier(data):
+    return _pq_escape_ident(data)
+
+def escape_string(data):
+    return _pq_escape_str(data)
+
+def parse_conninfo(conninfo):
+    return _pq_parse_conninfo(conninfo)
+"#
+}
+
+/// Builds and registers the pure-Blood `psycopg.pq` module in `sys.modules`.
+pub fn register_pq_mod(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = module_new_text(w, mut t, "psycopg.pq")
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_CONNECT, "_pq_connect", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_FINISH, "_pq_finish", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_DROP_CONN, "_pq_drop_conn", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_CONN_INFO, "_pq_conn_info", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_PARAM_STATUS, "_pq_param_status", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_EXEC, "_pq_exec", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_EXEC_PARAMS, "_pq_exec_params", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_PREPARE, "_pq_prepare", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_EXEC_PREPARED, "_pq_exec_prepared", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_RES_DROP, "_pq_res_drop", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_RES_META, "_pq_res_meta", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_RES_FINFO, "_pq_res_finfo", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_RES_CELL, "_pq_res_cell", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_RES_ERR_FIELD, "_pq_res_err_field", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_ESCAPE_LIT, "_pq_escape_lit", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_ESCAPE_IDENT, "_pq_escape_ident", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_ESCAPE_STR, "_pq_escape_str", "psycopg.pq")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, PQ_OP_PARSE_CONNINFO, "_pq_parse_conninfo", "psycopg.pq")
+
+    let co = compile_str(w, mut t, pq_py_surface(), "<psycopg.pq>",
+        PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let r = eval_code(w, mut t, co, ptr(d), ptr(d))?
+    decref(w, mut t, r)
+
+    let mods = ld(w, G_SYS_MODULES)
+    if mods != 0 {
+        let pq_k = str_new(w, mut t, "psycopg.pq")
+        dict_set_str(w, mut t, mods, pq_k, m)
+        decref(w, mut t, pq_k)
+
+        let raw_k = str_new(w, mut t, "_pq")
+        dict_set_str(w, mut t, mods, raw_k, m)
+        decref(w, mut t, raw_k)
+
+        let pkg_k = str_new(w, mut t, "psycopg")
+        let existing = dict_get_str(w, t, mods, pkg_k)
+        if existing.bits == 0 {
+            let pkg = module_new_text(w, mut t, "psycopg")
+            let pd = module_dict(w, mut t, pkg.bits)
+            dict_put_text(w, mut t, pd, "pq", newref(w, t, m))
+            dict_set_str(w, mut t, mods, pkg_k, pkg)
+            decref(w, mut t, pkg)
+        } else {
+            let pd = module_dict(w, mut t, existing.bits)
+            dict_put_text(w, mut t, pd, "pq", newref(w, t, m))
+            decref(w, mut t, existing)
+        }
+        decref(w, mut t, pkg_k)
+    }
+    m
+}
