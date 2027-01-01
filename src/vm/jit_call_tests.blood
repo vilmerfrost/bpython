@@ -1,0 +1,533 @@
+/// Forced guard-failure and property tests for L04 native pure calls.
+///
+/// Proves that every guard (non-int arg, 51-bit signed overflow, division by
+/// zero, recursion depth limit, mutated global / rebound recursion, breaker
+/// budget, two-replay disable, tracing, `world_shared`, and `BPYTHON_OFF=calls`)
+/// produces the exact interpreter result.
+namespace bpython
+
+priv fn jit_call_eval_str(src: str, off_bits: u64) -> str
+    needs { Sys } fails { PyErr } {
+    let w = test_world()
+    switches_set(w, off_bits)
+    let t = test_thread(w)
+    defer Thread.release(move t)
+    defer jit_flush_thread(mut t)
+    builtins_init(w, mut t)
+    let co = compile_str(w, mut t, src, "<jit-call-test>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    defer decref(w, mut t, g)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    let k = str_new(w, mut t, "OUT")
+    defer decref(w, mut t, k)
+    let v = dict_get(w, mut t, g.bits, k)?
+    if v.bits == 0 { return "<missing>" }
+    let s = obj_repr(w, mut t, v)?
+    defer decref(w, mut t, s)
+    str_text(w, s.bits)
+}
+
+test "L04 fib(26) and ackermann compile natively and match interpreter" {
+    provide { Sys } {
+        let src = r#"
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def ack(m, n):
+    if m == 0:
+        return n + 1
+    if n == 0:
+        return ack(m - 1, 1)
+    return ack(m - 1, ack(m, n - 1))
+
+OUT = (fib(26), ack(3, 4))
+"#
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        builtins_init(w, mut t)
+        let co = compile_str(w, mut t, src, "<l04-fib>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        // Confirm both fib and ack compiled as JLK_PURE_CALL entries!
+        let pure_cnt: u64 = 0
+        for e in t.jit_cache {
+            if e.loop_kind == JLK_PURE_CALL { pure_cnt += 1 }
+        }
+        assert pure_cnt >= 2
+        let k = str_new(w, mut t, "OUT")
+        defer decref(w, mut t, k)
+        let v = dict_get(w, mut t, g.bits, k)?
+        let s = obj_repr(w, mut t, v)?
+        defer decref(w, mut t, s)
+        let on_res = str_text(w, s.bits)
+        assert on_res == "(121393, 125)"
+        let off_res = jit_call_eval_str(src, OFF_CALLS)?
+        assert on_res == off_res
+    }
+}
+
+test "L04 forced guard failures match interpreter identically" {
+    provide { Sys } {
+        let src = r#"
+import sys
+
+def add(a, b):
+    return a + b
+
+def sub(a, b):
+    return a - b
+
+def mul(a, b):
+    return a * b
+
+def neg(x):
+    return -x
+
+def fdiv(a, b):
+    return a // b
+
+def tdiv(a, b):
+    return a / b
+
+def shl(a, b):
+    return a << b
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+SCALE = 7
+def scaled(x):
+    return x * SCALE
+
+# 1. Warm up native paths with normal immediate ints
+assert add(3, 4) == 7
+assert sub(10, 3) == 7
+assert mul(6, 7) == 42
+assert neg(5) == -5
+assert fdiv(17, 5) == 3
+assert tdiv(9.0, 2.0) == 4.5
+assert shl(3, 4) == 48
+assert fib(10) == 55
+assert scaled(6) == 42
+
+# 2. Forced 51-bit signed integer overflow (IMM_MAX = 2**50 - 1, IMM_MIN = -2**50)
+imm_max = (1 << 50) - 1
+imm_min = -(1 << 50)
+r_ov_add = add(imm_max, 1)
+r_ov_sub = sub(imm_min, 1)
+r_ov_mul = mul(1 << 26, 1 << 26)
+r_ov_neg = neg(imm_min)
+r_ov_shl = shl(1, 50)
+r_big_arg = add(1 << 60, 5)
+
+# 3. Forced non-int arguments (strings, floats, lists)
+r_str = add("ab", "cd")
+r_list = add([1], [2])
+
+# 4. Forced division by zero
+z_err = []
+for fn, a, b in ((fdiv, 1, 0), (tdiv, 1.0, 0.0)):
+    try:
+        fn(a, b)
+    except ZeroDivisionError:
+        z_err.append(True)
+
+# 5. Forced recursion limit -> must raise RecursionError, never stack overflow
+old_lim = sys.getrecursionlimit()
+rec_err = False
+try:
+    sys.setrecursionlimit(30)
+    fib(40)
+except RecursionError:
+    rec_err = True
+finally:
+    sys.setrecursionlimit(old_lim)
+
+# 6. Forced global mutation (same type, different type, rebound self-recursion)
+SCALE = 11
+r_sc1 = scaled(6)
+SCALE = "x"
+r_sc2 = scaled(3)
+orig_fib = fib
+fib = lambda x: 999
+r_rebind = orig_fib(5)
+
+# 7. UnboundLocalError must not be compiled as 0
+def maybe_unbound(flag):
+    if flag:
+        y = 10
+    return y
+unbound_err = False
+try:
+    maybe_unbound(0)
+except UnboundLocalError:
+    unbound_err = True
+
+OUT = (r_ov_add, r_ov_sub, r_ov_mul, r_ov_neg, r_ov_shl, r_big_arg,
+       r_str, r_list, z_err, rec_err, r_sc1, r_sc2, r_rebind, unbound_err)
+"#
+        let on_res = jit_call_eval_str(src, 0)?
+        let off_res = jit_call_eval_str(src, OFF_CALLS)?
+        assert on_res == off_res
+    }
+}
+
+test "L04 budget replay, two-replay disable, tracing, and world_shared guards" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        defer jit_flush_thread(mut t)
+        builtins_init(w, mut t)
+        let src = "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n"
+        let co = compile_str(w, mut t, src, "<l04-budget>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        let fk = str_new(w, mut t, "fib")
+        defer decref(w, mut t, fk)
+        let fval = dict_get(w, mut t, g.bits, fk)?
+        assert fval.is_ptr()
+
+        // Put arg = 10 on thread argument stack
+        let base = t.asp
+        stv(w, base, imm(10))
+        // Normal call succeeds natively: fib(10) == 55
+        let res0 = jit_try_call(w, mut t, fval.bits, base, 1)
+        assert res0 is .Done(v0) && v0.is_int() && v0.int() == 55
+
+        // Tracing guard -> .Miss
+        t.tracing = 1
+        assert jit_try_call(w, mut t, fval.bits, base, 1) is .Miss
+        t.tracing = 0
+
+        // world_shared guard -> .Miss
+        st_rel(w, G_THREADED, 1)
+        assert jit_try_call(w, mut t, fval.bits, base, 1) is .Miss
+        st_rel(w, G_THREADED, 0)
+
+        // OFF_CALLS guard -> .Miss
+        switches_set(w, OFF_CALLS)
+        assert jit_try_call(w, mut t, fval.bits, base, 1) is .Miss
+        switches_set(w, 0)
+
+        // Forced budget replay #1 -> .Replay
+        assert jit_try_call_budget(w, mut t, fval.bits, base, 1, 5) is .Replay
+        // Forced budget replay #2 -> .Replay AND disables region
+        assert jit_try_call_budget(w, mut t, fval.bits, base, 1, 5) is .Replay
+        // Call #3 after two replays -> .Miss (disabled)
+        assert jit_try_call(w, mut t, fval.bits, base, 1) is .Miss
+    }
+}
+
+test "L04 prop law: pure arithmetic & recursion match interpreter on edgy inputs" {
+    provide { Sys } {
+        let w_on = test_world()
+        let t_on = test_thread(w_on)
+        defer Thread.release(move t_on)
+        defer jit_flush_thread(mut t_on)
+        builtins_init(w_on, mut t_on)
+
+        let w_off = test_world()
+        switches_set(w_off, OFF_CALLS)
+        let t_off = test_thread(w_off)
+        defer Thread.release(move t_off)
+        defer jit_flush_thread(mut t_off)
+        builtins_init(w_off, mut t_off)
+
+        let src = r#"
+def calc(a, b):
+    x = a + b
+    y = a - b
+    if b != 0:
+        z = (x // b) + (y % b)
+    else:
+        z = x ^ y
+    return z + (a & 15)
+"#
+        let co_on = compile_str(w_on, mut t_on, src, "<prop-on>", PARSE_EXEC, 0, 0)?
+        defer decref(w_on, mut t_on, co_on)
+        let g_on = dict_new(w_on, mut t_on)
+        defer decref(w_on, mut t_on, g_on)
+        let r1 = eval_code(w_on, mut t_on, co_on, g_on, g_on)?
+        decref(w_on, mut t_on, r1)
+        let k1 = str_new(w_on, mut t_on, "calc")
+        defer decref(w_on, mut t_on, k1)
+        let fn_on = dict_get(w_on, mut t_on, g_on.bits, k1)?
+
+        let co_off = compile_str(w_off, mut t_off, src, "<prop-off>", PARSE_EXEC, 0, 0)?
+        defer decref(w_off, mut t_off, co_off)
+        let g_off = dict_new(w_off, mut t_off)
+        defer decref(w_off, mut t_off, g_off)
+        let r2 = eval_code(w_off, mut t_off, co_off, g_off, g_off)?
+        decref(w_off, mut t_off, r2)
+        let k2 = str_new(w_off, mut t_off, "calc")
+        defer decref(w_off, mut t_off, k2)
+        let fn_off = dict_get(w_off, mut t_off, g_off.bits, k2)?
+
+        assert_prop(prop_check("L04 calc matches interpreter on edgy 51-bit boundaries",
+            17, 150,
+            { mut r =>
+                let pick = prop_below(mut r, 6)
+                let a: i64 = match pick {
+                    0 => IMM_MAX - prop_below(mut r, 5).to_i64(),
+                    1 => IMM_MIN + prop_below(mut r, 5).to_i64(),
+                    2 => prop_below(mut r, 200).to_i64() - 100,
+                    3 => (1u64 << prop_below(mut r, 50)).to_i64() - 1,
+                    4 => -(1u64 << prop_below(mut r, 50)).to_i64(),
+                    _ => prop_edgy(mut r).to_i64() >> 14,
+                }
+                let b: i64 = match prop_below(mut r, 5) {
+                    0 => 0,
+                    1 => 1,
+                    2 => -1,
+                    3 => prop_below(mut r, 32).to_i64() - 16,
+                    _ => prop_edgy(mut r).to_i64() >> 15,
+                }
+                let pair: Vec<u64> = [a.to_u64(), b.to_u64()]
+                pair
+            },
+            prop_shrink_none,
+            { pair =>
+                let a = pair[0].to_i64()
+                let b = pair[1].to_i64()
+                let av1 = int_from_i64(w_on, mut t_on, a)
+                let bv1 = int_from_i64(w_on, mut t_on, b)
+                let av2 = int_from_i64(w_off, mut t_off, a)
+                let bv2 = int_from_i64(w_off, mut t_off, b)
+                let ok = try {
+                    let o1 = call2(w_on, mut t_on, fn_on, av1, bv1)?
+                    let o2 = call2(w_off, mut t_off, fn_off, av2, bv2)?
+                    let s1 = obj_repr(w_on, mut t_on, o1)?
+                    let s2 = obj_repr(w_off, mut t_off, o2)?
+                    let eq = str_text(w_on, s1.bits) == str_text(w_off, s2.bits)
+                    decref(w_on, mut t_on, s1)
+                    decref(w_off, mut t_off, s2)
+                    decref(w_on, mut t_on, o1)
+                    decref(w_off, mut t_off, o2)
+                    eq
+                } catch { PyErr { .. } => false }
+                decref(w_on, mut t_on, av1)
+                decref(w_on, mut t_on, bv1)
+                decref(w_off, mut t_off, av2)
+                decref(w_off, mut t_off, bv2)
+                ok
+            }))
+    }
+}
+
+test "L05 instance attrs, inlined methods/funcs, and guard invalidation" {
+    provide { Sys } {
+        let src = r#"
+class Counter:
+    def __init__(self):
+        self.n = 0
+    def bump(self, d):
+        self.n += d
+    def get(self):
+        return self.n
+
+def run_bump(c, k):
+    for i in range(k):
+        c.bump(1)
+    return c.n
+
+c = Counter()
+r1 = run_bump(c, 500)
+
+# Instance method shadowing must invalidate guard and use instance callable
+c2 = Counter()
+c2.bump = lambda d: setattr(c2, "n", c2.n + d * 10)
+r2 = run_bump(c2, 300)
+
+# Class method monkey-patch must bump TP_VERSION and invalidate guard
+c3 = Counter()
+Counter.bump = lambda self, d: setattr(self, "n", self.n + d * 3)
+r3 = run_bump(c3, 300)
+
+# 51-bit overflow on instance attribute must deopt cleanly to exact bigint
+class Box:
+    def __init__(self, x):
+        self.x = x
+    def add1(self):
+        self.x += 1
+b = Box((1 << 50) - 10)
+for _ in range(300):
+    b.add1()
+r4 = b.x
+
+# Property descriptor added on class must invalidate attr slot guard
+class PropBox:
+    def __init__(self):
+        self.v = 0
+def sum_v(p, n):
+    s = 0
+    for _ in range(n):
+        s += p.v
+    return s
+pb = PropBox()
+pb.v = 2
+r5 = sum_v(pb, 300)
+PropBox.v = property(lambda self: 7)
+r6 = sum_v(pb, 300)
+
+# Small free function inlining + rebinding
+def g(a):
+    return a + 1
+def run_g(n):
+    s = 0
+    for i in range(n):
+        s += g(i)
+    return s
+r7 = run_g(400)
+g = lambda a: a + 2
+r8 = run_g(400)
+
+# Aliased instance attributes must not lose updates (`a is b`)
+class Acc:
+    def __init__(self):
+        self.n = 0
+a1 = Acc()
+b1 = a1
+for _ in range(300):
+    a1.n += 1
+    b1.n += 2
+r9 = a1.n
+
+# Ternary inside an inlined method
+class Flip:
+    def __init__(self, k):
+        self.k = k
+    def val(self, i):
+        return self.k if (i & 1) == 0 else -self.k
+fl = Flip(3)
+r10 = 0
+for i in range(401):
+    r10 += fl.val(i)
+
+OUT = (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+"#
+        let on_res = jit_call_eval_str(src, 0)?
+        let off_res = jit_call_eval_str(src, OFF_LOOPS)?
+        assert on_res == off_res
+        assert on_res == "(500, 3000, 900, 1125899906842914, 600, 2100, 80200, 80600, 900, 3)"
+    }
+}
+
+test "L05 float_math bit-exact IEEE-754 parity and domain error deopts" {
+    provide { Sys } {
+        let src = r#"
+import math
+sin = math.sin
+sqrt = math.sqrt
+
+s = 0.0
+for i in range(1, 2001):
+    s += sin(i * 0.001) + sqrt(i)
+
+# Pure sqrt loop (hits native ARM64 FSQRT / x86_64 SQRTSD directly!)
+q = 0.0
+for i in range(1, 2001):
+    q += sqrt(i)
+
+# Signed zero preservation for sqrt(-0.0) and sin(-0.0)
+sz1 = math.copysign(1.0, sqrt(-0.0))
+sz2 = math.copysign(1.0, sin(-0.0))
+
+# Domain error mid-loop on negative sqrt must deopt and raise ValueError
+neg_err = False
+xs = [float(k) for k in range(300)]
+xs[270] = -1.0
+acc = 0.0
+try:
+    for v in xs:
+        acc += sqrt(v)
+except ValueError:
+    neg_err = True
+
+# Domain error on sin(inf) must deopt and raise ValueError
+inf_err = False
+ys = [0.1] * 300
+ys[270] = float("inf")
+acc2 = 0.0
+try:
+    for v in ys:
+        acc2 += sin(v)
+except ValueError:
+    inf_err = True
+
+# NaN identity preservation through sqrt(nan)
+nan = float("nan")
+zs = [1.0] * 300
+zs[270] = nan
+got_nan = False
+for v in zs:
+    r = sqrt(v)
+    if math.isnan(r):
+        got_nan = True
+
+OUT = (s.hex(), q.hex(), sz1, sz2, neg_err, inf_err, got_nan)
+"#
+        let on_res = jit_call_eval_str(src, 0)?
+        let off_res = jit_call_eval_str(src, OFF_LOOPS)?
+        assert on_res == off_res
+    }
+}
+
+test "L05 generator yield trace and rejected while loop parity" {
+    provide { Sys } {
+        let src = r#"
+import itertools
+
+def gen():
+    i = 0
+    while True:
+        yield i * 2 + 1
+        i += 1
+
+r1 = sum(itertools.islice(gen(), 2000))
+
+# Generator that stops cleanly via StopIteration
+def finite(n):
+    i = 0
+    while i < n:
+        yield i * 3 - 1
+        i += 1
+r2 = sum(finite(500))
+
+# Generator that overflows 51-bit int mid-stream
+def big_gen():
+    i = (1 << 50) - 5
+    while True:
+        yield i + 1
+        i += 1
+r3 = list(itertools.islice(big_gen(), 10))
+
+# Rejected while loop (contains list append) still executes accurately
+out = []
+k = 0
+while k < 100:
+    out.append(k)
+    k += 1
+r4 = len(out) + out[-1]
+
+OUT = (r1, r2, r3, r4)
+"#
+        let on_res = jit_call_eval_str(src, 0)?
+        let off_res = jit_call_eval_str(src, OFF_LOOPS)?
+        assert on_res == off_res
+    }
+}

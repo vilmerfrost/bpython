@@ -1,13 +1,13 @@
-/// Executable memory for native code.
+/// Executable memory and native call bridge for bpython's loop and pure-call JITs.
 ///
-/// C0 stub. The signatures are fixed. The loop JIT still uses `FcntlHost`
-/// and `src/ffi/jit_shim.c`. Make the functions `pub` with their first
-/// caller. `blood lint` refuses unused ones.
+/// Centralizes every `FcntlHost.jit_*` and `libm` trampoline call so Root can
+/// swap the backend to pure-Blood `mmap`/`mprotect` + `@indirect` and remove
+/// `src/ffi/jit_shim.c` in one place at integration time.
 namespace bpython
 
-/// System calls for executable pages. Add members here. `Sys` has the layer.
+/// System calls for executable pages. `Sys` provides `JitHost.Live`.
 pub shareable service JitHost default JitHost.Live {
-    /// Whether this host gives executable memory.
+    /// Whether this host gives executable memory directly via `JitHost`.
     fn available() -> bool
 }
 
@@ -15,15 +15,49 @@ pub layer JitHost.Live : JitHost {
     fn available() -> bool { false }
 }
 
-/// Copies machine code to executable memory. Returns its address, or 0 when
-/// the host gives no such memory, which means: interpret.
+/// Copies machine code to executable memory via `JitHost`. Returns 0 while
+/// `JitHost.Live.available()` is false (C0 stub contract).
 priv fn jit_code_publish(code: [u8]) -> u64 needs { JitHost } {
     if code.len() == 0 || !JitHost.available() { return 0 }
     0
 }
 
-/// Frees `len` bytes of code at `at`. No thread may still run them. An
-/// address of 0 does nothing.
+/// Frees `len` bytes of code at `at`. An address of 0 does nothing.
 priv fn jit_code_retire(at: u64, len: u64) needs { JitHost } {
     if at == 0 || len == 0 || !JitHost.available() { return }
+}
+
+/// Target native ISA (`1` = ARM64, `2` = x86_64, `0` = unsupported).
+fn jit_host_arch() -> i32 needs { Sys } {
+    FcntlHost.jit_arch()
+}
+
+/// Allocates a W^X executable code buffer and copies `code` into it.
+fn jit_host_alloc(code: [u8]) -> u64 needs { Sys } {
+    FcntlHost.jit_alloc(code)
+}
+
+/// Releases an executable code buffer allocated by `jit_host_alloc`.
+fn jit_host_free(addr: u64, len: u64) needs { Sys } {
+    FcntlHost.jit_free(addr, len)
+}
+
+/// Invokes a compiled JIT function `int64_t fn(int64_t *regs, int64_t *aux)`.
+fn jit_host_call(fn_addr: u64, mut regs: [i64], mut aux: [i64]) -> i64
+    needs { Sys } {
+    FcntlHost.jit_call(fn_addr, mut regs, mut aux)
+}
+
+/// Invokes a compiled JIT function with up to two raw word buffers bound in `aux[4..5]`.
+fn jit_host_call_buf(fn_addr: u64, mut regs: [i64], mut aux: [i64],
+    buf1: [u64], buf2: [u64]) -> i64 needs { Sys } {
+    FcntlHost.jit_call_buf(fn_addr, mut regs, mut aux, buf1, buf2)
+}
+
+/// Raw function pointer address of `libm sin` for native `JIR_FSIN` calls.
+/// Returns 0 until Root hooks `dlsym("sin")` when removing `src/ffi/jit_shim.c`,
+/// in which case loops with `JIR_FSIN` run through `jit_exec_ir_with_libm`
+/// calling `FcntlHost.libm_sin` (`bp_sin` -> `libm sin`) + hardware `sqrt()`.
+fn jit_libm_sin_addr() -> u64 {
+    0
 }

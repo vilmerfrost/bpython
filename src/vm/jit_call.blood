@@ -1,7 +1,14 @@
-/// Native code for pure Python functions.
+/// Native code for pure Python functions with guarded replay (L04).
 ///
-/// C0 stub. The signature is fixed and `op_call` calls it before it enters
-/// a frame. The result is always `.Miss`, so the call compiles to nothing.
+/// Statically verifies that a Python function has zero visible side effects
+/// (arguments, local int/float/bool arithmetic, comparisons, branches, guarded
+/// global reads, and self-recursion), compiles it to native ARM64 or x86_64
+/// machine code, and runs it with full guards (tag checks, exact 51-bit signed
+/// range checks, global dict checks, recursion depth budget, and breaker poll).
+///
+/// On any guard miss, native code unwinds without modifying Python state and
+/// returns `.Replay`, so the interpreter executes the outermost call from
+/// scratch with 100% exact Python semantics. Two replays disable the region.
 namespace bpython
 
 /// How a native call ended.
@@ -17,11 +24,778 @@ pub enum NativeCall {
     Replay
 }
 
+pub const PC_MAX_ARGS: u64 = 6
+pub const PC_MAX_LOCALS: u64 = 12
+pub const PC_MAX_STACK: u64 = 12
+pub const PC_MAX_GLOBALS: u64 = 6
+pub const PC_MAX_IR: u64 = 256
+pub const PC_DEFAULT_BUDGET: i64 = 4_000_000
+pub const PC_MAX_NATIVE_DEPTH: u64 = 1024
+
+/// Monotonic structural rejection bit stored in unused padding word `instr + ninstr + 6`.
+pub const CODE_PURE_CALL_NO_JIT: u64 = 1 << 8
+
+// Pure-call IR opcodes
+pub const CIR_LOAD_LOCAL: u8 = 1
+pub const CIR_STORE_LOCAL: u8 = 2
+pub const CIR_LOAD_CONST: u8 = 3
+pub const CIR_LOAD_GLOBAL: u8 = 4
+pub const CIR_ADD: u8 = 5
+pub const CIR_SUB: u8 = 6
+pub const CIR_MUL: u8 = 7
+pub const CIR_AND: u8 = 8
+pub const CIR_OR: u8 = 9
+pub const CIR_XOR: u8 = 10
+pub const CIR_RSHIFT: u8 = 11
+pub const CIR_LSHIFT: u8 = 12
+pub const CIR_FLOORDIV: u8 = 13
+pub const CIR_MOD: u8 = 14
+pub const CIR_NEG: u8 = 15
+pub const CIR_INVERT: u8 = 16
+pub const CIR_NOT: u8 = 17
+pub const CIR_CMP: u8 = 18
+pub const CIR_FADD: u8 = 19
+pub const CIR_FSUB: u8 = 20
+pub const CIR_FMUL: u8 = 21
+pub const CIR_FDIV: u8 = 22
+pub const CIR_FNEG: u8 = 23
+pub const CIR_FCMP: u8 = 24
+pub const CIR_I2F: u8 = 25
+pub const CIR_I2F_UNDER: u8 = 26
+pub const CIR_JZ: u8 = 27
+pub const CIR_JNZ: u8 = 28
+pub const CIR_JMP: u8 = 29
+pub const CIR_BACK_BUDGET: u8 = 30
+pub const CIR_POP: u8 = 31
+pub const CIR_DUP: u8 = 32
+pub const CIR_SWAP: u8 = 33
+pub const CIR_CALL_SELF: u8 = 34
+pub const CIR_RET: u8 = 35
+
+@derive(Copy)
+pub struct CallGlobalRef {
+    pub name_idx: u64
+    pub is_self: bool
+    pub vtype: u8
+    pub aux_idx: u64
+}
+
+@derive(Copy)
+pub struct CallIr {
+    pub op: u8
+    pub ty: u8
+    pub a: u64
+    pub sp_before: u64
+    pub val: i64
+}
+
+pub struct CallPlan {
+    pub argc: u64
+    pub nlocals: u64
+    pub max_stack: u64
+    pub arg_tys: [u8; 6]
+    pub ret_ty: u8
+    pub has_self_call: bool
+    pub globals: Vec<CallGlobalRef>
+    pub ir: Vec<CallIr>
+}
+
+priv fn call_map_int_binop(arg: u64) -> u8 {
+    match arg {
+        BNB_ADD | BNB_INPLACE_ADD => CIR_ADD,
+        BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => CIR_SUB,
+        BNB_MULTIPLY | BNB_INPLACE_MULTIPLY => CIR_MUL,
+        BNB_AND | BNB_INPLACE_AND => CIR_AND,
+        BNB_OR | BNB_INPLACE_OR => CIR_OR,
+        BNB_XOR | BNB_INPLACE_XOR => CIR_XOR,
+        BNB_RSHIFT | BNB_INPLACE_RSHIFT => CIR_RSHIFT,
+        BNB_LSHIFT | BNB_INPLACE_LSHIFT => CIR_LSHIFT,
+        BNB_FLOOR_DIVIDE | BNB_INPLACE_FLOOR_DIVIDE => CIR_FLOORDIV,
+        BNB_REMAINDER | BNB_INPLACE_REMAINDER => CIR_MOD,
+        _ => 0u8,
+    }
+}
+
+priv fn call_map_float_binop(arg: u64) -> u8 {
+    match arg {
+        BNB_ADD | BNB_INPLACE_ADD => CIR_FADD,
+        BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => CIR_FSUB,
+        BNB_MULTIPLY | BNB_INPLACE_MULTIPLY => CIR_FMUL,
+        BNB_TRUE_DIVIDE | BNB_INPLACE_TRUE_DIVIDE => CIR_FDIV,
+        _ => 0u8,
+    }
+}
+
+priv fn call_find_or_add_global(mut globals: Vec<CallGlobalRef>, name_idx: u64,
+    is_self: bool, vtype: u8) -> i64 {
+    for i in 0..globals.len() {
+        if globals[i].name_idx == name_idx {
+            if globals[i].is_self != is_self || globals[i].vtype != vtype {
+                return -1
+            }
+            return globals[i].aux_idx.to_i64()
+        }
+    }
+    if globals.len() >= PC_MAX_GLOBALS { return -1 }
+    let aux_idx = 2u64 + globals.len()
+    globals.push(CallGlobalRef { name_idx, is_self, vtype, aux_idx })
+    aux_idx.to_i64()
+}
+
+priv fn call_lookup_global_val(w: World, gdict: u64, names_base: u64,
+    name_idx: u64) -> Val {
+    if gdict == 0 || !is_exact(w, ptr(gdict), T_DICT) { return NULL }
+    let name = ldv(w, names_base + name_idx)
+    if !is_exact(w, name, T_STR) { return NULL }
+    let keys = ld(w, gdict + DICT_KEYS)
+    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return NULL }
+    let e = dict_find_str(w, gdict, name.bits, str_hash(w, name.bits))
+    if e == 0 { return NULL }
+    ldv(w, e + E_VALUE)
+}
+
+priv fn call_record_target(dst: u64, sp: u64, stk_ty: [u8; 12], def_mask: u64,
+    mut pc_depth: Vec<i64>, mut pc_stk: Vec<[u8; 12]>,
+    mut pc_def: Vec<u64>) -> bool {
+    if pc_depth[dst] >= 0 {
+        if pc_depth[dst].to_u64() != sp { return false }
+        for k in 0..sp {
+            if pc_stk[dst][k] != stk_ty[k] { return false }
+        }
+        pc_def[dst] = pc_def[dst] & def_mask
+        return true
+    }
+    pc_depth[dst] = sp.to_i64()
+    let snap: [u8; 12] = [0u8; 12]
+    for k in 0..sp { snap[k] = stk_ty[k] }
+    pc_stk[dst] = snap
+    pc_def[dst] = def_mask
+    true
+}
+
+priv fn call_build_plan_with_ret(w: World, func: u64, code: u64, argc: u64,
+    arg_tys: [u8; 6], hint_ret: u8, mut structural_fail: bool,
+    mut inferred_ret: u8) -> Option<CallPlan> {
+    structural_fail = true
+    inferred_ret = hint_ret
+    let ninstr = ld(w, code + CODE_NINSTR)
+    let nlocals = ld(w, code + CODE_NLOCALS)
+    if ninstr == 0 || ninstr > 200 || nlocals > PC_MAX_LOCALS
+        || argc > PC_MAX_ARGS || argc > nlocals {
+        return .None
+    }
+    if ld(w, code + CODE_NCELLS) != 0 || ld(w, code + CODE_NFREE) != 0
+        || ld(w, code + CODE_NHANDLERS) != 0 {
+        return .None
+    }
+    let instr = ld(w, code + CODE_INSTR)
+    let consts = ld(w, code + CODE_CONSTS) + TUPLE_ITEMS
+    let names = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+    let gdict = ld(w, func + FN_GLOBALS)
+
+    let local_ty: [u8; 12] = [0u8; 12]
+    let def_mask: u64 = 0
+    for i in 0..argc {
+        local_ty[i] = arg_tys[i]
+        def_mask |= 1u64 << i
+    }
+
+    let globals: Vec<CallGlobalRef> = []
+    let ir: Vec<CallIr> = []
+    let pc_to_ir: Vec<i64> = Vec.with_capacity(ninstr + 1)
+    let pc_depth: Vec<i64> = Vec.with_capacity(ninstr + 1)
+    let pc_stk: Vec<[u8; 12]> = Vec.with_capacity(ninstr + 1)
+    let pc_def: Vec<u64> = Vec.with_capacity(ninstr + 1)
+    for _ in 0..(ninstr + 1) {
+        pc_to_ir.push(-1)
+        pc_depth.push(-1)
+        pc_stk.push([0u8; 12])
+        pc_def.push(0u64)
+    }
+    let patches_ir: Vec<u64> = []
+    let patches_dst: Vec<u64> = []
+    let stk_ty: [u8; 12] = [0u8; 12]
+    let pend_sp: [u64; 6] = [0u64; 6]
+    let pend_n: u64 = 0
+
+    let sp: u64 = 0
+    let max_stack: u64 = 0
+    let ret_ty: u8 = 255u8
+    let has_ret = false
+    let has_self_call = false
+    let reachable = true
+    let pc: u64 = 0
+
+    while pc < ninstr {
+        if !reachable {
+            if pc_depth[pc] < 0 {
+                // Unreachable padding or dead tail after return: stop if rest unreachable.
+                let next_reach = for k in (pc + 1)..ninstr {
+                    if pc_depth[k] >= 0 { break k }
+                } else { ninstr }
+                if next_reach >= ninstr { break }
+                pc = next_reach
+                continue
+            }
+            sp = pc_depth[pc].to_u64()
+            for k in 0..sp { stk_ty[k] = pc_stk[pc][k] }
+            def_mask = pc_def[pc]
+            reachable = true
+        } else if pc_depth[pc] >= 0 {
+            if pc_depth[pc].to_u64() != sp { return .None }
+            for k in 0..sp {
+                if pc_stk[pc][k] != stk_ty[k] { return .None }
+            }
+            def_mask = def_mask & pc_def[pc]
+        } else {
+            pc_depth[pc] = sp.to_i64()
+            let snap: [u8; 12] = [0u8; 12]
+            for k in 0..sp { snap[k] = stk_ty[k] }
+            pc_stk[pc] = snap
+            pc_def[pc] = def_mask
+        }
+        pc_to_ir[pc] = ir.len().to_i64()
+        if ir.len() + 8 >= PC_MAX_IR { return .None }
+
+        let ins = ld(w, instr + pc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        pc += 1
+
+        match op {
+            OP_NOP | OP_CACHE => {},
+            OP_RESUME => {
+                if arg != 0 { return .None }
+            },
+            OP_PUSH_NULL => {
+                // Only valid immediately before LOAD_GLOBAL (value form) of self.
+                if pc >= ninstr || pend_n >= 6 { return .None }
+                let nxt = ld(w, instr + pc)
+                if (nxt & 0xFF) != OP_LOAD_GLOBAL || ((nxt >> 8) & 1) != 0 {
+                    return .None
+                }
+                let nidx = (nxt >> 8) >> 1
+                let gv = call_lookup_global_val(w, gdict, names, nidx)
+                if gv.bits != func {
+                    structural_fail = false
+                    return .None
+                }
+                if call_find_or_add_global(mut globals, nidx, true, JT_NONE) < 0 {
+                    return .None
+                }
+                pend_sp[pend_n] = sp
+                pend_n += 1
+                pc += 5
+            },
+            OP_LOAD_GLOBAL => {
+                pc += 4
+                if (arg & 1) != 0 {
+                    if pend_n >= 6 { return .None }
+                    let nidx = arg >> 1
+                    let gv = call_lookup_global_val(w, gdict, names, nidx)
+                    if gv.bits != func {
+                        structural_fail = false
+                        return .None
+                    }
+                    if call_find_or_add_global(mut globals, nidx, true, JT_NONE) < 0 {
+                        return .None
+                    }
+                    pend_sp[pend_n] = sp
+                    pend_n += 1
+                } else {
+                    if sp >= PC_MAX_STACK { return .None }
+                    let nidx = arg >> 1
+                    let gv = call_lookup_global_val(w, gdict, names, nidx)
+                    let vt = jit_val_type(w, gv)
+                    if vt == JT_NONE {
+                        structural_fail = false
+                        return .None
+                    }
+                    let aidx = call_find_or_add_global(mut globals, nidx, false, vt)
+                    if aidx < 0 { return .None }
+                    ir.push(CallIr { op: CIR_LOAD_GLOBAL, ty: vt, a: aidx.to_u64(), sp_before: sp, val: 0 })
+                    stk_ty[sp] = vt
+                    sp += 1
+                }
+            },
+            OP_CALL => {
+                pc += 3
+                if pend_n == 0 || arg != argc || sp < arg { return .None }
+                let base_sp = pend_sp[pend_n - 1]
+                if sp - arg != base_sp { return .None }
+                pend_n -= 1
+                // Recursive call arguments must match specialized parameter types.
+                for k in 0..argc {
+                    if stk_ty[base_sp + k] != arg_tys[k] {
+                        structural_fail = false
+                        return .None
+                    }
+                }
+                let eff_ret = if has_ret { ret_ty } else { hint_ret }
+                if eff_ret == JT_NONE { return .None }
+                ir.push(CallIr { op: CIR_CALL_SELF, ty: eff_ret, a: argc, sp_before: sp, val: 0 })
+                has_self_call = true
+                sp = base_sp
+                stk_ty[sp] = eff_ret
+                sp += 1
+            },
+            OP_LOAD_FAST | OP_LOAD_FAST_CHECK => {
+                if arg >= nlocals || sp >= PC_MAX_STACK { return .None }
+                if (def_mask & (1u64 << arg)) == 0 { return .None }
+                let lt = local_ty[arg]
+                if lt == JT_NONE { return .None }
+                ir.push(CallIr { op: CIR_LOAD_LOCAL, ty: lt, a: arg, sp_before: sp, val: 0 })
+                stk_ty[sp] = lt
+                sp += 1
+            },
+            OP_STORE_FAST => {
+                if arg >= nlocals || sp == 0 { return .None }
+                let vt = stk_ty[sp - 1]
+                if vt == JT_NONE { return .None }
+                if local_ty[arg] == JT_NONE {
+                    local_ty[arg] = vt
+                } else if local_ty[arg] != vt {
+                    structural_fail = false
+                    return .None
+                }
+                def_mask |= 1u64 << arg
+                ir.push(CallIr { op: CIR_STORE_LOCAL, ty: vt, a: arg, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_LOAD_CONST => {
+                if sp >= PC_MAX_STACK { return .None }
+                let cv = ldv(w, consts + arg)
+                let cty = jit_val_type(w, cv)
+                if cty == JT_NONE { return .None }
+                let cbits = jit_val_bits(w, cv, cty)
+                ir.push(CallIr { op: CIR_LOAD_CONST, ty: cty, a: 0, sp_before: sp, val: cbits })
+                stk_ty[sp] = cty
+                sp += 1
+            },
+            OP_BINARY_OP => {
+                pc += 1
+                if sp < 2 { return .None }
+                let lt = stk_ty[sp - 2]
+                let rt = stk_ty[sp - 1]
+                let is_tdiv = arg == BNB_TRUE_DIVIDE || arg == BNB_INPLACE_TRUE_DIVIDE
+                if lt == JT_FLOAT || rt == JT_FLOAT || is_tdiv {
+                    let fop = call_map_float_binop(arg)
+                    if fop == 0u8 { structural_fail = false; return .None }
+                    if lt != JT_FLOAT {
+                        ir.push(CallIr { op: CIR_I2F_UNDER, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    if rt != JT_FLOAT {
+                        ir.push(CallIr { op: CIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    ir.push(CallIr { op: fop, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = JT_FLOAT
+                    sp -= 1
+                } else {
+                    let iop = call_map_int_binop(arg)
+                    if iop == 0u8 { structural_fail = false; return .None }
+                    let rty = if lt == JT_BOOL && rt == JT_BOOL && jit_is_bitwise(arg) {
+                        JT_BOOL
+                    } else {
+                        JT_INT
+                    }
+                    ir.push(CallIr { op: iop, ty: rty, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = rty
+                    sp -= 1
+                }
+            },
+            OP_UNARY_NEGATIVE => {
+                if sp < 1 { return .None }
+                let st = stk_ty[sp - 1]
+                if st == JT_FLOAT {
+                    ir.push(CallIr { op: CIR_FNEG, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                } else {
+                    ir.push(CallIr { op: CIR_NEG, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 1] = JT_INT
+                }
+            },
+            OP_UNARY_INVERT => {
+                if sp < 1 || stk_ty[sp - 1] == JT_FLOAT { return .None }
+                ir.push(CallIr { op: CIR_INVERT, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                stk_ty[sp - 1] = JT_INT
+            },
+            OP_UNARY_NOT => {
+                if sp < 1 { return .None }
+                let st = stk_ty[sp - 1]
+                ir.push(CallIr { op: CIR_NOT, ty: st, a: 0, sp_before: sp, val: 0 })
+                stk_ty[sp - 1] = JT_BOOL
+            },
+            OP_COMPARE_OP => {
+                pc += 1
+                if sp < 2 { return .None }
+                let cmp = arg >> 4
+                if cmp > CMP_GE { return .None }
+                let lt = stk_ty[sp - 2]
+                let rt = stk_ty[sp - 1]
+                if lt == JT_FLOAT || rt == JT_FLOAT {
+                    if lt != JT_FLOAT {
+                        ir.push(CallIr { op: CIR_I2F_UNDER, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    if rt != JT_FLOAT {
+                        ir.push(CallIr { op: CIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    ir.push(CallIr { op: CIR_FCMP, ty: JT_BOOL, a: cmp, sp_before: sp, val: 0 })
+                } else {
+                    ir.push(CallIr { op: CIR_CMP, ty: JT_BOOL, a: cmp, sp_before: sp, val: 0 })
+                }
+                stk_ty[sp - 2] = JT_BOOL
+                sp -= 1
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                if sp < 1 || pend_n != 0 { return .None }
+                let dst = pc + arg
+                if dst >= ninstr { return .None }
+                let cty = stk_ty[sp - 1]
+                let jop = if op == OP_POP_JUMP_IF_FALSE { CIR_JZ } else { CIR_JNZ }
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(CallIr { op: jop, ty: cty, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+                if !call_record_target(dst, sp, stk_ty, def_mask, mut pc_depth, mut pc_stk, mut pc_def) {
+                    return .None
+                }
+            },
+            OP_JUMP_FORWARD => {
+                if pend_n != 0 { return .None }
+                let dst = pc + arg
+                if dst >= ninstr { return .None }
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(CallIr { op: CIR_JMP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                if !call_record_target(dst, sp, stk_ty, def_mask, mut pc_depth, mut pc_stk, mut pc_def) {
+                    return .None
+                }
+                reachable = false
+            },
+            OP_JUMP_BACKWARD | OP_JUMP_BACKWARD_NO_INTERRUPT => {
+                if sp != 0 || pend_n != 0 { return .None }
+                let dst = pc - arg
+                if dst >= pc || pc_to_ir[dst] < 0 || pc_depth[dst] != 0 { return .None }
+                ir.push(CallIr { op: CIR_BACK_BUDGET, ty: JT_NONE, a: pc_to_ir[dst].to_u64(), sp_before: 0, val: 0 })
+                reachable = false
+            },
+            OP_POP_TOP => {
+                if sp < 1 { return .None }
+                ir.push(CallIr { op: CIR_POP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_COPY => {
+                if arg == 0 || arg > sp || sp >= PC_MAX_STACK { return .None }
+                let ct = stk_ty[sp - arg]
+                ir.push(CallIr { op: CIR_DUP, ty: ct, a: arg, sp_before: sp, val: 0 })
+                stk_ty[sp] = ct
+                sp += 1
+            },
+            OP_SWAP => {
+                if arg < 2 || arg > sp { return .None }
+                let top_ty = stk_ty[sp - 1]
+                let oth_ty = stk_ty[sp - arg]
+                stk_ty[sp - 1] = oth_ty
+                stk_ty[sp - arg] = top_ty
+                let flags: u8 = (if top_ty == JT_FLOAT { 1u8 } else { 0u8 })
+                    | (if oth_ty == JT_FLOAT { 2u8 } else { 0u8 })
+                ir.push(CallIr { op: CIR_SWAP, ty: flags, a: arg, sp_before: sp, val: 0 })
+            },
+            OP_RETURN_VALUE => {
+                if sp != 1 || pend_n != 0 { return .None }
+                let rt = stk_ty[0]
+                if rt == JT_NONE { return .None }
+                if !has_ret {
+                    ret_ty = rt
+                    has_ret = true
+                    if has_self_call && rt != hint_ret {
+                        inferred_ret = rt
+                        structural_fail = false
+                        return .None
+                    }
+                } else if ret_ty != rt {
+                    structural_fail = false
+                    return .None
+                }
+                ir.push(CallIr { op: CIR_RET, ty: rt, a: 0, sp_before: 1, val: 0 })
+                sp = 0
+                reachable = false
+            },
+            OP_RETURN_CONST => {
+                if sp != 0 || pend_n != 0 { return .None }
+                let cv = ldv(w, consts + arg)
+                if cv.bits == NONE.bits {
+                    if !has_ret {
+                        ret_ty = JT_NONE
+                        has_ret = true
+                        if has_self_call { return .None }
+                    } else if ret_ty != JT_NONE {
+                        structural_fail = false
+                        return .None
+                    }
+                    ir.push(CallIr { op: CIR_RET, ty: JT_NONE, a: 0, sp_before: 0, val: 0 })
+                    reachable = false
+                } else {
+                    let cty = jit_val_type(w, cv)
+                    if cty == JT_NONE { return .None }
+                    if !has_ret {
+                        ret_ty = cty
+                        has_ret = true
+                        if has_self_call && cty != hint_ret {
+                            inferred_ret = cty
+                            structural_fail = false
+                            return .None
+                        }
+                    } else if ret_ty != cty {
+                        structural_fail = false
+                        return .None
+                    }
+                    let cbits = jit_val_bits(w, cv, cty)
+                    ir.push(CallIr { op: CIR_LOAD_CONST, ty: cty, a: 0, sp_before: 0, val: cbits })
+                    ir.push(CallIr { op: CIR_RET, ty: cty, a: 0, sp_before: 1, val: 0 })
+                    if max_stack < 1 { max_stack = 1 }
+                    reachable = false
+                }
+            },
+            _ => return .None,
+        }
+        if sp > max_stack { max_stack = sp }
+    }
+    if !has_ret || reachable || pend_n != 0 { return .None }
+    for i in 0..patches_ir.len() {
+        let target_ir = pc_to_ir[patches_dst[i]]
+        if target_ir < 0 { return .None }
+        ir[patches_ir[i]].a = target_ir.to_u64()
+    }
+    .Some(CallPlan {
+        argc,
+        nlocals,
+        max_stack,
+        arg_tys,
+        ret_ty,
+        has_self_call,
+        globals,
+        ir,
+    })
+}
+
+priv fn call_build_plan(w: World, func: u64, code: u64, argc: u64,
+    arg_tys: [u8; 6], mut structural_fail: bool) -> Option<CallPlan> {
+    let hint = if argc > 0 { arg_tys[0] } else { JT_INT }
+    let inferred: u8 = hint
+    let p = call_build_plan_with_ret(w, func, code, argc, arg_tys, hint,
+        mut structural_fail, mut inferred)
+    if p is .Some(_) { return p }
+    if !structural_fail && inferred != hint {
+        return call_build_plan_with_ret(w, func, code, argc, arg_tys, inferred,
+            mut structural_fail, mut inferred)
+    }
+    .None
+}
+
+priv fn call_sig_bits(argc: u64, arg_tys: [u8; 6]) -> (u8, u8, u64) {
+    let t0 = if argc > 0 { arg_tys[0] } else { JT_NONE }
+    let t1 = if argc > 1 { arg_tys[1] } else { JT_NONE }
+    let extra: u64 = 0
+    for i in 2..argc {
+        extra |= (arg_tys[i].to_u64() & 3) << ((i - 2) * 2)
+    }
+    (t0, t1, extra)
+}
+
+priv fn call_compile_entry(w: World, func: u64, code: u64, code_id: u64,
+    key: u64, argc: u64, arg_tys: [u8; 6], mut structural_fail: bool)
+    -> Option<JitEntry> needs { Sys } {
+    let arch = jit_host_arch()
+    if arch == 0 { return .None }
+    let .Some(plan) = call_build_plan(w, func, code, argc, arg_tys, mut structural_fail) else {
+        return .None
+    }
+    let bytes: Vec<u8> = if arch == 1 {
+        jit_call_emit_arm64(plan)
+    } else if arch == 2 {
+        jit_call_emit_x64(plan)
+    } else {
+        []
+    }
+    if bytes.len() == 0 { return .None }
+    let fn_addr = jit_host_alloc(bytes.view_of())
+    if fn_addr == 0 { return .None }
+    .Some(JitEntry {
+        code_id,
+        loop_pc: 0,
+        key,
+        fn_addr,
+        code_len: bytes.len(),
+        is_while: false,
+        loop_kind: JLK_PURE_CALL,
+        elem_ty0: if argc > 0 { arg_tys[0] } else { JT_NONE },
+        elem_ty1: if argc > 1 { arg_tys[1] } else { JT_NONE },
+        needs_builtin_range: false,
+        has_globals: plan.globals.len() > 0,
+        has_calls: false,
+        vars: [],
+        attrs: [],
+        guards: [],
+        gen_ir: [],
+        exit_pcs: [],
+        zero_deopts: 0u32,
+        skip_rem: 0u32,
+        call_argc: argc.to_u8(),
+        call_ret_ty: plan.ret_ty,
+        call_replays: 0u8,
+        call_arg_tys: arg_tys,
+        call_globals: plan.globals,
+    })
+}
+
+/// Quick structural scan to reject obviously impure code objects (e.g. methods
+/// using LOAD_ATTR/STORE_ATTR, containers, or exceptions) even when called with
+/// non-primitive arguments like `self`.
+priv fn call_code_is_structurally_impure(w: World, code: u64, instr: u64,
+    ninstr: u64) -> bool {
+    if ninstr == 0 || ninstr > 200 || ld(w, code + CODE_NLOCALS) > PC_MAX_LOCALS
+        || ld(w, code + CODE_NCELLS) != 0 || ld(w, code + CODE_NFREE) != 0
+        || ld(w, code + CODE_NHANDLERS) != 0 {
+        return true
+    }
+    let pc: u64 = 0
+    while pc < ninstr {
+        let op = ld(w, instr + pc) & 0xFF
+        pc += 1
+        match op {
+            OP_NOP | OP_CACHE | OP_RESUME | OP_PUSH_NULL | OP_LOAD_FAST
+                | OP_LOAD_FAST_CHECK | OP_STORE_FAST | OP_LOAD_CONST
+                | OP_UNARY_NEGATIVE | OP_UNARY_INVERT | OP_UNARY_NOT
+                | OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE | OP_JUMP_FORWARD
+                | OP_JUMP_BACKWARD | OP_JUMP_BACKWARD_NO_INTERRUPT
+                | OP_POP_TOP | OP_COPY | OP_SWAP | OP_RETURN_VALUE
+                | OP_RETURN_CONST => {},
+            OP_BINARY_OP | OP_COMPARE_OP => { pc += 1 },
+            OP_CALL => { pc += 3 },
+            OP_LOAD_GLOBAL => { pc += 4 },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Runs `func` natively on `n` arguments that start at word `args` with
+/// explicit `budget` (exposed privately for forced-replay tests).
+priv fn jit_try_call_budget(w: World, mut t: Thread, func: u64, args: u64,
+    n: u64, budget: i64) -> NativeCall needs { Sys } {
+    if func == 0 || switched_off(w, OFF_CALLS) { return .Miss }
+    if world_shared(w) || t.tracing != 0 || t.profile_func.bits != 0
+        || ld(w, G_MON_ACTIVE) != 0 || ld(w, G_EVAL_BREAKER) != 0 {
+        return .Miss
+    }
+    if n > PC_MAX_ARGS || ld(w, func + FN_CLOSURE) != 0 { return .Miss }
+    let code = ld(w, func + FN_CODE)
+    if (ld(w, code + CODE_FLAGS) & CO_ANY_GENERATOR) != 0 { return .Miss }
+    let code_id = ld(w, code + CODE_ID)
+    if code_id == 0 { return .Miss }
+    let instr = ld(w, code + CODE_INSTR)
+    let ninstr = ld(w, code + CODE_NINSTR)
+    if (ld(w, instr + ninstr + 6) & CODE_PURE_CALL_NO_JIT) != 0 { return .Miss }
+
+    // Recursion depth check: leave interpreter in charge when already at limit.
+    let rec_lim = ld(w, G_RECURSION_LIMIT)
+    if t.depth >= rec_lim { return .Replay }
+    let depth_rem = rec_lim - t.depth
+    if depth_rem > PC_MAX_NATIVE_DEPTH { depth_rem = PC_MAX_NATIVE_DEPTH }
+
+    // Unbox & type-check arguments before lookup/compile.
+    let arg_tys: [u8; 6] = [0u8; 6]
+    let regs: [i64; 12] = [0i64; 12]
+    for i in 0..n {
+        let av = ldv(w, args + i)
+        let ty = jit_val_type(w, av)
+        if ty == JT_NONE {
+            if call_code_is_structurally_impure(w, code, instr, ninstr) {
+                let _ = mem_or(w, instr + ninstr + 6, CODE_PURE_CALL_NO_JIT)
+                return .Miss
+            }
+            return .Replay
+        }
+        arg_tys[i] = ty
+        regs[i] = jit_val_bits(w, av, ty)
+    }
+
+    let (t0, t1, extra) = call_sig_bits(n, arg_tys)
+    let key = jit_make_key(code_id, JLK_PURE_CALL, t0, t1, extra)
+    let idx: u64 = 0
+    if t.jit_index.lookup(key) is .Some(slot) {
+        if slot == 0 { return .Miss }
+        idx = slot - 1
+    } else {
+        let structural_fail = true
+        let .Some(entry) = call_compile_entry(w, func, code, code_id, key, n,
+            arg_tys, mut structural_fail) else {
+            if structural_fail {
+                let _ = mem_or(w, instr + ninstr + 6, CODE_PURE_CALL_NO_JIT)
+                t.jit_index.insert(key, 0)
+            }
+            return .Miss
+        }
+        idx = jit_cache_insert(mut t, move entry)
+    }
+    if t.jit_cache[idx].loop_kind != JLK_PURE_CALL
+        || t.jit_cache[idx].call_argc.to_u64() != n {
+        return .Miss
+    }
+
+    // Verify all guarded globals & self-recursion bindings at entry.
+    let aux: [i64; 8] = [0i64; 8]
+    aux[0] = depth_rem.to_i64()
+    aux[1] = budget
+    let nglob = t.jit_cache[idx].call_globals.len()
+    if nglob > 0 {
+        let gdict = ld(w, func + FN_GLOBALS)
+        let names = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+        for gi in 0..nglob {
+            let gr = t.jit_cache[idx].call_globals[gi]
+            let gv = call_lookup_global_val(w, gdict, names, gr.name_idx)
+            if gr.is_self {
+                if gv.bits != func { return .Replay }
+            } else {
+                let vt = jit_val_type(w, gv)
+                if vt != gr.vtype { return .Replay }
+                aux[gr.aux_idx] = jit_val_bits(w, gv, vt)
+            }
+        }
+    }
+
+    let fn_addr = t.jit_cache[idx].fn_addr
+    let ret_ty = t.jit_cache[idx].call_ret_ty
+    t.jit_active_depth += 1
+    let rc = jit_host_call(fn_addr, mut regs, mut aux)
+    t.jit_active_depth -= 1
+    jit_drain_deferred(mut t)
+
+    if rc != 0 {
+        let reps = t.jit_cache[idx].call_replays + 1u8
+        t.jit_cache[idx].call_replays = reps
+        if reps >= 2u8 {
+            t.jit_index.insert(key, 0)
+        }
+        return .Replay
+    }
+    let out = if ret_ty == JT_INT {
+        imm(regs[0])
+    } else if ret_ty == JT_BOOL {
+        bool_val(regs[0] != 0)
+    } else if ret_ty == JT_FLOAT {
+        float_new(w, mut t, f64.from_bits(regs[0].to_u64()))
+    } else {
+        NONE
+    }
+    .Done(out)
+}
+
 /// Runs `func` natively on `n` arguments that start at word `args`. The
-/// argument count fits the code object and there are no keywords. The owner
-/// checks generators, tracing, `world_shared` and `OFF_CALLS` here.
+/// argument count fits the code object and there are no keywords. Checks
+/// generators, tracing, `world_shared`, recursion limit, and `OFF_CALLS`.
 @inline
 pub fn jit_try_call(w: World, mut t: Thread, func: u64, args: u64, n: u64)
     -> NativeCall needs { Sys } {
-    .Miss
+    jit_try_call_budget(w, mut t, func, args, n, PC_DEFAULT_BUDGET)
 }

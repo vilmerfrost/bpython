@@ -1,0 +1,448 @@
+/// Native ARM64 (AArch64) machine-code emitter for L04 pure Python calls.
+///
+/// Wrapper ABI: `int64_t wrapper(int64_t *regs /* x0 */, int64_t *aux /* x1 */)`
+///   regs[0..argc-1] = unboxed inputs; regs[0] = unboxed return value on rc == 0
+///   aux[0] = depth_rem, aux[1] = budget, aux[2..7] = guarded global values
+///   returns 0 (.Done) or 1 (.Replay)
+///
+/// Internal recursive `inner` ABI:
+///   inputs:  x0..x{argc-1} (int/bool) or d0..d{argc-1} (float)
+///   globals: x20 = aux ptr, x21 = depth_rem, x22 = budget
+///   outputs: x0 (or d0) = return value, x1 = status (0 = OK, 1 = REPLAY)
+///   frame:   [sp + 0..8*nlocals) locals, [sp + 8*nlocals..fp_off) stack,
+///            [sp + fp_off, fp_off + 8] saved (x29, x30)
+namespace bpython
+
+fn pc_a64_sbfx_check(mut buf: Vec<u8>, rd: u32,
+    mut replay_fix: Vec<(u64, u32)>) {
+    // Exact 51-bit signed immediate check: SBFX x2, rd, #0, #51; CMP x2, rd; B.NE replay
+    a64_push(mut buf, 0x9340_C800u32 | (rd << 5) | 2u32)
+    a64_push(mut buf, 0xEB00_001Fu32 | (rd << 16) | (2u32 << 5))
+    replay_fix.push((buf.len(), 0x5400_0001u32))
+    a64_push(mut buf, 0x5400_0001u32)
+}
+
+fn pc_a64_bcond_replay(mut buf: Vec<u8>, cond: u32,
+    mut replay_fix: Vec<(u64, u32)>) {
+    replay_fix.push((buf.len(), 0x5400_0000u32 | cond))
+    a64_push(mut buf, 0x5400_0000u32 | cond)
+}
+
+fn pc_a64_cbz_replay(mut buf: Vec<u8>, rt: u32,
+    mut replay_fix: Vec<(u64, u32)>) {
+    replay_fix.push((buf.len(), 0xB400_0000u32 | rt))
+    a64_push(mut buf, 0xB400_0000u32 | rt)
+}
+
+fn pc_a64_emit_int_binop(mut buf: Vec<u8>, op: u8, stk_base: u32, sp: u64,
+    mut replay_fix: Vec<(u64, u32)>) {
+    let lhs_w = stk_base + (sp - 2).to_u32()
+    let rhs_w = stk_base + (sp - 1).to_u32()
+    a64_ldr_uimm(mut buf, 0u32, 31u32, lhs_w)
+    a64_ldr_uimm(mut buf, 1u32, 31u32, rhs_w)
+    match op {
+        CIR_ADD => {
+            a64_push(mut buf, 0x8B01_0000u32) // add x0, x0, x1
+            pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+        },
+        CIR_SUB => {
+            a64_push(mut buf, 0xCB01_0000u32) // sub x0, x0, x1
+            pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+        },
+        CIR_MUL => {
+            a64_push(mut buf, 0x9B41_7C02u32) // smulh x2, x0, x1
+            a64_push(mut buf, 0x9B01_7C03u32) // mul x3, x0, x1
+            a64_push(mut buf, 0x937F_FC60u32) // asr x0, x3, #63
+            a64_push(mut buf, 0xEB00_005Fu32) // cmp x2, x0
+            pc_a64_bcond_replay(mut buf, 1u32, mut replay_fix)
+            a64_mov(mut buf, 0u32, 3u32)
+            pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+        },
+        CIR_AND => a64_push(mut buf, 0x8A01_0000u32),
+        CIR_OR => a64_push(mut buf, 0xAA01_0000u32),
+        CIR_XOR => a64_push(mut buf, 0xCA01_0000u32),
+        CIR_RSHIFT => {
+            a64_push(mut buf, 0xF101_003Fu32) // cmp x1, #64 (unsigned: <0 or >=64 -> hs)
+            pc_a64_bcond_replay(mut buf, 2u32, mut replay_fix)
+            a64_push(mut buf, 0x9AC1_2800u32) // asrv x0, x0, x1
+        },
+        CIR_LSHIFT => {
+            a64_push(mut buf, 0xF100_C83Fu32) // cmp x1, #50
+            pc_a64_bcond_replay(mut buf, 2u32, mut replay_fix)
+            a64_push(mut buf, 0x9AC1_2003u32) // lslv x3, x0, x1
+            a64_push(mut buf, 0x9AC1_2862u32) // asrv x2, x3, x1
+            a64_push(mut buf, 0xEB00_005Fu32) // cmp x2, x0
+            pc_a64_bcond_replay(mut buf, 1u32, mut replay_fix)
+            a64_mov(mut buf, 0u32, 3u32)
+            pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+        },
+        CIR_FLOORDIV => {
+            pc_a64_cbz_replay(mut buf, 1u32, mut replay_fix)
+            a64_push(mut buf, 0x9AC1_0C02u32) // sdiv x2, x0, x1
+            a64_push(mut buf, 0x9B01_8043u32) // msub x3, x2, x1, x0
+            a64_push(mut buf, 0xB400_00A3u32) // cbz x3, +5
+            a64_push(mut buf, 0xCA01_0064u32) // eor x4, x3, x1
+            a64_push(mut buf, 0xF100_009Fu32) // cmp x4, #0
+            a64_push(mut buf, 0x5400_004Au32) // b.ge +2
+            a64_push(mut buf, 0xD100_0442u32) // sub x2, x2, #1
+            a64_mov(mut buf, 0u32, 2u32)
+            pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+        },
+        _ => { // CIR_MOD
+            pc_a64_cbz_replay(mut buf, 1u32, mut replay_fix)
+            a64_push(mut buf, 0x9AC1_0C02u32) // sdiv x2, x0, x1
+            a64_push(mut buf, 0x9B01_8043u32) // msub x3, x2, x1, x0
+            a64_push(mut buf, 0xB400_00A3u32) // cbz x3, +5
+            a64_push(mut buf, 0xCA01_0064u32) // eor x4, x3, x1
+            a64_push(mut buf, 0xF100_009Fu32) // cmp x4, #0
+            a64_push(mut buf, 0x5400_004Au32) // b.ge +2
+            a64_push(mut buf, 0x8B01_0063u32) // add x3, x3, x1
+            a64_mov(mut buf, 0u32, 3u32)
+        },
+    }
+    a64_str_uimm(mut buf, 0u32, 31u32, lhs_w)
+}
+
+fn pc_a64_emit_float_binop(mut buf: Vec<u8>, op: u8, stk_base: u32, sp: u64,
+    mut replay_fix: Vec<(u64, u32)>) {
+    let lhs_w = stk_base + (sp - 2).to_u32()
+    let rhs_w = stk_base + (sp - 1).to_u32()
+    a64_fldr_uimm(mut buf, 0u32, 31u32, lhs_w)
+    a64_fldr_uimm(mut buf, 1u32, 31u32, rhs_w)
+    if op == CIR_FDIV {
+        a64_push(mut buf, 0x1E60_2028u32) // fcmp d1, #0.0
+        pc_a64_bcond_replay(mut buf, 0u32, mut replay_fix) // b.eq replay
+    }
+    let base: u32 = match op {
+        CIR_FADD => 0x1E61_2800u32,
+        CIR_FSUB => 0x1E61_3800u32,
+        CIR_FMUL => 0x1E61_0800u32,
+        _ => 0x1E61_1800u32,
+    }
+    a64_push(mut buf, base)
+    a64_fstr_uimm(mut buf, 0u32, 31u32, lhs_w)
+}
+
+pub fn jit_call_emit_arm64(plan: CallPlan) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(640)
+    let replay_fix: Vec<(u64, u32)> = []
+    let ret_fix: Vec<u64> = []
+    let jmp_fix: Vec<(u64, u32, u64)> = []
+    let self_bl_fix: Vec<u64> = []
+    let fconst_fix: Vec<(u64, u32, u64)> = []
+    let ir_off: Vec<u64> = Vec.with_capacity(plan.ir.len() + 1)
+
+    let stk_base = plan.nlocals.to_u32()
+    let raw_bytes = ((plan.nlocals + plan.max_stack) * 8).to_u32()
+    let fp_off = (raw_bytes + 15u32) & 0xFFFF_FFF0u32
+    let frame_sz = fp_off + 16u32
+    let fp_imm7 = (fp_off >> 3) & 0x7Fu32
+
+    // ---- Wrapper prologue: save x29, x30, x19..x22 (48 bytes, 16-byte aligned) ----
+    a64_push(mut buf, 0xA9BF_7BFDu32) // stp x29, x30, [sp, #-16]!
+    a64_push(mut buf, 0xA9BF_53F3u32) // stp x19, x20, [sp, #-16]!
+    a64_push(mut buf, 0xA9BF_5BF5u32) // stp x21, x22, [sp, #-16]!
+    a64_mov(mut buf, 19u32, 0u32)     // x19 = regs
+    a64_mov(mut buf, 20u32, 1u32)     // x20 = aux
+    a64_ldr_uimm(mut buf, 21u32, 20u32, 0u32) // x21 = depth_rem
+    a64_ldr_uimm(mut buf, 22u32, 20u32, 1u32) // x22 = budget
+    for i in 0..plan.argc {
+        if plan.arg_tys[i] == JT_FLOAT {
+            a64_fldr_uimm(mut buf, i.to_u32(), 19u32, i.to_u32())
+        } else {
+            a64_ldr_uimm(mut buf, i.to_u32(), 19u32, i.to_u32())
+        }
+    }
+    let wrap_bl_at = buf.len()
+    a64_push(mut buf, 0x9400_0000u32) // bl inner (patched)
+    let wrap_cbnz_at = buf.len()
+    a64_push(mut buf, 0xB500_0001u32) // cbnz x1, wrap_replay (patched)
+    if plan.ret_ty == JT_FLOAT {
+        a64_fstr_uimm(mut buf, 0u32, 19u32, 0u32)
+    } else if plan.ret_ty != JT_NONE {
+        a64_str_uimm(mut buf, 0u32, 19u32, 0u32)
+    }
+    a64_mov_imm64(mut buf, 0u32, 0)
+    let wrap_b_ep = buf.len()
+    a64_push(mut buf, 0x1400_0000u32) // b wrap_epilogue (patched)
+
+    let wrap_replay_off = buf.len()
+    a64_mov_imm64(mut buf, 0u32, 1)
+
+    let wrap_ep_off = buf.len()
+    a64_push(mut buf, 0xA8C1_5BF5u32) // ldp x21, x22, [sp], #16
+    a64_push(mut buf, 0xA8C1_53F3u32) // ldp x19, x20, [sp], #16
+    a64_push(mut buf, 0xA8C1_7BFDu32) // ldp x29, x30, [sp], #16
+    a64_push(mut buf, 0xD65F_03C0u32) // ret
+
+    // ---- Inner recursive entry ----
+    let inner_off = buf.len()
+    let d_wbl = ((inner_off.to_i64() - wrap_bl_at.to_i64()) >> 2).to_u32()
+    a64_patch_u32(mut buf, wrap_bl_at, 0x9400_0000u32 | (d_wbl & 0x03FF_FFFFu32))
+    let d_wrep = ((wrap_replay_off.to_i64() - wrap_cbnz_at.to_i64()) >> 2).to_u32()
+    a64_patch_u32(mut buf, wrap_cbnz_at, 0xB500_0001u32 | ((d_wrep & 0x7_FFFFu32) << 5))
+    let d_wep = ((wrap_ep_off.to_i64() - wrap_b_ep.to_i64()) >> 2).to_u32()
+    a64_patch_u32(mut buf, wrap_b_ep, 0x1400_0000u32 | (d_wep & 0x03FF_FFFFu32))
+
+    // Allocate frame & save (x29, x30) at exact slot [sp + fp_off].
+    a64_push(mut buf, 0xD100_03FFu32 | (frame_sz << 10))
+    a64_push(mut buf, 0xA900_7BFDu32 | (fp_imm7 << 15))
+
+    // Depth & budget guards (before any work).
+    a64_push(mut buf, 0xF100_06B5u32) // subs x21, x21, #1
+    pc_a64_bcond_replay(mut buf, 11u32, mut replay_fix) // b.lt inner_replay
+    a64_push(mut buf, 0xF100_06D6u32) // subs x22, x22, #1
+    pc_a64_bcond_replay(mut buf, 13u32, mut replay_fix) // b.le inner_replay
+
+    // Spill arguments to local slots 0..argc-1.
+    for i in 0..plan.argc {
+        if plan.arg_tys[i] == JT_FLOAT {
+            a64_fstr_uimm(mut buf, i.to_u32(), 31u32, i.to_u32())
+        } else {
+            a64_str_uimm(mut buf, i.to_u32(), 31u32, i.to_u32())
+        }
+    }
+
+    // ---- Emit IR ----
+    for idx in 0..plan.ir.len() {
+        ir_off.push(buf.len())
+        let ins = plan.ir[idx]
+        let sp = ins.sp_before
+        match ins.op {
+            CIR_LOAD_LOCAL => {
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 31u32, ins.a.to_u32())
+                    a64_fstr_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                } else {
+                    a64_ldr_uimm(mut buf, 0u32, 31u32, ins.a.to_u32())
+                    a64_str_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                }
+            },
+            CIR_STORE_LOCAL => {
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 31u32, stk_base + (sp - 1).to_u32())
+                    a64_fstr_uimm(mut buf, 0u32, 31u32, ins.a.to_u32())
+                } else {
+                    a64_ldr_uimm(mut buf, 0u32, 31u32, stk_base + (sp - 1).to_u32())
+                    a64_str_uimm(mut buf, 0u32, 31u32, ins.a.to_u32())
+                }
+            },
+            CIR_LOAD_GLOBAL => {
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 20u32, ins.a.to_u32())
+                    a64_fstr_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                } else {
+                    a64_ldr_uimm(mut buf, 0u32, 20u32, ins.a.to_u32())
+                    a64_str_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                }
+            },
+            CIR_LOAD_CONST => {
+                if ins.ty == JT_FLOAT {
+                    fconst_fix.push((buf.len(), 0u32, ins.val.to_u64()))
+                    a64_push(mut buf, 0x5C00_0000u32) // ldr d0, [pc, #off]
+                    a64_fstr_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                } else {
+                    a64_mov_imm64(mut buf, 0u32, ins.val)
+                    a64_str_uimm(mut buf, 0u32, 31u32, stk_base + sp.to_u32())
+                }
+            },
+            CIR_ADD | CIR_SUB | CIR_MUL | CIR_AND | CIR_OR | CIR_XOR
+                | CIR_RSHIFT | CIR_LSHIFT | CIR_FLOORDIV | CIR_MOD => {
+                pc_a64_emit_int_binop(mut buf, ins.op, stk_base, sp, mut replay_fix)
+            },
+            CIR_FADD | CIR_FSUB | CIR_FMUL | CIR_FDIV => {
+                pc_a64_emit_float_binop(mut buf, ins.op, stk_base, sp, mut replay_fix)
+            },
+            CIR_I2F | CIR_I2F_UNDER => {
+                let slot = if ins.op == CIR_I2F { sp - 1 } else { sp - 2 }
+                let woff = stk_base + slot.to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, woff)
+                a64_push(mut buf, 0x9E62_0000u32) // scvtf d0, x0
+                a64_fstr_uimm(mut buf, 0u32, 31u32, woff)
+            },
+            CIR_NEG => {
+                let woff = stk_base + (sp - 1).to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, woff)
+                a64_push(mut buf, 0xCB00_03E0u32) // neg x0, x0
+                pc_a64_sbfx_check(mut buf, 0u32, mut replay_fix)
+                a64_str_uimm(mut buf, 0u32, 31u32, woff)
+            },
+            CIR_FNEG => {
+                let woff = stk_base + (sp - 1).to_u32()
+                a64_fldr_uimm(mut buf, 0u32, 31u32, woff)
+                a64_push(mut buf, 0x1E61_4000u32) // fneg d0, d0
+                a64_fstr_uimm(mut buf, 0u32, 31u32, woff)
+            },
+            CIR_INVERT => {
+                let woff = stk_base + (sp - 1).to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, woff)
+                a64_push(mut buf, 0xAA20_03E0u32) // mvn x0, x0
+                a64_str_uimm(mut buf, 0u32, 31u32, woff)
+            },
+            CIR_NOT => {
+                let woff = stk_base + (sp - 1).to_u32()
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 31u32, woff)
+                    a64_push(mut buf, 0x1E60_2008u32) // fcmp d0, #0.0
+                    a64_push(mut buf, 0x9A9F_17E0u32) // cset x0, eq
+                } else {
+                    a64_ldr_uimm(mut buf, 0u32, 31u32, woff)
+                    a64_push(mut buf, 0xF100_001Fu32) // cmp x0, #0
+                    a64_push(mut buf, 0x9A9F_17E0u32) // cset x0, eq
+                }
+                a64_str_uimm(mut buf, 0u32, 31u32, woff)
+            },
+            CIR_CMP => {
+                let lw = stk_base + (sp - 2).to_u32()
+                let rw = stk_base + (sp - 1).to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, lw)
+                a64_ldr_uimm(mut buf, 1u32, 31u32, rw)
+                a64_push(mut buf, 0xEB01_001Fu32) // cmp x0, x1
+                let cc = a64_cmp_cond(ins.a)
+                a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12))
+                a64_str_uimm(mut buf, 0u32, 31u32, lw)
+            },
+            CIR_FCMP => {
+                let lw = stk_base + (sp - 2).to_u32()
+                let rw = stk_base + (sp - 1).to_u32()
+                a64_fldr_uimm(mut buf, 0u32, 31u32, lw)
+                a64_fldr_uimm(mut buf, 1u32, 31u32, rw)
+                a64_push(mut buf, 0x1E61_2000u32) // fcmp d0, d1
+                let cc = a64_fcmp_cond(ins.a)
+                a64_push(mut buf, 0x9A9F_07E0u32 | ((cc ^ 1u32) << 12))
+                a64_str_uimm(mut buf, 0u32, 31u32, lw)
+            },
+            CIR_JZ | CIR_JNZ => {
+                let woff = stk_base + (sp - 1).to_u32()
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 31u32, woff)
+                    a64_push(mut buf, 0x1E60_2008u32)
+                    let base = if ins.op == CIR_JZ { 0x5400_0000u32 } else { 0x5400_0001u32 }
+                    jmp_fix.push((buf.len(), base, ins.a))
+                    a64_push(mut buf, base)
+                } else {
+                    a64_ldr_uimm(mut buf, 0u32, 31u32, woff)
+                    let base = if ins.op == CIR_JZ { 0xB400_0000u32 } else { 0xB500_0000u32 }
+                    jmp_fix.push((buf.len(), base, ins.a))
+                    a64_push(mut buf, base)
+                }
+            },
+            CIR_JMP => {
+                jmp_fix.push((buf.len(), 0x1400_0000u32, ins.a))
+                a64_push(mut buf, 0x1400_0000u32)
+            },
+            CIR_BACK_BUDGET => {
+                a64_push(mut buf, 0xF100_06D6u32) // subs x22, x22, #1
+                pc_a64_bcond_replay(mut buf, 13u32, mut replay_fix) // b.le inner_replay
+                jmp_fix.push((buf.len(), 0x1400_0000u32, ins.a))
+                a64_push(mut buf, 0x1400_0000u32)
+            },
+            CIR_POP => {},
+            CIR_DUP => {
+                let sw = stk_base + (sp - ins.a).to_u32()
+                let dw = stk_base + sp.to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, sw)
+                a64_str_uimm(mut buf, 0u32, 31u32, dw)
+            },
+            CIR_SWAP => {
+                let tw = stk_base + (sp - 1).to_u32()
+                let ow = stk_base + (sp - ins.a).to_u32()
+                a64_ldr_uimm(mut buf, 0u32, 31u32, tw)
+                a64_ldr_uimm(mut buf, 1u32, 31u32, ow)
+                a64_str_uimm(mut buf, 1u32, 31u32, tw)
+                a64_str_uimm(mut buf, 0u32, 31u32, ow)
+            },
+            CIR_CALL_SELF => {
+                let base_sp = sp - ins.a
+                for k in 0..ins.a {
+                    let aw = stk_base + (base_sp + k).to_u32()
+                    if plan.arg_tys[k] == JT_FLOAT {
+                        a64_fldr_uimm(mut buf, k.to_u32(), 31u32, aw)
+                    } else {
+                        a64_ldr_uimm(mut buf, k.to_u32(), 31u32, aw)
+                    }
+                }
+                self_bl_fix.push(buf.len())
+                a64_push(mut buf, 0x9400_0000u32) // bl inner
+                replay_fix.push((buf.len(), 0xB500_0001u32)) // cbnz x1, inner_replay
+                a64_push(mut buf, 0xB500_0001u32)
+                let rw = stk_base + base_sp.to_u32()
+                if ins.ty == JT_FLOAT {
+                    a64_fstr_uimm(mut buf, 0u32, 31u32, rw)
+                } else {
+                    a64_str_uimm(mut buf, 0u32, 31u32, rw)
+                }
+            },
+            CIR_RET => {
+                if ins.ty == JT_FLOAT {
+                    a64_fldr_uimm(mut buf, 0u32, 31u32, stk_base)
+                } else if ins.ty != JT_NONE {
+                    a64_ldr_uimm(mut buf, 0u32, 31u32, stk_base)
+                }
+                ret_fix.push(buf.len())
+                a64_push(mut buf, 0x1400_0000u32) // b inner_ret
+            },
+            _ => return [],
+        }
+    }
+    ir_off.push(buf.len())
+
+    // ---- Inner normal return ----
+    let inner_ret_off = buf.len()
+    a64_push(mut buf, 0x9100_06B5u32) // add x21, x21, #1 (restore depth_rem)
+    a64_mov_imm64(mut buf, 1u32, 0)   // x1 = 0 (OK)
+    a64_push(mut buf, 0xA940_7BFDu32 | (fp_imm7 << 15)) // ldp x29, x30, [sp, #fp_off]
+    a64_push(mut buf, 0x9100_03FFu32 | (frame_sz << 10)) // add sp, sp, #frame_sz
+    a64_push(mut buf, 0xD65F_03C0u32) // ret
+
+    // ---- Inner replay unwind ----
+    let inner_replay_off = buf.len()
+    a64_mov_imm64(mut buf, 1u32, 1)   // x1 = 1 (REPLAY)
+    a64_push(mut buf, 0xA940_7BFDu32 | (fp_imm7 << 15)) // ldp x29, x30, [sp, #fp_off]
+    a64_push(mut buf, 0x9100_03FFu32 | (frame_sz << 10)) // add sp, sp, #frame_sz
+    a64_push(mut buf, 0xD65F_03C0u32) // ret
+
+    // ---- 8-byte aligned float literal pool ----
+    if fconst_fix.len() > 0 {
+        if (buf.len() & 7) != 0 { a64_push(mut buf, 0xD503_201Fu32) }
+        let pool_vals: Vec<u64> = []
+        let pool_offs: Vec<u64> = []
+        for (at, dst_d, bits) in fconst_fix {
+            let found_off: u64 = 0
+            let found = for pi in 0..pool_vals.len() {
+                if pool_vals[pi] == bits { found_off = pool_offs[pi]; break true }
+            } else { false }
+            if !found {
+                found_off = buf.len()
+                pool_vals.push(bits)
+                pool_offs.push(found_off)
+                a64_push_u64(mut buf, bits)
+            }
+            let d = ((found_off.to_i64() - at.to_i64()) >> 2).to_u32()
+            a64_patch_u32(mut buf, at, 0x5C00_0000u32 | ((d & 0x7_FFFFu32) << 5) | dst_d)
+        }
+    }
+
+    for at in self_bl_fix {
+        let d = ((inner_off.to_i64() - at.to_i64()) >> 2).to_u32()
+        a64_patch_u32(mut buf, at, 0x9400_0000u32 | (d & 0x03FF_FFFFu32))
+    }
+    for at in ret_fix {
+        let d = ((inner_ret_off.to_i64() - at.to_i64()) >> 2).to_u32()
+        a64_patch_u32(mut buf, at, 0x1400_0000u32 | (d & 0x03FF_FFFFu32))
+    }
+    for (at, base) in replay_fix {
+        let d = ((inner_replay_off.to_i64() - at.to_i64()) >> 2).to_u32()
+        a64_patch_u32(mut buf, at, base | ((d & 0x7_FFFFu32) << 5))
+    }
+    for (at, base, tir) in jmp_fix {
+        let dst = ir_off[tir]
+        let d = ((dst.to_i64() - at.to_i64()) >> 2).to_u32()
+        if (base & 0xFC00_0000u32) == 0x1400_0000u32 {
+            a64_patch_u32(mut buf, at, base | (d & 0x03FF_FFFFu32))
+        } else {
+            a64_patch_u32(mut buf, at, base | ((d & 0x7_FFFFu32) << 5))
+        }
+    }
+    buf
+}

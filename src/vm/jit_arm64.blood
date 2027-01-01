@@ -313,6 +313,52 @@ fn a64_emit_unbox_val(mut buf: Vec<u8>, ty: u8, rd: u32,
     }
 }
 
+fn a64_emit_fsin(mut buf: Vec<u8>, plan: JitPlan, sp: u64,
+    mut deopt_fix: Vec<(u64, u32)>) {
+    let slot = sp - 1
+    let nvars = plan.vars.len()
+    let da = if slot < 5 { 2u32 + slot.to_u32() } else {
+        a64_load_fstk(mut buf, 0u32, slot); 0u32
+    }
+    // Guard finite (not Inf/NaN): (bits << 1) < 0xFFE0_0000_0000_0000.
+    a64_push(mut buf, 0x9E66_0000u32 | (da << 5)) // fmov x0, da
+    a64_push(mut buf, 0xD37F_F800u32) // lsl x0, x0, #1
+    a64_push(mut buf, 0xD2E0_0000u32 | (0xFFE0u32 << 5) | 2u32) // movz x2, #0xFFE0, lsl #48
+    a64_push(mut buf, 0xEB02_001Fu32) // cmp x0, x2
+    a64_emit_bcond_deopt(mut buf, 2u32, mut deopt_fix) // b.hs deopt
+    a64_fmov_dd(mut buf, 0u32, da)
+    for v in 0..nvars {
+        if a64_is_fvar(plan, v) {
+            a64_fstr_uimm(mut buf, 24u32 + v.to_u32(), 31u32, 33u32 + v.to_u32())
+            a64_fstr_uimm(mut buf, 16u32 + v.to_u32(), 31u32, 41u32 + v.to_u32())
+        } else if v < 4 {
+            a64_str_uimm(mut buf, 9u32 + v.to_u32(), 31u32, 24u32 + v.to_u32())
+        }
+    }
+    let live_s = if slot < 5 { slot } else { 5 }
+    for s in 0..live_s {
+        a64_str_uimm(mut buf, 13u32 + s.to_u32(), 31u32, 28u32 + s.to_u32())
+        a64_fstr_uimm(mut buf, 2u32 + s.to_u32(), 31u32, 49u32 + s.to_u32())
+    }
+    a64_ldr_uimm(mut buf, 1u32, 20u32, 6u32) // x1 = aux[6] (libm sin)
+    a64_push(mut buf, 0xD63F_0020u32) // blr x1
+    for v in 0..nvars {
+        if a64_is_fvar(plan, v) {
+            a64_fldr_uimm(mut buf, 24u32 + v.to_u32(), 31u32, 33u32 + v.to_u32())
+            a64_fldr_uimm(mut buf, 16u32 + v.to_u32(), 31u32, 41u32 + v.to_u32())
+        } else if v < 4 {
+            a64_ldr_uimm(mut buf, 9u32 + v.to_u32(), 31u32, 24u32 + v.to_u32())
+        }
+    }
+    for s in 0..live_s {
+        a64_ldr_uimm(mut buf, 13u32 + s.to_u32(), 31u32, 28u32 + s.to_u32())
+        a64_fldr_uimm(mut buf, 2u32 + s.to_u32(), 31u32, 49u32 + s.to_u32())
+    }
+    let dd = a64_fstk_reg_or(slot, 0u32)
+    a64_fmov_dd(mut buf, dd, 0u32)
+    if slot >= 5 { a64_store_fstk(mut buf, 0u32, slot) }
+}
+
 pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     let buf: Vec<u8> = Vec.with_capacity(640)
     let nvars = plan.vars.len()
@@ -323,13 +369,20 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     let fconst_fix: Vec<(u64, u32, u64)> = []
     let ir_off: Vec<u64> = Vec.with_capacity(plan.ir.len() + 1)
 
-    // Prologue: save x19..x28 + allocate 192-byte scratch frame.
+    // Prologue: save (x29, x30) when making external calls + x19..x28 + scratch frame.
+    if plan.has_calls {
+        a64_push(mut buf, 0xA9BF_7BFDu32) // stp x29, x30, [sp, #-16]!
+    }
     a64_push(mut buf, 0xA9BF_53F3u32)
     a64_push(mut buf, 0xA9BF_5BF5u32)
     a64_push(mut buf, 0xA9BF_63F7u32)
     a64_push(mut buf, 0xA9BF_6BF9u32)
     a64_push(mut buf, 0xA9BF_73FBu32)
-    a64_push(mut buf, 0xD103_03FFu32)
+    if plan.has_calls {
+        a64_push(mut buf, 0xD107_03FFu32) // sub sp, sp, #448
+    } else {
+        a64_push(mut buf, 0xD103_03FFu32) // sub sp, sp, #192
+    }
 
     a64_mov(mut buf, 19u32, 0u32)
     a64_mov(mut buf, 20u32, 1u32)
@@ -452,6 +505,19 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
             JIR_FADD | JIR_FSUB | JIR_FMUL | JIR_FDIV => {
                 a64_emit_float_binop(mut buf, ins.op, sp, mut deopt_fix)
             },
+            JIR_FSQRT => {
+                let slot = sp - 1
+                let da = if slot < 5 { 2u32 + slot.to_u32() } else {
+                    a64_load_fstk(mut buf, 0u32, slot); 0u32
+                }
+                let dd = a64_fstk_reg_or(slot, 0u32)
+                // Guard da >= 0.0 and not NaN (LT = N!=V catches both <0.0 and NaN).
+                a64_push(mut buf, 0x1E60_2008u32 | (da << 5)) // fcmp da, #0.0
+                a64_emit_bcond_deopt(mut buf, 11u32, mut deopt_fix) // b.lt deopt
+                a64_push(mut buf, 0x1E61_C000u32 | (da << 5) | dd) // fsqrt dd, da
+                if slot >= 5 { a64_store_fstk(mut buf, 0u32, slot) }
+            },
+            JIR_FSIN => a64_emit_fsin(mut buf, plan, sp, mut deopt_fix),
             JIR_I2F | JIR_I2F_UNDER => {
                 let slot = if ins.op == JIR_I2F { sp - 1 } else { sp - 2 }
                 let ra = if slot < 5 { 13u32 + slot.to_u32() } else {
@@ -666,12 +732,19 @@ pub fn jit_emit_arm64(plan: JitPlan) -> Vec<u8> {
     a64_str_uimm(mut buf, 23u32, 20u32, 2u32)
     a64_str_uimm(mut buf, 24u32, 20u32, 3u32)
 
-    a64_push(mut buf, 0x9103_03FFu32)
+    if plan.has_calls {
+        a64_push(mut buf, 0x9107_03FFu32) // add sp, sp, #448
+    } else {
+        a64_push(mut buf, 0x9103_03FFu32) // add sp, sp, #192
+    }
     a64_push(mut buf, 0xA8C1_73FBu32)
     a64_push(mut buf, 0xA8C1_6BF9u32)
     a64_push(mut buf, 0xA8C1_63F7u32)
     a64_push(mut buf, 0xA8C1_5BF5u32)
     a64_push(mut buf, 0xA8C1_53F3u32)
+    if plan.has_calls {
+        a64_push(mut buf, 0xA8C1_7BFDu32) // ldp x29, x30, [sp], #16
+    }
     a64_push(mut buf, 0xD65F_03C0u32)
 
     // ---- 8-byte aligned float literal pool ----

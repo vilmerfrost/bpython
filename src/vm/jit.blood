@@ -34,6 +34,7 @@ pub const JIT_VK_FAST: u8 = 0
 pub const JIT_VK_NAME: u8 = 1
 pub const JIT_VK_GLOBAL: u8 = 2
 pub const JIT_VK_TEMP: u8 = 3
+pub const JIT_VK_ATTR: u8 = 4
 
 // Typed value tags
 pub const JT_NONE: u8 = 0
@@ -79,6 +80,8 @@ pub const JIR_INNER_BACK: u8 = 34  // decrement batch, deopt if <= 0, jump back 
 pub const JIR_LOAD_BUF1: u8 = 35   // load & guard/unbox buf1[cur] with ins.ty
 pub const JIR_LOAD_BUF2: u8 = 36   // load & guard/unbox buf2[cur] with ins.ty
 pub const JIR_LOAD_ENUM_IDX: u8 = 37 // push aux[5] + cur (JT_INT)
+pub const JIR_FSQRT: u8 = 38       // IEEE-754 hardware sqrt(top), deopt if < 0 or NaN
+pub const JIR_FSIN: u8 = 39        // libm sin(top) via aux[6], deopt if Inf/NaN
 
 // Inline rejection bitmask stored in FOR_ITER's trailing OP_CACHE word.
 pub const FOR_CACHE_NO_JIT: u64 = 1 << 8
@@ -91,6 +94,34 @@ pub const JLK_WHILE: u8 = 1
 pub const JLK_LIST: u8 = 2
 pub const JLK_ENUM_LIST: u8 = 3
 pub const JLK_ZIP_LIST2: u8 = 4
+pub const JLK_PURE_CALL: u8 = 5
+pub const JLK_GEN_YIELD: u8 = 6
+
+// Runtime guard kinds checked once before entering a compiled loop.
+pub const JGK_METHOD: u8 = 1
+pub const JGK_BUILTIN: u8 = 2
+pub const JGK_FUNC: u8 = 3
+pub const JGK_MOD_BUILTIN: u8 = 4
+
+@derive(Copy)
+pub struct JitAttrSpec {
+    pub owner_kind: u8
+    pub owner_slot: u64
+    pub attr_name: u64
+    pub expected_tp: u64
+    pub expected_tp_ver: u64
+}
+
+@derive(Copy)
+pub struct JitGuard {
+    pub kind: u8
+    pub owner_kind: u8
+    pub owner_slot: u64
+    pub attr_name: u64
+    pub expected_tp: u64
+    pub expected_tp_ver: u64
+    pub expected_val: u64
+}
 
 const JIT_SEQ_CHUNK: u64 = 4096
 
@@ -118,7 +149,10 @@ pub struct JitPlan {
     pub elem_ty0: u8
     pub elem_ty1: u8
     pub needs_builtin_range: bool
+    pub has_calls: bool
     pub vars: Vec<JitVarSpec>
+    pub attrs: Vec<JitAttrSpec>
+    pub guards: Vec<JitGuard>
     pub ir: Vec<JitIr>
     pub exit_pcs: Vec<u64>
     pub max_stack: u64
@@ -137,13 +171,22 @@ pub struct JitEntry {
     pub elem_ty1: u8
     pub needs_builtin_range: bool
     pub has_globals: bool
+    pub has_calls: bool
     pub vars: Vec<JitVarSpec>
+    pub attrs: Vec<JitAttrSpec>
+    pub guards: Vec<JitGuard>
+    pub gen_ir: Vec<JitIr>
     pub exit_pcs: Vec<u64>
     pub zero_deopts: u32
     pub skip_rem: u32
+    pub call_argc: u8
+    pub call_ret_ty: u8
+    pub call_replays: u8
+    pub call_arg_tys: [u8; 6]
+    pub call_globals: Vec<CallGlobalRef>
 }
 
-priv fn jit_val_type(w: World, v: Val) -> u8 {
+fn jit_val_type(w: World, v: Val) -> u8 {
     if v.bits == 0 { return JT_NONE }
     if v.is_int() { return JT_INT }
     if v.bits == TRUE.bits || v.bits == FALSE.bits { return JT_BOOL }
@@ -153,7 +196,7 @@ priv fn jit_val_type(w: World, v: Val) -> u8 {
     JT_NONE
 }
 
-priv fn jit_val_bits(w: World, v: Val, ty: u8) -> i64 {
+fn jit_val_bits(w: World, v: Val, ty: u8) -> i64 {
     if ty == JT_INT { return v.int() }
     if ty == JT_BOOL { return if v.bits == TRUE.bits { 1 } else { 0 } }
     if ty == JT_FLOAT {
@@ -187,7 +230,7 @@ priv fn jit_find_or_add_var(mut vars: Vec<JitVarSpec>, kind: u8, slot: u64,
     idx
 }
 
-priv fn jit_add_temp_var(mut vars: Vec<JitVarSpec>) -> i64 {
+fn jit_add_temp_var(mut vars: Vec<JitVarSpec>) -> i64 {
     if vars.len() >= JIT_MAX_VARS { return -1 }
     let idx = vars.len().to_i64()
     vars.push(JitVarSpec {
@@ -209,7 +252,7 @@ priv fn jit_add_exit(mut exit_pcs: Vec<u64>, target_pc: u64) -> u64 {
     idx
 }
 
-priv fn jit_map_int_binop(arg: u64) -> u8 {
+fn jit_map_int_binop(arg: u64) -> u8 {
     match arg {
         BNB_ADD | BNB_INPLACE_ADD => JIR_ADD,
         BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => JIR_SUB,
@@ -225,7 +268,7 @@ priv fn jit_map_int_binop(arg: u64) -> u8 {
     }
 }
 
-priv fn jit_map_float_binop(arg: u64) -> u8 {
+fn jit_map_float_binop(arg: u64) -> u8 {
     match arg {
         BNB_ADD | BNB_INPLACE_ADD => JIR_FADD,
         BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => JIR_FSUB,
@@ -235,7 +278,7 @@ priv fn jit_map_float_binop(arg: u64) -> u8 {
     }
 }
 
-priv fn jit_is_bitwise(arg: u64) -> bool {
+fn jit_is_bitwise(arg: u64) -> bool {
     arg == BNB_AND || arg == BNB_INPLACE_AND
         || arg == BNB_OR || arg == BNB_INPLACE_OR
         || arg == BNB_XOR || arg == BNB_INPLACE_XOR
@@ -305,7 +348,7 @@ priv fn jit_probe_var_type(w: World, ev: Eval, kind: u8, slot: u64) -> u8 {
 }
 
 /// Records or verifies stack depth and types at branch target `drel`.
-priv fn jit_record_target(drel: u64, sp: u64, stk_ty: [u8; 12],
+fn jit_record_target(drel: u64, sp: u64, stk_ty: [u8; 12],
     mut pc_depth: Vec<i64>, mut pc_stk: Vec<[u8; 12]>) -> bool {
     if pc_depth[drel] >= 0 {
         if pc_depth[drel].to_u64() != sp { return false }
@@ -321,6 +364,47 @@ priv fn jit_record_target(drel: u64, sp: u64, stk_ty: [u8; 12],
     true
 }
 
+/// Lowers a matched nested `for j in range(stop)` header into IR.
+/// Returns `1` on success, `-1` on abort.
+priv fn jit_lower_nested_range(w: World, ev: Eval, arg_pc: u64,
+    mut vars: Vec<JitVarSpec>, mut ir: Vec<JitIr>, mut inner_hdr_ir: u64,
+    mut inner_exit_patch: u64, mut inner_cur_var: u64,
+    mut structural_fail: bool) -> i64 {
+    let cur_vi = jit_add_temp_var(mut vars)
+    let stop_vi = jit_add_temp_var(mut vars)
+    if cur_vi < 0 || stop_vi < 0 { return -1 }
+    let a_ins = ld(w, ev.instr + arg_pc)
+    let a_op = a_ins & 0xFF
+    let a_arg = a_ins >> 8
+    if a_op == OP_LOAD_CONST {
+        let cv = const_at(w, ev, a_arg)
+        if !cv.is_int() { return -1 }
+        ir.push(JitIr { op: JIR_LOAD_CONST, ty: JT_INT, a: 0, sp_before: 0, val: cv.int() })
+    } else {
+        let vi = jit_find_or_add_var(mut vars, JIT_VK_FAST, a_arg, false, true)
+        if vi < 0 { return -1 }
+        let vt = vars[vi.to_u64()].vtype
+        let eff = if vt != JT_NONE { vt } else {
+            jit_probe_var_type(w, ev, JIT_VK_FAST, a_arg)
+        }
+        if eff != JT_INT { structural_fail = false; return -1 }
+        vars[vi.to_u64()].vtype = JT_INT
+        ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: vi.to_u64(), sp_before: 0, val: 0 })
+    }
+    ir.push(JitIr { op: JIR_STORE_VAR, ty: JT_INT, a: stop_vi.to_u64(), sp_before: 1, val: 0 })
+    ir.push(JitIr { op: JIR_LOAD_CONST, ty: JT_INT, a: 0, sp_before: 0, val: 0 })
+    ir.push(JitIr { op: JIR_STORE_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 1, val: 0 })
+    inner_hdr_ir = ir.len()
+    ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 0, val: 0 })
+    ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: stop_vi.to_u64(), sp_before: 1, val: 0 })
+    ir.push(JitIr { op: JIR_CMP, ty: JT_BOOL, a: CMP_LT, sp_before: 2, val: 0 })
+    inner_exit_patch = ir.len()
+    ir.push(JitIr { op: JIR_JZ, ty: JT_BOOL, a: 0, sp_before: 1, val: 0 })
+    ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 0, val: 0 })
+    inner_cur_var = cur_vi.to_u64()
+    1
+}
+
 /// Compiles a Python bytecode loop (`for` or `while`) into a statically typed
 /// `JitPlan`, specializing variable types to the currently observed runtime
 /// entry types. Returns `.None` if any bytecode or type combination is outside
@@ -334,8 +418,15 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
     let body_len = jb_pc - body_start
 
     let vars: Vec<JitVarSpec> = []
+    let attrs: Vec<JitAttrSpec> = []
+    let guards: Vec<JitGuard> = []
+    let pend: Vec<JitPendCall> = []
     let ir: Vec<JitIr> = []
     let exit_pcs: Vec<u64> = []
+    let aug_vi: i64 = -1
+    let aug_bits: u64 = 0
+    let has_calls = false
+    let l05_on = !switched_off(w, OFF_LOOPS)
     let pc_to_ir: Vec<i64> = Vec.with_capacity(body_len + 1)
     let pc_depth: Vec<i64> = Vec.with_capacity(body_len + 1)
     let pc_stk: Vec<[u8; 12]> = Vec.with_capacity(body_len + 1)
@@ -415,37 +506,11 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
         if !in_inner_for && sp == 0 {
             let (matched, arg_pc, for_pc, efp) = jit_match_nested_range(w, ev, pc, jb_pc)
             if matched {
-                let cur_vi = jit_add_temp_var(mut vars)
-                let stop_vi = jit_add_temp_var(mut vars)
-                if cur_vi < 0 || stop_vi < 0 { return .None }
-                let a_ins = ld(w, ev.instr + arg_pc)
-                let a_op = a_ins & 0xFF
-                let a_arg = a_ins >> 8
-                if a_op == OP_LOAD_CONST {
-                    let cv = const_at(w, ev, a_arg)
-                    if !cv.is_int() { return .None }
-                    ir.push(JitIr { op: JIR_LOAD_CONST, ty: JT_INT, a: 0, sp_before: 0, val: cv.int() })
-                } else {
-                    let vi = jit_find_or_add_var(mut vars, JIT_VK_FAST, a_arg, false, true)
-                    if vi < 0 { return .None }
-                    let vt = vars[vi.to_u64()].vtype
-                    let eff = if vt != JT_NONE { vt } else {
-                        jit_probe_var_type(w, ev, JIT_VK_FAST, a_arg)
-                    }
-                    if eff != JT_INT { structural_fail = false; return .None }
-                    vars[vi.to_u64()].vtype = JT_INT
-                    ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: vi.to_u64(), sp_before: 0, val: 0 })
+                if jit_lower_nested_range(w, ev, arg_pc, mut vars, mut ir,
+                    mut inner_hdr_ir, mut inner_exit_patch, mut inner_cur_var,
+                    mut structural_fail) < 0 {
+                    return .None
                 }
-                ir.push(JitIr { op: JIR_STORE_VAR, ty: JT_INT, a: stop_vi.to_u64(), sp_before: 1, val: 0 })
-                ir.push(JitIr { op: JIR_LOAD_CONST, ty: JT_INT, a: 0, sp_before: 0, val: 0 })
-                ir.push(JitIr { op: JIR_STORE_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 1, val: 0 })
-                inner_hdr_ir = ir.len()
-                ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 0, val: 0 })
-                ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: stop_vi.to_u64(), sp_before: 1, val: 0 })
-                ir.push(JitIr { op: JIR_CMP, ty: JT_BOOL, a: CMP_LT, sp_before: 2, val: 0 })
-                inner_exit_patch = ir.len()
-                ir.push(JitIr { op: JIR_JZ, ty: JT_BOOL, a: 0, sp_before: 1, val: 0 })
-                ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: cur_vi.to_u64(), sp_before: 0, val: 0 })
                 if max_stack < 2 { max_stack = 2 }
                 stk_ty[0] = JT_INT
                 sp = 1
@@ -453,7 +518,6 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
                 in_inner_for = true
                 needs_builtin_range = true
                 inner_end_pc = efp
-                inner_cur_var = cur_vi.to_u64()
                 pc = for_pc + 2
                 continue
             }
@@ -471,6 +535,16 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
             in_inner_for = false
             pc = inner_end_pc + 1 // skip END_FOR
             continue
+        }
+
+        // Check L05 attribute slots, inlined methods/functions, and inline math calls.
+        if l05_on && !in_inner_for {
+            let l05_rc = jit_l05_try_step(w, ev, jb_pc, has_branch, mut pc,
+                mut vars, mut attrs, mut guards, mut ir, mut pend, mut stk_ty,
+                mut sp, mut max_stack, mut has_globals, mut has_calls,
+                mut aug_vi, mut aug_bits, mut structural_fail)
+            if l05_rc < 0 { return .None }
+            if l05_rc > 0 { continue }
         }
 
         let ins = ld(w, ev.instr + pc)
@@ -517,6 +591,7 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
                 } else {
                     JIT_VK_FAST
                 }
+                if jit_is_pinned_owner(attrs, guards, kind, arg) { return .None }
                 let vi = jit_find_or_add_var(mut vars, kind, arg, true, has_branch)
                 if vi < 0 { return .None }
                 let vu = vi.to_u64()
@@ -732,7 +807,8 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
         }
         if sp > max_stack { max_stack = sp }
     }
-    if (reachable && sp != 0) || (!reachable && pc_depth[body_len] > 0) || in_inner_for {
+    if (reachable && sp != 0) || (!reachable && pc_depth[body_len] > 0)
+        || in_inner_for || pend.len() > 0 || aug_vi >= 0 {
         return .None
     }
     pc_to_ir[jb_pc - body_start] = ir.len().to_i64()
@@ -762,7 +838,10 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
         elem_ty0,
         elem_ty1,
         needs_builtin_range,
+        has_calls,
         vars,
+        attrs,
+        guards,
         ir,
         exit_pcs,
         max_stack,
@@ -772,7 +851,38 @@ fn jit_build_plan(w: World, ev: Eval, loop_kind: u8, elem_ty0: u8,
 
 fn jit_compile_plan(move plan: JitPlan, code_id: u64, loop_pc: u64, key: u64)
     -> Option<JitEntry> needs { Sys } {
-    let arch = FcntlHost.jit_arch()
+    if plan.has_calls && jit_libm_sin_addr() == 0 {
+        if plan.loop_kind != JLK_RANGE && plan.loop_kind != JLK_WHILE {
+            return .None
+        }
+        return .Some(JitEntry {
+            code_id,
+            loop_pc,
+            key,
+            fn_addr: 0,
+            code_len: 0,
+            is_while: plan.is_while,
+            loop_kind: plan.loop_kind,
+            elem_ty0: plan.elem_ty0,
+            elem_ty1: plan.elem_ty1,
+            needs_builtin_range: plan.needs_builtin_range,
+            has_globals: plan.has_globals,
+            has_calls: true,
+            vars: plan.vars,
+            attrs: plan.attrs,
+            guards: plan.guards,
+            gen_ir: plan.ir,
+            exit_pcs: plan.exit_pcs,
+            zero_deopts: 0u32,
+            skip_rem: 0u32,
+            call_argc: 0u8,
+            call_ret_ty: JT_NONE,
+            call_replays: 0u8,
+            call_arg_tys: [0u8; 6],
+            call_globals: [],
+        })
+    }
+    let arch = jit_host_arch()
     if arch == 0 { return .None }
     let bytes: Vec<u8> = if arch == 1 {
         jit_emit_arm64(plan)
@@ -782,7 +892,7 @@ fn jit_compile_plan(move plan: JitPlan, code_id: u64, loop_pc: u64, key: u64)
         []
     }
     if bytes.len() == 0 { return .None }
-    let fn_addr = FcntlHost.jit_alloc(bytes.view_of())
+    let fn_addr = jit_host_alloc(bytes.view_of())
     if fn_addr == 0 { return .None }
     .Some(JitEntry {
         code_id,
@@ -796,18 +906,27 @@ fn jit_compile_plan(move plan: JitPlan, code_id: u64, loop_pc: u64, key: u64)
         elem_ty1: plan.elem_ty1,
         needs_builtin_range: plan.needs_builtin_range,
         has_globals: plan.has_globals,
+        has_calls: plan.has_calls,
         vars: plan.vars,
+        attrs: plan.attrs,
+        guards: plan.guards,
+        gen_ir: [],
         exit_pcs: plan.exit_pcs,
         zero_deopts: 0u32,
         skip_rem: 0u32,
+        call_argc: 0u8,
+        call_ret_ty: JT_NONE,
+        call_replays: 0u8,
+        call_arg_tys: [0u8; 6],
+        call_globals: [],
     })
 }
 
-priv fn jit_drain_deferred(mut t: Thread) needs { Sys } {
+fn jit_drain_deferred(mut t: Thread) needs { Sys } {
     if t.jit_active_depth != 0 || t.jit_deferred_free.len() == 0 { return }
     for i in 0..t.jit_deferred_free.len() {
         let (addr, len) = t.jit_deferred_free[i]
-        if addr != 0 { FcntlHost.jit_free(addr, len) }
+        if addr != 0 { jit_host_free(addr, len) }
     }
     t.jit_deferred_free.truncate(0)
 }
@@ -817,11 +936,11 @@ pub fn jit_flush_thread(mut t: Thread) needs { Sys } {
     for i in 0..t.jit_cache.len() {
         let addr = t.jit_cache[i].fn_addr
         let len = t.jit_cache[i].code_len
-        if addr != 0 { FcntlHost.jit_free(addr, len) }
+        if addr != 0 { jit_host_free(addr, len) }
     }
     for i in 0..t.jit_deferred_free.len() {
         let (addr, len) = t.jit_deferred_free[i]
-        if addr != 0 { FcntlHost.jit_free(addr, len) }
+        if addr != 0 { jit_host_free(addr, len) }
     }
     t.jit_cache.truncate(0)
     t.jit_deferred_free.truncate(0)
@@ -829,7 +948,7 @@ pub fn jit_flush_thread(mut t: Thread) needs { Sys } {
     t.jit_hot = Map.new()
 }
 
-priv fn jit_cache_insert(mut t: Thread, move entry: JitEntry) -> u64 needs { Sys } {
+fn jit_cache_insert(mut t: Thread, move entry: JitEntry) -> u64 needs { Sys } {
     if t.jit_cache.len() < JIT_CACHE_MAX {
         let idx = t.jit_cache.len()
         let key = entry.key
@@ -850,7 +969,7 @@ priv fn jit_cache_insert(mut t: Thread, move entry: JitEntry) -> u64 needs { Sys
         if t.jit_active_depth > 0 {
             t.jit_deferred_free.push((old_addr, old_len))
         } else {
-            FcntlHost.jit_free(old_addr, old_len)
+            jit_host_free(old_addr, old_len)
         }
     }
     let _ = t.jit_index.remove(old_key)
@@ -894,13 +1013,46 @@ priv fn jit_check_builtin_range(w: World, mut t: Thread, ev: Eval) -> bool
 }
 
 priv fn jit_snapshot_vars(w: World, ev: Eval, vars: [JitVarSpec],
-    mut regs: [i64; 12], mut slot_addrs: [u64; 12], mut slot_dicts: [u64; 12],
-    mut slot_vers: [u64; 12], mut may_del_bail: bool) -> bool {
+    attrs: [JitAttrSpec], mut regs: [i64; 12], mut slot_addrs: [u64; 12],
+    mut slot_dicts: [u64; 12], mut slot_vers: [u64; 12],
+    mut may_del_bail: bool) -> bool {
     may_del_bail = false
     for k in 0..vars.len() {
         let vs = vars[k]
         if vs.kind == JIT_VK_TEMP {
             regs[k] = 0
+            continue
+        }
+        if vs.kind == JIT_VK_ATTR {
+            if world_shared(w) { return false }
+            let a = attrs[vs.slot]
+            let owner = jit_resolve_var_val(w, ev, a.owner_kind, a.owner_slot)
+            let (tp, d, e_val) = jit_owner_attr_entry(w, owner, a.attr_name)
+            if tp == 0 { return false }
+            if tp != a.expected_tp || ld(w, tp + TP_VERSION) != a.expected_tp_ver {
+                // Polymorphic / fresh-class check: verify no descriptor shadows attr.
+                if jit_type_lookup_raw(w, tp, a.attr_name).bits != 0 {
+                    return false
+                }
+            }
+            if vs.written && ld(w, tp + TP_SETATTRO) != N_GENERIC_SETATTR {
+                return false
+            }
+            let v = ldv(w, e_val)
+            if vs.read_before_write {
+                let vt = jit_val_type(w, v)
+                if vt != vs.vtype { return false }
+                regs[k] = jit_val_bits(w, v, vt)
+            } else {
+                if val_may_del_on_overwrite(w, v) {
+                    may_del_bail = true
+                    return false
+                }
+                regs[k] = 0
+            }
+            slot_addrs[k] = e_val
+            slot_dicts[k] = d
+            slot_vers[k] = dict_ensure_version(w, d)
             continue
         }
         if vs.kind == JIT_VK_FAST {
@@ -945,6 +1097,16 @@ priv fn jit_snapshot_vars(w: World, ev: Eval, vars: [JitVarSpec],
             }
         }
     }
+    // Reject aliased writable slots (e.g. `a = c; b = c; a.n += 1; b.n += 2`).
+    for k in 0..vars.len() {
+        let ak = slot_addrs[k]
+        if ak == 0 { continue }
+        for j in 0..k {
+            if slot_addrs[j] == ak && (vars[k].written || vars[j].written) {
+                return false
+            }
+        }
+    }
     true
 }
 
@@ -971,6 +1133,10 @@ fn jit_writeback_vars(w: World, mut t: Thread, ev: Eval, idx: u64,
             let old = ldv(w, slot_addrs[k])
             stv(w, slot_addrs[k], nv)
             decref(w, mut t, old)
+        } else if vs.kind == JIT_VK_ATTR {
+            let nm_v = ptr(t.jit_cache[idx].attrs[vs.slot].attr_name)
+            let _ = dict_set_str_exact(w, mut t, slot_dicts[k], nm_v, nv)
+            decref(w, mut t, nv)
         } else {
             let name = name_at(w, ev, vs.slot)
             let _ = dict_set_str_exact(w, mut t, slot_dicts[k], name, nv)
@@ -979,7 +1145,7 @@ fn jit_writeback_vars(w: World, mut t: Thread, ev: Eval, idx: u64,
     }
 }
 
-priv fn jit_make_key(code_id: u64, loop_kind: u8, elem_ty0: u8, elem_ty1: u8,
+fn jit_make_key(code_id: u64, loop_kind: u8, elem_ty0: u8, elem_ty1: u8,
     loop_pc: u64) -> u64 {
     (code_id << 28)
         | ((loop_kind.to_u64() & 7) << 25)
@@ -1008,14 +1174,24 @@ priv fn jit_lookup_or_compile(w: World, mut t: Thread, ev: Eval,
             if loop_kind != JLK_WHILE {
                 // Stamp rejection bit on FOR_ITER's trailing OP_CACHE word for O(1) skip.
                 let _ = mem_or(w, ev.instr + loop_pc + 1, FOR_CACHE_NO_JIT)
+            } else {
+                // Stamp rejection bit in unused CODE_INSTR padding words (+7/+8) for O(1) skip.
+                let ninstr = ld(w, ld(w, ev.f + F_CODE) + CODE_NINSTR)
+                if loop_pc < 56 {
+                    let _ = mem_or(w, ev.instr + ninstr + 8, 1u64 << (8 + loop_pc))
+                } else if loop_pc < 112 {
+                    let _ = mem_or(w, ev.instr + ninstr + 7, 1u64 << (8 + (loop_pc - 56)))
+                }
             }
             return -1
         }
         // Runtime type mismatch (e.g. int accumulator `s = 0` promoting to float):
-        // allow a retry on the next iteration before opting this iterator out.
-        let tries = (t.jit_hot.lookup(key) ?? 0u64) + 1u64
-        t.jit_hot.insert(key, tries)
+        // use separate retry key space so it never collides with while hotness counters.
+        let rkey = key ^ 0x8000_0000_0000_0000u64
+        let tries = (t.jit_hot.lookup(rkey) ?? 0u64) + 1u64
+        t.jit_hot.insert(rkey, tries)
         if tries < 2 { return -2 }
+        t.jit_index.insert(key, 0)
         return -1
     }
     let .Some(entry) = jit_compile_plan(move plan, code_id, loop_pc, key) else {
@@ -1068,14 +1244,15 @@ pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
         && !jit_check_builtin_range(w, mut t, ev) {
         return false
     }
+    if !jit_check_guards(w, ev, t.jit_cache[idx].guards) { return false }
 
     let regs: [i64; 12] = [0i64; 12]
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
     let may_del_bail = false
-    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
+    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, t.jit_cache[idx].attrs,
+        mut regs, mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
         if !may_del_bail {
             let zd = t.jit_cache[idx].zero_deopts + 1u32
             t.jit_cache[idx].zero_deopts = zd
@@ -1109,7 +1286,8 @@ pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
     }
 
     let fn_addr = t.jit_cache[idx].fn_addr
-    let aux: [i64; 4] = [cur, step, rem, JIT_BATCH_ITERS]
+    let sin_addr = if t.jit_cache[idx].has_calls { jit_libm_sin_addr().to_i64() } else { 0 }
+    let aux: [i64; 7] = [cur, step, rem, JIT_BATCH_ITERS, 0, 0, sin_addr]
     let ran_any = false
     let deopted = false
     let break_rc: i64 = 0
@@ -1127,7 +1305,11 @@ pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
         }
         let prev_rem = aux[2]
         aux[3] = JIT_BATCH_ITERS
-        let rc = FcntlHost.jit_call(fn_addr, mut regs, mut aux)
+        let rc = if fn_addr != 0 {
+            jit_host_call(fn_addr, mut regs, mut aux)
+        } else {
+            jit_exec_ir_with_libm(t, idx, mut regs, mut aux)
+        }
         if aux[2] < prev_rem { ran_any = true }
         if rc == 1 {
             deopted = true
@@ -1199,6 +1381,15 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
     let code = ld(w, ev.f + F_CODE)
     let code_id = ld(w, code + CODE_ID)
     if code_id == 0 { return false }
+    if ld(w, ev.f + F_GEN) != 0 {
+        return jit_try_run_gen_yield_step(w, mut t, mut ev, code_id, loop_pc, jb_pc)
+    }
+    let ninstr = ld(w, code + CODE_NINSTR)
+    if loop_pc < 56 {
+        if (ld(w, ev.instr + ninstr + 8) & (1u64 << (8 + loop_pc))) != 0 { return false }
+    } else if loop_pc < 112 {
+        if (ld(w, ev.instr + ninstr + 7) & (1u64 << (8 + (loop_pc - 56)))) != 0 { return false }
+    }
     let key = jit_make_key(code_id, JLK_WHILE, JT_NONE, JT_NONE, loop_pc)
     let ci: i64 = -1
     if t.jit_index.lookup(key) is .Some(slot) {
@@ -1225,19 +1416,21 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
         && !jit_check_builtin_range(w, mut t, ev) {
         return false
     }
+    if !jit_check_guards(w, ev, t.jit_cache[idx].guards) { return false }
 
     let regs: [i64; 12] = [0i64; 12]
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
     let may_del_bail = false
-    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
+    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, t.jit_cache[idx].attrs,
+        mut regs, mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
         return false
     }
 
     let fn_addr = t.jit_cache[idx].fn_addr
-    let aux: [i64; 4] = [0, 0, 0, JIT_BATCH_ITERS]
+    let sin_addr = if t.jit_cache[idx].has_calls { jit_libm_sin_addr().to_i64() } else { 0 }
+    let aux: [i64; 7] = [0, 0, 0, JIT_BATCH_ITERS, 0, 0, sin_addr]
     let ran_any = false
     let exit_rc: i64 = 0
     let deopted = false
@@ -1254,7 +1447,11 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
             break
         }
         aux[3] = JIT_BATCH_ITERS
-        let rc = FcntlHost.jit_call(fn_addr, mut regs, mut aux)
+        let rc = if fn_addr != 0 {
+            jit_host_call(fn_addr, mut regs, mut aux)
+        } else {
+            jit_exec_ir_with_libm(t, idx, mut regs, mut aux)
+        }
         if aux[3] < JIT_BATCH_ITERS || rc >= 2 { ran_any = true }
         if rc == 1 {
             deopted = true
@@ -1453,14 +1650,15 @@ pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
         && !jit_check_builtin_range(w, mut t, ev) {
         return false
     }
+    if !jit_check_guards(w, ev, t.jit_cache[idx].guards) { return false }
 
     let regs: [i64; 12] = [0i64; 12]
     let slot_addrs: [u64; 12] = [0u64; 12]
     let slot_dicts: [u64; 12] = [0u64; 12]
     let slot_vers: [u64; 12] = [0u64; 12]
     let may_del_bail = false
-    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, mut regs,
-        mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
+    if !jit_snapshot_vars(w, ev, t.jit_cache[idx].vars, t.jit_cache[idx].attrs,
+        mut regs, mut slot_addrs, mut slot_dicts, mut slot_vers, mut may_del_bail) {
         if !may_del_bail {
             let zd = t.jit_cache[idx].zero_deopts + 1u32
             t.jit_cache[idx].zero_deopts = zd
@@ -1472,6 +1670,7 @@ pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
     }
 
     let fn_addr = t.jit_cache[idx].fn_addr
+    let sin_addr = if t.jit_cache[idx].has_calls { jit_libm_sin_addr().to_i64() } else { 0 }
     let buf1 = std.mem.replace(mut t.jit_buf1, [])
     let buf2 = std.mem.replace(mut t.jit_buf2, [])
     if buf1.len() < JIT_SEQ_CHUNK { buf1 = Vec.filled(JIT_SEQ_CHUNK, 0u64) }
@@ -1479,7 +1678,7 @@ pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
         buf2 = Vec.filled(JIT_SEQ_CHUNK, 0u64)
     }
     let m: [std.sync.Atomic<u64>] = w.mem.view_of()
-    let aux: [i64; 6] = [0i64; 6]
+    let aux: [i64; 7] = [0, 0, 0, 0, 0, 0, sin_addr]
     let ran_any = false
     let total_consumed: u64 = 0
     let cur_chunk_cap: u64 = 128
@@ -1515,9 +1714,9 @@ pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
         aux[5] = enum_idx
         let empty_u64: [u64; 0] = []
         let rc = if loop_kind == JLK_ZIP_LIST2 {
-            FcntlHost.jit_call_buf(fn_addr, mut regs, mut aux, buf1, buf2)
+            jit_host_call_buf(fn_addr, mut regs, mut aux, buf1, buf2)
         } else {
-            FcntlHost.jit_call_buf(fn_addr, mut regs, mut aux, buf1, empty_u64)
+            jit_host_call_buf(fn_addr, mut regs, mut aux, buf1, empty_u64)
         }
         let consumed = aux[0].to_u64()
         if consumed > 0 {

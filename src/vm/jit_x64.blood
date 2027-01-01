@@ -370,6 +370,49 @@ fn x64_emit_unbox_val(mut buf: Vec<u8>, ty: u8, mut deopt_fix: Vec<u64>) {
     }
 }
 
+fn x64_emit_fsin(mut buf: Vec<u8>, plan: JitPlan, sp: u64,
+    mut deopt_fix: Vec<u64>) {
+    let slot = sp - 1
+    let nvars = plan.vars.len()
+    let xa = if slot < 4 { 2u8 + slot.to_u8() } else {
+        x64_load_fstk(mut buf, 1u8, slot); 1u8
+    }
+    // Guard finite: movq rax, xa; shl rax, 1; cmp rax, V_INF_X2; jae deopt.
+    x64_b(mut buf, 0x66u8)
+    x64_b(mut buf, 0x48u8 | ((xa >> 3) << 2))
+    x64_b(mut buf, 0x0Fu8); x64_b(mut buf, 0x7Eu8)
+    x64_b(mut buf, 0xC0u8 | ((xa & 7u8) << 3))
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xD1u8); x64_b(mut buf, 0xE0u8)
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0xB9u8); x64_u64(mut buf, V_INF_X2)
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x39u8); x64_b(mut buf, 0xC8u8)
+    x64_jcc_deopt(mut buf, 0x83u8, mut deopt_fix)
+    x64_movapd(mut buf, 0u8, xa)
+    for v in 0..nvars {
+        if x64_is_fvar(plan, v) {
+            x64_st_rsp_xmm(mut buf, 11u8 + v.to_u8(), 192u32 + (v * 8).to_u32())
+            x64_st_rsp_xmm(mut buf, 6u8 + v.to_u8(), 232u32 + (v * 8).to_u32())
+        }
+    }
+    let live_s = if slot < 4 { slot } else { 4 }
+    for s in 0..live_s {
+        x64_st_rsp_xmm(mut buf, 2u8 + s.to_u8(), 272u32 + (s * 8).to_u32())
+    }
+    x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x8Bu8); x64_b(mut buf, 0x45u8); x64_b(mut buf, 48u8)
+    x64_b(mut buf, 0xFFu8); x64_b(mut buf, 0xD0u8)
+    for v in 0..nvars {
+        if x64_is_fvar(plan, v) {
+            x64_ld_rsp_xmm(mut buf, 11u8 + v.to_u8(), 192u32 + (v * 8).to_u32())
+            x64_ld_rsp_xmm(mut buf, 6u8 + v.to_u8(), 232u32 + (v * 8).to_u32())
+        }
+    }
+    for s in 0..live_s {
+        x64_ld_rsp_xmm(mut buf, 2u8 + s.to_u8(), 272u32 + (s * 8).to_u32())
+    }
+    let xd = x64_fstk_reg_or(slot, 0u8)
+    x64_movapd(mut buf, xd, 0u8)
+    if slot >= 4 { x64_store_fstk(mut buf, 0u8, slot) }
+}
+
 pub fn jit_emit_x64(plan: JitPlan) -> Vec<u8> {
     let buf: Vec<u8> = Vec.with_capacity(896)
     let nvars = plan.vars.len()
@@ -386,7 +429,8 @@ pub fn jit_emit_x64(plan: JitPlan) -> Vec<u8> {
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x55u8)
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x56u8)
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x57u8)
-    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xECu8); x64_u32(mut buf, 200u32)
+    let frame_sz: u32 = if plan.has_calls { 392u32 } else { 200u32 }
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xECu8); x64_u32(mut buf, frame_sz)
 
     x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xFCu8)
     x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0xF5u8)
@@ -504,6 +548,19 @@ pub fn jit_emit_x64(plan: JitPlan) -> Vec<u8> {
             JIR_FADD | JIR_FSUB | JIR_FMUL | JIR_FDIV => {
                 x64_emit_float_binop(mut buf, ins.op, sp, mut deopt_fix)
             },
+            JIR_FSQRT => {
+                let slot = sp - 1
+                let xa = if slot < 4 { 2u8 + slot.to_u8() } else {
+                    x64_load_fstk(mut buf, 1u8, slot); 1u8
+                }
+                // Guard xa >= 0.0 and not NaN (ucomisd sets CF=1 for both <0.0 and NaN).
+                x64_xmm_rr(mut buf, 0x66u8, 0x57u8, 0u8, 0u8) // xorpd xmm0, xmm0
+                x64_xmm_rr(mut buf, 0x66u8, 0x2Eu8, xa, 0u8)  // ucomisd xa, xmm0
+                x64_jcc_deopt(mut buf, 0x82u8, mut deopt_fix) // jb deopt
+                x64_xmm_rr(mut buf, 0xF2u8, 0x51u8, xa, xa)   // sqrtsd xa, xa
+                if slot >= 4 { x64_store_fstk(mut buf, 1u8, slot) }
+            },
+            JIR_FSIN => x64_emit_fsin(mut buf, plan, sp, mut deopt_fix),
             JIR_I2F | JIR_I2F_UNDER => {
                 let slot = if ins.op == JIR_I2F { sp - 1 } else { sp - 2 }
                 x64_ld_rsp_rax(mut buf, (96 + slot * 8).to_u32())
@@ -699,7 +756,7 @@ pub fn jit_emit_x64(plan: JitPlan) -> Vec<u8> {
     x64_b(mut buf, 0x4Du8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0x75u8); x64_b(mut buf, 0u8)
     x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0x5Du8); x64_b(mut buf, 16u8)
     x64_b(mut buf, 0x49u8); x64_b(mut buf, 0x89u8); x64_b(mut buf, 0x6Du8); x64_b(mut buf, 24u8)
-    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xC4u8); x64_u32(mut buf, 200u32)
+    x64_b(mut buf, 0x48u8); x64_b(mut buf, 0x81u8); x64_b(mut buf, 0xC4u8); x64_u32(mut buf, frame_sz)
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Fu8)
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Eu8)
     x64_b(mut buf, 0x41u8); x64_b(mut buf, 0x5Du8)

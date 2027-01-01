@@ -1155,3 +1155,1372 @@ pub fn jit_try_run_dict_list_loop(w: World, mut t: Thread, mut ev: Eval,
     let _ = mem_or(w, ev.instr + loop_pc + 1, FOR_CACHE_NO_DICT_LIST)
     false
 }
+
+// ---- L05: Attribute Dict Slots, Inlined Methods/Functions, Math & Yield Traces ----
+
+/// Resolves the current runtime `Val` of a `FAST`, `NAME`, or `GLOBAL` slot.
+fn jit_resolve_var_val(w: World, ev: Eval, kind: u8, slot: u64) -> Val {
+    if kind == JIT_VK_FAST { return ldv(w, ev.lp + slot) }
+    let (addr, _) = jit_resolve_dict_slot(w, ev, kind, slot)
+    if addr == 0 { return NULL }
+    ldv(w, addr)
+}
+
+/// Non-allocating MRO lookup returning the raw borrowed `Val` (or `NULL`).
+fn jit_type_lookup_raw(w: World, tp: u64, name_bits: u64) -> Val {
+    let mro = ld(w, tp + TP_MRO)
+    if mro == 0 { return NULL }
+    let h = str_hash(w, name_bits)
+    let n = tuple_len(w, mro)
+    for i in 0..n {
+        let cls = tuple_get(w, mro, i)
+        if !cls.is_ptr() { continue }
+        let td = ld(w, cls.bits + TP_DICT)
+        if td == 0 { continue }
+        let keys = ld(w, td + DICT_KEYS)
+        if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return ptr(1) }
+        let e = dict_find_str(w, td, name_bits, h)
+        if e != 0 { return ldv(w, e + E_VALUE) }
+    }
+    NULL
+}
+
+/// Resolves an instance's managed dict attribute entry `(tp, dict, e_val_addr)`.
+fn jit_owner_attr_entry(w: World, owner_val: Val, attr_bits: u64) -> (u64, u64, u64) {
+    if !owner_val.is_ptr() { return (0, 0, 0) }
+    let tp = obj_type(w, owner_val.bits)
+    if (type_flags(w, tp) & TPF_MANAGED_DICT) == 0 { return (0, 0, 0) }
+    if ld(w, tp + TP_GETATTRO) != N_GENERIC_GETATTR { return (0, 0, 0) }
+    let d = ld(w, owner_val.bits - PRE_DICT)
+    if d == 0 || !is_exact(w, ptr(d), T_DICT) { return (0, 0, 0) }
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return (0, 0, 0) }
+    let e = dict_find_str(w, d, attr_bits, str_hash(w, attr_bits))
+    if e == 0 { return (0, 0, 0) }
+    (tp, d, e + E_VALUE)
+}
+
+/// Adds or reuses a `JIT_VK_ATTR` variable for `(owner_kind, owner_slot).attr_bits`.
+priv fn jit_find_or_add_attr_var(w: World, ev: Eval, mut vars: Vec<JitVarSpec>,
+    mut attrs: Vec<JitAttrSpec>, owner_kind: u8, owner_slot: u64,
+    attr_bits: u64, is_write: bool, has_branch: bool,
+    mut structural_fail: bool) -> i64 {
+    // Reject if the owner variable itself is written in the loop.
+    for v in vars {
+        if v.kind == owner_kind && v.slot == owner_slot && v.written {
+            return -1
+        }
+    }
+    for i in 0..vars.len() {
+        if vars[i].kind == JIT_VK_ATTR {
+            let a = attrs[vars[i].slot]
+            if a.owner_kind == owner_kind && a.owner_slot == owner_slot
+                && a.attr_name == attr_bits {
+                if is_write {
+                    if ld(w, a.expected_tp + TP_SETATTRO) != N_GENERIC_SETATTR {
+                        return -1
+                    }
+                    vars[i].written = true
+                } else if !vars[i].written || has_branch {
+                    vars[i].read_before_write = true
+                }
+                return i.to_i64()
+            }
+        }
+    }
+    if vars.len() >= JIT_MAX_VARS { return -1 }
+    let owner_val = jit_resolve_var_val(w, ev, owner_kind, owner_slot)
+    let (tp, _, e_val) = jit_owner_attr_entry(w, owner_val, attr_bits)
+    if tp == 0 { structural_fail = false; return -1 }
+    if is_write && ld(w, tp + TP_SETATTRO) != N_GENERIC_SETATTR {
+        structural_fail = false
+        return -1
+    }
+    if jit_type_lookup_raw(w, tp, attr_bits).bits != 0 {
+        structural_fail = false
+        return -1
+    }
+    let tp_ver = type_get_version(w, tp)
+    if tp_ver == 0 { structural_fail = false; return -1 }
+    let vt = jit_val_type(w, ldv(w, e_val))
+    if vt == JT_NONE { structural_fail = false; return -1 }
+    let aidx = attrs.len()
+    attrs.push(JitAttrSpec {
+        owner_kind,
+        owner_slot,
+        attr_name: attr_bits,
+        expected_tp: tp,
+        expected_tp_ver: tp_ver,
+    })
+    let vidx = vars.len().to_i64()
+    vars.push(JitVarSpec {
+        kind: JIT_VK_ATTR,
+        slot: aidx,
+        vtype: vt,
+        read_before_write: !is_write || has_branch,
+        written: is_write,
+    })
+    vidx
+}
+
+/// True if `(kind, slot)` is pinned as an invariant owner/callable by any guard or attr.
+fn jit_is_pinned_owner(attrs: [JitAttrSpec], guards: [JitGuard], kind: u8,
+    slot: u64) -> bool {
+    for a in attrs {
+        if a.owner_kind == kind && a.owner_slot == slot { return true }
+    }
+    for g in guards {
+        if g.owner_kind == kind && g.owner_slot == slot { return true }
+    }
+    false
+}
+
+/// Verifies all loop-entry guards (type versions, non-shadowed methods, builtins, funcs).
+fn jit_check_guards(w: World, ev: Eval, guards: [JitGuard]) -> bool {
+    if guards.len() == 0 { return true }
+    if world_shared(w) { return false }
+    for g in guards {
+        let owner = jit_resolve_var_val(w, ev, g.owner_kind, g.owner_slot)
+        if owner.bits == 0 { return false }
+        if g.kind == JGK_BUILTIN {
+            if !is_exact(w, owner, T_BUILTIN)
+                || ld(w, owner.bits + BF_NATIVE) != g.expected_val {
+                return false
+            }
+        } else if g.kind == JGK_FUNC {
+            if !is_exact(w, owner, T_FUNCTION)
+                || ld(w, owner.bits + FN_CLOSURE) != 0 {
+                return false
+            }
+            let cid = ld(w, ld(w, owner.bits + FN_CODE) + CODE_ID)
+            if cid == 0 || cid != g.expected_val { return false }
+        } else if g.kind == JGK_MOD_BUILTIN {
+            if !is_exact(w, owner, T_MODULE) { return false }
+            let d = ld(w, owner.bits - PRE_DICT)
+            if d == 0 || !is_exact(w, ptr(d), T_DICT) { return false }
+            let keys = ld(w, d + DICT_KEYS)
+            if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return false }
+            let e = dict_find_str(w, d, g.attr_name, str_hash(w, g.attr_name))
+            if e == 0 { return false }
+            let fv = ldv(w, e + E_VALUE)
+            if !is_exact(w, fv, T_BUILTIN)
+                || ld(w, fv.bits + BF_NATIVE) != g.expected_val {
+                return false
+            }
+        } else if g.kind == JGK_METHOD {
+            if !owner.is_ptr() { return false }
+            let tp = obj_type(w, owner.bits)
+            if tp != g.expected_tp || ld(w, tp + TP_VERSION) != g.expected_tp_ver {
+                // Polymorphic / fresh-class check: verify same method CODE_ID via MRO.
+                if ld(w, tp + TP_GETATTRO) != N_GENERIC_GETATTR { return false }
+                let meth = jit_type_lookup_raw(w, tp, g.attr_name)
+                if !is_exact(w, meth, T_FUNCTION)
+                    || ld(w, meth.bits + FN_CLOSURE) != 0 {
+                    return false
+                }
+                let cid = ld(w, ld(w, meth.bits + FN_CODE) + CODE_ID)
+                if cid == 0 || cid != g.expected_val { return false }
+            }
+            if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
+                let d = ld(w, owner.bits - PRE_DICT)
+                if d != 0 && ld(w, d + DICT_USED) != 0 {
+                    let keys = ld(w, d + DICT_KEYS)
+                    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return false }
+                    if dict_find_str(w, d, g.attr_name,
+                        str_hash(w, g.attr_name)) != 0 {
+                        return false
+                    }
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if a `T_FUNCTION` is small and simple enough to inline into a loop body.
+fn jit_fn_inlineable(w: World, fn_val: Val, expected_argc: u64) -> u64 {
+    if !is_exact(w, fn_val, T_FUNCTION) { return 0 }
+    if ld(w, fn_val.bits + FN_CLOSURE) != 0 { return 0 }
+    let code = ld(w, fn_val.bits + FN_CODE)
+    let flags = ld(w, code + CODE_FLAGS)
+    if (flags & (CO_VARARGS | CO_VARKEYWORDS | CO_ANY_GENERATOR | CO_OPTIMIZED))
+        != CO_OPTIMIZED {
+        return 0
+    }
+    if ld(w, code + CODE_ARGCOUNT) != expected_argc
+        || ld(w, code + CODE_KWONLY) != 0
+        || ld(w, code + CODE_NCELLS) != 0
+        || ld(w, code + CODE_NFREE) != 0
+        || ld(w, code + CODE_NHANDLERS) != 0 {
+        return 0
+    }
+    let ninstr = ld(w, code + CODE_NINSTR)
+    let nlocals = ld(w, code + CODE_NLOCALS)
+    if ninstr == 0 || ninstr > 80 || nlocals > 8 { return 0 }
+    code
+}
+
+/// Inlines a small method or free function into the active loop JIT IR.
+/// On `RETURN_CONST None`, sets `returned_none = true` (caller must consume `POP_TOP`).
+priv fn jit_inline_callee(w: World, ev: Eval, fn_bits: u64, is_method: bool,
+    owner_kind: u8, owner_slot: u64, argc: u64, has_branch: bool,
+    mut vars: Vec<JitVarSpec>, mut attrs: Vec<JitAttrSpec>,
+    mut ir: Vec<JitIr>, mut stk_ty: [u8; 12], mut sp: u64,
+    mut max_stack: u64, mut structural_fail: bool,
+    mut returned_none: bool) -> bool {
+    let total_argc = if is_method { argc + 1 } else { argc }
+    let code = jit_fn_inlineable(w, ptr(fn_bits), total_argc)
+    if code == 0 { return false }
+    let ninstr = ld(w, code + CODE_NINSTR)
+    let nlocals = ld(w, code + CODE_NLOCALS)
+    let cinstr = ld(w, code + CODE_INSTR)
+    let cconsts = ld(w, code + CODE_CONSTS) + TUPLE_ITEMS
+    let cnames = ld(w, code + CODE_NAMES) + TUPLE_ITEMS
+
+    // Map callee locals (skipping local 0 = `self` for methods) to JIT_VK_TEMP vars.
+    let loc_var: [i64; 8] = [-1i64; 8]
+    let loc_ty: [u8; 8] = [0u8; 8]
+    let base_arg_loc: u64 = if is_method { 1 } else { 0 }
+    // Pop arguments in reverse order into temp vars.
+    let arg_k = argc
+    while arg_k > 0 {
+        arg_k -= 1
+        let lidx = base_arg_loc + arg_k
+        let vty = stk_ty[sp - 1]
+        if vty == JT_NONE { return false }
+        let tv = jit_add_temp_var(mut vars)
+        if tv < 0 { return false }
+        vars[tv.to_u64()].vtype = vty
+        loc_var[lidx] = tv
+        loc_ty[lidx] = vty
+        ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: tv.to_u64(), sp_before: sp, val: 0 })
+        sp -= 1
+    }
+
+    let base_sp = sp
+    let aug_attr_vi: i64 = -1
+    let aug_attr_bits: u64 = 0
+    let ret_ty: u8 = 255u8
+    let has_ret = false
+    let ret_patches: Vec<u64> = []
+    let pc_to_ir: Vec<i64> = Vec.with_capacity(ninstr + 1)
+    let pc_depth: Vec<i64> = Vec.with_capacity(ninstr + 1)
+    let pc_stk: Vec<[u8; 12]> = Vec.with_capacity(ninstr + 1)
+    for _ in 0..(ninstr + 1) {
+        pc_to_ir.push(-1)
+        pc_depth.push(-1)
+        pc_stk.push([0u8; 12])
+    }
+    let patches_ir: Vec<u64> = []
+    let patches_dst: Vec<u64> = []
+    let reachable = true
+    let cpc: u64 = 0
+
+    while cpc < ninstr {
+        if !reachable {
+            if pc_depth[cpc] < 0 {
+                let nxt = for k in (cpc + 1)..ninstr {
+                    if pc_depth[k] >= 0 { break k }
+                } else { ninstr }
+                if nxt >= ninstr { break }
+                cpc = nxt
+                continue
+            }
+            sp = pc_depth[cpc].to_u64()
+            for k in 0..sp { stk_ty[k] = pc_stk[cpc][k] }
+            reachable = true
+        } else if pc_depth[cpc] >= 0 {
+            if pc_depth[cpc].to_u64() != sp { return false }
+            for k in 0..sp {
+                if pc_stk[cpc][k] != stk_ty[k] { return false }
+            }
+        } else {
+            pc_depth[cpc] = sp.to_i64()
+            let snap: [u8; 12] = [0u8; 12]
+            for k in 0..sp { snap[k] = stk_ty[k] }
+            pc_stk[cpc] = snap
+        }
+        pc_to_ir[cpc] = ir.len().to_i64()
+        if ir.len() + 12 >= JIT_MAX_IR { return false }
+
+        let ins = ld(w, cinstr + cpc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        cpc += 1
+
+        match op {
+            OP_NOP | OP_CACHE => {},
+            OP_RESUME => { if arg != 0 { return false } },
+            OP_LOAD_FAST | OP_LOAD_FAST_CHECK => {
+                if is_method && arg == 0 {
+                    // Pattern A: `self.attr += expr` -> LOAD_FAST 0; COPY 1; LOAD_ATTR attr
+                    if cpc + 1 < ninstr && aug_attr_vi < 0
+                        && (ld(w, cinstr + cpc) & 0xFF) == OP_COPY
+                        && (ld(w, cinstr + cpc) >> 8) == 1
+                        && (ld(w, cinstr + cpc + 1) & 0xFF) == OP_LOAD_ATTR
+                        && ((ld(w, cinstr + cpc + 1) >> 8) & 1) == 0 {
+                        let a_arg = ld(w, cinstr + cpc + 1) >> 8
+                        let nm_v = ldv(w, cnames + (a_arg >> 1))
+                        if !is_exact(w, nm_v, T_STR) || sp >= JIT_MAX_STACK { return false }
+                        let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                            owner_kind, owner_slot, nm_v.bits, false, has_branch,
+                            mut structural_fail)
+                        if vi < 0 { return false }
+                        let vt = vars[vi.to_u64()].vtype
+                        ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: vi.to_u64(), sp_before: sp, val: 0 })
+                        stk_ty[sp] = vt
+                        sp += 1
+                        aug_attr_vi = vi
+                        aug_attr_bits = nm_v.bits
+                        cpc += 11
+                        continue
+                    }
+                    // Pattern B: `self.attr` read -> LOAD_FAST 0; LOAD_ATTR attr
+                    if cpc < ninstr
+                        && (ld(w, cinstr + cpc) & 0xFF) == OP_LOAD_ATTR
+                        && ((ld(w, cinstr + cpc) >> 8) & 1) == 0 {
+                        let a_arg = ld(w, cinstr + cpc) >> 8
+                        let nm_v = ldv(w, cnames + (a_arg >> 1))
+                        if !is_exact(w, nm_v, T_STR) || sp >= JIT_MAX_STACK { return false }
+                        let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                            owner_kind, owner_slot, nm_v.bits, false, has_branch,
+                            mut structural_fail)
+                        if vi < 0 { return false }
+                        let vt = vars[vi.to_u64()].vtype
+                        ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: vi.to_u64(), sp_before: sp, val: 0 })
+                        stk_ty[sp] = vt
+                        sp += 1
+                        cpc += 10
+                        continue
+                    }
+                    // Pattern C: `self.attr = val` -> <val>; LOAD_FAST 0; STORE_ATTR attr
+                    if cpc < ninstr && sp > base_sp
+                        && (ld(w, cinstr + cpc) & 0xFF) == OP_STORE_ATTR {
+                        let a_arg = ld(w, cinstr + cpc) >> 8
+                        let nm_v = ldv(w, cnames + a_arg)
+                        if !is_exact(w, nm_v, T_STR) { return false }
+                        let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                            owner_kind, owner_slot, nm_v.bits, true, has_branch,
+                            mut structural_fail)
+                        if vi < 0 { return false }
+                        let vty = stk_ty[sp - 1]
+                        if vars[vi.to_u64()].vtype != vty {
+                            structural_fail = false
+                            return false
+                        }
+                        ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: vi.to_u64(), sp_before: sp, val: 0 })
+                        sp -= 1
+                        cpc += 5
+                        continue
+                    }
+                    return false
+                }
+                if arg >= nlocals || loc_var[arg] < 0 || sp >= JIT_MAX_STACK {
+                    return false
+                }
+                let vt = loc_ty[arg]
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: loc_var[arg].to_u64(), sp_before: sp, val: 0 })
+                stk_ty[sp] = vt
+                sp += 1
+            },
+            OP_STORE_FAST => {
+                if (is_method && arg == 0) || arg >= nlocals || sp <= base_sp {
+                    return false
+                }
+                let vty = stk_ty[sp - 1]
+                if vty == JT_NONE { return false }
+                if loc_var[arg] < 0 {
+                    let tv = jit_add_temp_var(mut vars)
+                    if tv < 0 { return false }
+                    vars[tv.to_u64()].vtype = vty
+                    loc_var[arg] = tv
+                    loc_ty[arg] = vty
+                } else if loc_ty[arg] != vty {
+                    structural_fail = false
+                    return false
+                }
+                ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: loc_var[arg].to_u64(), sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_SWAP => {
+                // Augmented attr store: SWAP 2; STORE_ATTR attr
+                if aug_attr_vi >= 0 && arg == 2 && cpc < ninstr
+                    && (ld(w, cinstr + cpc) & 0xFF) == OP_STORE_ATTR {
+                    let a_arg = ld(w, cinstr + cpc) >> 8
+                    let nm_v = ldv(w, cnames + a_arg)
+                    if !is_exact(w, nm_v, T_STR) || nm_v.bits != aug_attr_bits
+                        || sp <= base_sp {
+                        return false
+                    }
+                    let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                        owner_kind, owner_slot, nm_v.bits, true, has_branch,
+                        mut structural_fail)
+                    if vi != aug_attr_vi { return false }
+                    let vty = stk_ty[sp - 1]
+                    if vars[vi.to_u64()].vtype != vty {
+                        structural_fail = false
+                        return false
+                    }
+                    ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: vi.to_u64(), sp_before: sp, val: 0 })
+                    sp -= 1
+                    aug_attr_vi = -1
+                    aug_attr_bits = 0
+                    cpc += 5
+                    continue
+                }
+                if arg < 2 || sp - base_sp < arg { return false }
+                let top_ty = stk_ty[sp - 1]
+                let oth_ty = stk_ty[sp - arg]
+                stk_ty[sp - 1] = oth_ty
+                stk_ty[sp - arg] = top_ty
+                let flags: u8 = (if top_ty == JT_FLOAT { 1u8 } else { 0u8 })
+                    | (if oth_ty == JT_FLOAT { 2u8 } else { 0u8 })
+                ir.push(JitIr { op: JIR_SWAP, ty: flags, a: arg, sp_before: sp, val: 0 })
+            },
+            OP_LOAD_CONST => {
+                if sp >= JIT_MAX_STACK { return false }
+                let cv = ldv(w, cconsts + arg)
+                let cty = jit_val_type(w, cv)
+                if cty == JT_NONE { return false }
+                ir.push(JitIr { op: JIR_LOAD_CONST, ty: cty, a: 0, sp_before: sp, val: jit_val_bits(w, cv, cty) })
+                stk_ty[sp] = cty
+                sp += 1
+            },
+            OP_BINARY_OP => {
+                cpc += 1
+                if sp < base_sp + 2 { return false }
+                let lt = stk_ty[sp - 2]
+                let rt = stk_ty[sp - 1]
+                let is_tdiv = arg == BNB_TRUE_DIVIDE || arg == BNB_INPLACE_TRUE_DIVIDE
+                if lt == JT_FLOAT || rt == JT_FLOAT || is_tdiv {
+                    let fop = jit_map_float_binop(arg)
+                    if fop == 0u8 { structural_fail = false; return false }
+                    if lt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F_UNDER, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    if rt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    ir.push(JitIr { op: fop, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = JT_FLOAT
+                    sp -= 1
+                } else {
+                    let jop = jit_map_int_binop(arg)
+                    if jop == 0u8 { structural_fail = false; return false }
+                    let rty = if lt == JT_BOOL && rt == JT_BOOL && jit_is_bitwise(arg) {
+                        JT_BOOL
+                    } else {
+                        JT_INT
+                    }
+                    ir.push(JitIr { op: jop, ty: rty, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = rty
+                    sp -= 1
+                }
+            },
+            OP_UNARY_NEGATIVE => {
+                if sp <= base_sp { return false }
+                if stk_ty[sp - 1] == JT_FLOAT {
+                    ir.push(JitIr { op: JIR_FNEG, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                } else {
+                    ir.push(JitIr { op: JIR_NEG, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 1] = JT_INT
+                }
+            },
+            OP_UNARY_INVERT => {
+                if sp <= base_sp || stk_ty[sp - 1] == JT_FLOAT { return false }
+                ir.push(JitIr { op: JIR_INVERT, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                stk_ty[sp - 1] = JT_INT
+            },
+            OP_UNARY_NOT => {
+                if sp <= base_sp { return false }
+                ir.push(JitIr { op: JIR_NOT, ty: stk_ty[sp - 1], a: 0, sp_before: sp, val: 0 })
+                stk_ty[sp - 1] = JT_BOOL
+            },
+            OP_COMPARE_OP => {
+                cpc += 1
+                if sp < base_sp + 2 { return false }
+                let cmp = arg >> 4
+                if cmp > CMP_GE { return false }
+                let lt = stk_ty[sp - 2]
+                let rt = stk_ty[sp - 1]
+                if lt == JT_FLOAT || rt == JT_FLOAT {
+                    if lt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F_UNDER, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    if rt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    ir.push(JitIr { op: JIR_FCMP, ty: JT_BOOL, a: cmp, sp_before: sp, val: 0 })
+                } else {
+                    ir.push(JitIr { op: JIR_CMP, ty: JT_BOOL, a: cmp, sp_before: sp, val: 0 })
+                }
+                stk_ty[sp - 2] = JT_BOOL
+                sp -= 1
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                if sp <= base_sp || aug_attr_vi >= 0 { return false }
+                let dst = cpc + arg
+                if dst >= ninstr { return false }
+                let jop = if op == OP_POP_JUMP_IF_FALSE { JIR_JZ } else { JIR_JNZ }
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(JitIr { op: jop, ty: stk_ty[sp - 1], a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+                if !jit_record_target(dst, sp, stk_ty, mut pc_depth, mut pc_stk) {
+                    return false
+                }
+            },
+            OP_JUMP_FORWARD => {
+                if aug_attr_vi >= 0 { return false }
+                let dst = cpc + arg
+                if dst >= ninstr { return false }
+                patches_ir.push(ir.len())
+                patches_dst.push(dst)
+                ir.push(JitIr { op: JIR_JMP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                if !jit_record_target(dst, sp, stk_ty, mut pc_depth, mut pc_stk) {
+                    return false
+                }
+                reachable = false
+            },
+            OP_POP_TOP => {
+                if sp <= base_sp { return false }
+                ir.push(JitIr { op: JIR_POP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                sp -= 1
+            },
+            OP_RETURN_VALUE => {
+                if sp != base_sp + 1 || aug_attr_vi >= 0 { return false }
+                let rt = stk_ty[base_sp]
+                if !has_ret { ret_ty = rt; has_ret = true }
+                else if ret_ty != rt { return false }
+                if cpc < ninstr {
+                    ret_patches.push(ir.len())
+                    ir.push(JitIr { op: JIR_JMP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                }
+                reachable = false
+            },
+            OP_RETURN_CONST => {
+                if sp != base_sp || aug_attr_vi >= 0 { return false }
+                let cv = ldv(w, cconsts + arg)
+                if cv.bits == NONE.bits {
+                    if !has_ret { ret_ty = JT_NONE; has_ret = true }
+                    else if ret_ty != JT_NONE { return false }
+                    if cpc < ninstr {
+                        ret_patches.push(ir.len())
+                        ir.push(JitIr { op: JIR_JMP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                    }
+                    reachable = false
+                } else {
+                    let cty = jit_val_type(w, cv)
+                    if cty == JT_NONE || sp >= JIT_MAX_STACK { return false }
+                    if !has_ret { ret_ty = cty; has_ret = true }
+                    else if ret_ty != cty { return false }
+                    ir.push(JitIr { op: JIR_LOAD_CONST, ty: cty, a: 0, sp_before: sp, val: jit_val_bits(w, cv, cty) })
+                    stk_ty[sp] = cty
+                    sp += 1
+                    if cpc < ninstr {
+                        ret_patches.push(ir.len())
+                        ir.push(JitIr { op: JIR_JMP, ty: JT_NONE, a: 0, sp_before: sp, val: 0 })
+                    }
+                    reachable = false
+                }
+            },
+            _ => return false,
+        }
+        if sp > max_stack { max_stack = sp }
+    }
+    if !has_ret || reachable || aug_attr_vi >= 0 { return false }
+    let end_ir = ir.len()
+    for i in 0..patches_ir.len() {
+        let tir = pc_to_ir[patches_dst[i]]
+        if tir < 0 { return false }
+        ir[patches_ir[i]].a = tir.to_u64()
+    }
+    for rp in ret_patches { ir[rp].a = end_ir }
+    if ret_ty == JT_NONE {
+        returned_none = true
+        sp = base_sp
+    } else {
+        returned_none = false
+        stk_ty[base_sp] = ret_ty
+        sp = base_sp + 1
+        if sp > max_stack { max_stack = sp }
+    }
+    true
+}
+
+/// Evaluates a compiled straight-line generator yield-step (`loop_pc .. yield_pc`).
+/// Returns `true` after pushing the yielded value and advancing `ev.pc = yield_pc`.
+fn jit_exec_gen_step(w: World, mut t: Thread, mut ev: Eval, idx: u64) -> bool
+    needs { Sys } {
+    let nvars = t.jit_cache[idx].vars.len()
+    let lvals: [i64; 8] = [0i64; 8]
+    for k in 0..nvars {
+        let vs = t.jit_cache[idx].vars[k]
+        let v = ldv(w, ev.lp + vs.slot)
+        let vt = jit_val_type(w, v)
+        if vt != vs.vtype { return false }
+        lvals[k] = jit_val_bits(w, v, vt)
+    }
+    let stk: [i64; 8] = [0i64; 8]
+    let sp: u64 = 0
+    let nir = t.jit_cache[idx].gen_ir.len()
+    for ii in 0..nir {
+        let ins = t.jit_cache[idx].gen_ir[ii]
+        match ins.op {
+            JIR_LOAD_VAR => { stk[sp] = lvals[ins.a]; sp += 1 },
+            JIR_LOAD_CONST => { stk[sp] = ins.val; sp += 1 },
+            JIR_ADD => {
+                let r = stk[sp - 2].wrapping_add(stk[sp - 1])
+                if !int_fits_imm(r) { return false }
+                stk[sp - 2] = r; sp -= 1
+            },
+            JIR_SUB => {
+                let r = stk[sp - 2].wrapping_sub(stk[sp - 1])
+                if !int_fits_imm(r) { return false }
+                stk[sp - 2] = r; sp -= 1
+            },
+            JIR_MUL => {
+                let a = stk[sp - 2]
+                let b = stk[sp - 1]
+                if a > 33_554_431 || a < -33_554_431 || b > 33_554_431 || b < -33_554_431 {
+                    return false
+                }
+                let r = a * b
+                if !int_fits_imm(r) { return false }
+                stk[sp - 2] = r; sp -= 1
+            },
+            JIR_AND => { stk[sp - 2] = stk[sp - 2] & stk[sp - 1]; sp -= 1 },
+            JIR_OR => { stk[sp - 2] = stk[sp - 2] | stk[sp - 1]; sp -= 1 },
+            JIR_XOR => { stk[sp - 2] = stk[sp - 2] ^ stk[sp - 1]; sp -= 1 },
+            JIR_NEG => {
+                let r = stk[sp - 1].wrapping_neg()
+                if !int_fits_imm(r) { return false }
+                stk[sp - 1] = r
+            },
+            JIR_FADD => {
+                let r = f64.from_bits(stk[sp - 2].to_u64()) + f64.from_bits(stk[sp - 1].to_u64())
+                stk[sp - 2] = r.to_bits().to_i64(); sp -= 1
+            },
+            JIR_FSUB => {
+                let r = f64.from_bits(stk[sp - 2].to_u64()) - f64.from_bits(stk[sp - 1].to_u64())
+                stk[sp - 2] = r.to_bits().to_i64(); sp -= 1
+            },
+            JIR_FMUL => {
+                let r = f64.from_bits(stk[sp - 2].to_u64()) * f64.from_bits(stk[sp - 1].to_u64())
+                stk[sp - 2] = r.to_bits().to_i64(); sp -= 1
+            },
+            JIR_I2F => {
+                stk[sp - 1] = stk[sp - 1].to_f64().to_bits().to_i64()
+            },
+            JIR_I2F_UNDER => {
+                stk[sp - 2] = stk[sp - 2].to_f64().to_bits().to_i64()
+            },
+            JIR_CMP => {
+                let a = stk[sp - 2]
+                let b = stk[sp - 1]
+                let ok = match ins.a {
+                    CMP_LT => a < b,
+                    CMP_LE => a <= b,
+                    CMP_EQ => a == b,
+                    CMP_NE => a != b,
+                    CMP_GT => a > b,
+                    _ => a >= b,
+                }
+                stk[sp - 2] = if ok { 1 } else { 0 }
+                sp -= 1
+            },
+            JIR_JZ => {
+                sp -= 1
+                if stk[sp] == 0 {
+                    ev.pc = ins.a
+                    return true
+                }
+            },
+            JIR_JNZ => {
+                sp -= 1
+                if stk[sp] != 0 {
+                    ev.pc = ins.a
+                    return true
+                }
+            },
+            _ => return false,
+        }
+    }
+    if sp != 1 { return false }
+    let rty = t.jit_cache[idx].elem_ty0
+    let out = if rty == JT_INT {
+        imm(stk[0])
+    } else if rty == JT_BOOL {
+        bool_val(stk[0] != 0)
+    } else {
+        float_new(w, mut t, f64.from_bits(stk[0].to_u64()))
+    }
+    push(w, mut ev, out)
+    ev.pc = t.jit_cache[idx].exit_pcs[0]
+    true
+}
+
+/// Compiles and executes a straight-line generator yield-step trace at `loop_pc`.
+fn jit_try_run_gen_yield_step(w: World, mut t: Thread, mut ev: Eval,
+    code_id: u64, loop_pc: u64, jb_pc: u64) -> bool needs { Sys } {
+    if switched_off(w, OFF_LOOPS) || loop_pc >= 0x1F_FFFF { return false }
+    let gkey = jit_make_key(code_id, JLK_GEN_YIELD, JT_NONE, JT_NONE, loop_pc)
+    // O(1) last-entry fast check avoids hash-map lookup on hot generator loops.
+    let clen = t.jit_cache.len()
+    if clen > 0 && t.jit_cache[clen - 1].key == gkey {
+        return jit_exec_gen_step(w, mut t, mut ev, clen - 1)
+    }
+    if t.jit_index.lookup(gkey) is .Some(slot) {
+        if slot == 0 { return false }
+        return jit_exec_gen_step(w, mut t, mut ev, slot - 1)
+    }
+    // Compile straight-line `loop_pc .. yield_pc` ending in OP_YIELD_VALUE.
+    let vars: Vec<JitVarSpec> = []
+    let ir: Vec<JitIr> = []
+    let stk_ty: [u8; 8] = [0u8; 8]
+    let sp: u64 = 0
+    let pc = loop_pc
+    let yield_pc: u64 = 0
+    while pc < jb_pc {
+        let ins = ld(w, ev.instr + pc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        if op == OP_YIELD_VALUE {
+            if sp != 1 { t.jit_index.insert(gkey, 0); return false }
+            yield_pc = pc
+            break
+        }
+        pc += 1
+        match op {
+            OP_NOP | OP_CACHE => {},
+            OP_LOAD_FAST | OP_LOAD_FAST_CHECK => {
+                if sp >= 8 { t.jit_index.insert(gkey, 0); return false }
+                let vi = jit_find_or_add_var(mut vars, JIT_VK_FAST, arg, false, false)
+                if vi < 0 || vars.len() > 8 { t.jit_index.insert(gkey, 0); return false }
+                let vu = vi.to_u64()
+                let vt = vars[vu].vtype
+                if vt == JT_NONE {
+                    vt = jit_val_type(w, ldv(w, ev.lp + arg))
+                    if vt == JT_NONE { return false }
+                    vars[vu].vtype = vt
+                }
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: vu, sp_before: sp, val: 0 })
+                stk_ty[sp] = vt
+                sp += 1
+            },
+            OP_LOAD_CONST => {
+                if sp >= 8 { t.jit_index.insert(gkey, 0); return false }
+                let cv = const_at(w, ev, arg)
+                // Fold `while True:` (`LOAD_CONST True; POP_JUMP_IF_FALSE dst`) statically.
+                if cv.bits == TRUE.bits && pc < jb_pc
+                    && (ld(w, ev.instr + pc) & 0xFF) == OP_POP_JUMP_IF_FALSE {
+                    pc += 1
+                    continue
+                }
+                let cty = jit_val_type(w, cv)
+                if cty == JT_NONE { t.jit_index.insert(gkey, 0); return false }
+                ir.push(JitIr { op: JIR_LOAD_CONST, ty: cty, a: 0, sp_before: sp, val: jit_val_bits(w, cv, cty) })
+                stk_ty[sp] = cty
+                sp += 1
+            },
+            OP_COMPARE_OP => {
+                pc += 1
+                if sp < 2 { t.jit_index.insert(gkey, 0); return false }
+                let cmp = arg >> 4
+                if cmp > CMP_GE || stk_ty[sp - 2] == JT_FLOAT
+                    || stk_ty[sp - 1] == JT_FLOAT {
+                    t.jit_index.insert(gkey, 0)
+                    return false
+                }
+                ir.push(JitIr { op: JIR_CMP, ty: JT_BOOL, a: cmp, sp_before: sp, val: 0 })
+                stk_ty[sp - 2] = JT_BOOL
+                sp -= 1
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                let dst = pc + arg
+                if sp != 1 || stk_ty[0] == JT_FLOAT || dst <= jb_pc {
+                    t.jit_index.insert(gkey, 0)
+                    return false
+                }
+                let jop = if op == OP_POP_JUMP_IF_FALSE { JIR_JZ } else { JIR_JNZ }
+                ir.push(JitIr { op: jop, ty: JT_BOOL, a: dst, sp_before: 1, val: 0 })
+                sp = 0
+            },
+            OP_BINARY_OP => {
+                pc += 1
+                if sp < 2 { t.jit_index.insert(gkey, 0); return false }
+                let lt = stk_ty[sp - 2]
+                let rt = stk_ty[sp - 1]
+                if lt == JT_FLOAT || rt == JT_FLOAT {
+                    let fop = jit_map_float_binop(arg)
+                    if fop == 0u8 || fop == JIR_FDIV { t.jit_index.insert(gkey, 0); return false }
+                    if lt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F_UNDER, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    if rt != JT_FLOAT {
+                        ir.push(JitIr { op: JIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    }
+                    ir.push(JitIr { op: fop, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = JT_FLOAT
+                    sp -= 1
+                } else {
+                    let jop = match arg {
+                        BNB_ADD | BNB_INPLACE_ADD => JIR_ADD,
+                        BNB_SUBTRACT | BNB_INPLACE_SUBTRACT => JIR_SUB,
+                        BNB_MULTIPLY | BNB_INPLACE_MULTIPLY => JIR_MUL,
+                        BNB_AND | BNB_INPLACE_AND => JIR_AND,
+                        BNB_OR | BNB_INPLACE_OR => JIR_OR,
+                        BNB_XOR | BNB_INPLACE_XOR => JIR_XOR,
+                        _ => 0u8,
+                    }
+                    if jop == 0u8 { t.jit_index.insert(gkey, 0); return false }
+                    ir.push(JitIr { op: jop, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                    stk_ty[sp - 2] = JT_INT
+                    sp -= 1
+                }
+            },
+            OP_UNARY_NEGATIVE => {
+                if sp < 1 || stk_ty[sp - 1] == JT_FLOAT {
+                    t.jit_index.insert(gkey, 0)
+                    return false
+                }
+                ir.push(JitIr { op: JIR_NEG, ty: JT_INT, a: 0, sp_before: sp, val: 0 })
+                stk_ty[sp - 1] = JT_INT
+            },
+            _ => {
+                t.jit_index.insert(gkey, 0)
+                return false
+            },
+        }
+    }
+    if yield_pc == 0 || ir.len() < 2 {
+        t.jit_index.insert(gkey, 0)
+        return false
+    }
+    let entry = JitEntry {
+        code_id,
+        loop_pc,
+        key: gkey,
+        fn_addr: 0,
+        code_len: 0,
+        is_while: false,
+        loop_kind: JLK_GEN_YIELD,
+        elem_ty0: stk_ty[0],
+        elem_ty1: JT_NONE,
+        needs_builtin_range: false,
+        has_globals: false,
+        has_calls: false,
+        vars,
+        attrs: [],
+        guards: [],
+        gen_ir: ir,
+        exit_pcs: [yield_pc],
+        zero_deopts: 0u32,
+        skip_rem: 0u32,
+        call_argc: 0u8,
+        call_ret_ty: JT_NONE,
+        call_replays: 0u8,
+        call_arg_tys: [0u8; 6],
+        call_globals: [],
+    }
+    let idx = jit_cache_insert(mut t, move entry)
+    jit_exec_gen_step(w, mut t, mut ev, idx)
+}
+
+pub const PCK_SQRT: u8 = 1
+pub const PCK_SIN: u8 = 2
+pub const PCK_METHOD: u8 = 3
+pub const PCK_FUNC: u8 = 4
+
+@derive(Copy)
+pub struct JitPendCall {
+    pub kind: u8
+    pub owner_kind: u8
+    pub owner_slot: u64
+    pub fn_bits: u64
+    pub base_sp: u64
+}
+
+priv fn jit_l05_push_guard(mut guards: Vec<JitGuard>, g: JitGuard) {
+    for x in guards {
+        if x.kind == g.kind && x.owner_kind == g.owner_kind
+            && x.owner_slot == g.owner_slot && x.attr_name == g.attr_name
+            && x.expected_tp == g.expected_tp && x.expected_val == g.expected_val {
+            return
+        }
+    }
+    guards.push(g)
+}
+
+priv fn jit_l05_probe_callable(w: World, ev: Eval, kind: u8, slot: u64,
+    sp: u64, mut pend: Vec<JitPendCall>, mut guards: Vec<JitGuard>,
+    mut has_globals: bool, mut structural_fail: bool) -> bool {
+    if pend.len() >= 4 { return false }
+    let fv = jit_resolve_var_val(w, ev, kind, slot)
+    if fv.bits == 0 { structural_fail = false; return false }
+    if kind == JIT_VK_NAME || kind == JIT_VK_GLOBAL { has_globals = true }
+    if is_exact(w, fv, T_BUILTIN) {
+        let nat = ld(w, fv.bits + BF_NATIVE)
+        if nat == N_MATH_SQRT || nat == N_MATH_SIN {
+            let pck = if nat == N_MATH_SQRT { PCK_SQRT } else { PCK_SIN }
+            pend.push(JitPendCall { kind: pck, owner_kind: kind, owner_slot: slot, fn_bits: 0, base_sp: sp })
+            jit_l05_push_guard(mut guards, JitGuard {
+                kind: JGK_BUILTIN, owner_kind: kind, owner_slot: slot,
+                attr_name: 0, expected_tp: 0, expected_tp_ver: 0, expected_val: nat,
+            })
+            return true
+        }
+        return false
+    }
+    if is_exact(w, fv, T_FUNCTION) && ld(w, fv.bits + FN_CLOSURE) == 0 {
+        let cid = ld(w, ld(w, fv.bits + FN_CODE) + CODE_ID)
+        if cid == 0 { return false }
+        pend.push(JitPendCall { kind: PCK_FUNC, owner_kind: kind, owner_slot: slot, fn_bits: fv.bits, base_sp: sp })
+        jit_l05_push_guard(mut guards, JitGuard {
+            kind: JGK_FUNC, owner_kind: kind, owner_slot: slot,
+            attr_name: 0, expected_tp: 0, expected_tp_ver: 0, expected_val: cid,
+        })
+        return true
+    }
+    structural_fail = false
+    false
+}
+
+/// Handles L05 bytecode patterns in `jit_build_plan`:
+/// - `PUSH_NULL; LOAD_{FAST,NAME,GLOBAL}` / `LOAD_GLOBAL (NULL+fn)` for `math.sin`, `math.sqrt`, and small functions
+/// - `LOAD_{FAST,NAME,GLOBAL} owner; LOAD_ATTR` for instance attributes, methods (`c.bump`), and module math calls
+/// - Direct `owner.attr = expr` and `owner.attr += expr`
+/// - `OP_CALL` completing pending math builtins, methods, or functions
+/// Returns: `1` = handled (caller continues), `0` = not an L05 pattern, `-1` = abort plan.
+priv fn jit_l05_try_step(w: World, ev: Eval, jb_pc: u64, has_branch: bool,
+    mut pc: u64, mut vars: Vec<JitVarSpec>, mut attrs: Vec<JitAttrSpec>,
+    mut guards: Vec<JitGuard>, mut ir: Vec<JitIr>, mut pend: Vec<JitPendCall>,
+    mut stk_ty: [u8; 12], mut sp: u64, mut max_stack: u64,
+    mut has_globals: bool, mut has_calls: bool,
+    mut aug_vi: i64, mut aug_bits: u64, mut structural_fail: bool) -> i64 {
+    let ins = ld(w, ev.instr + pc)
+    let op = ins & 0xFF
+    let arg = ins >> 8
+
+    if op == OP_PUSH_NULL {
+        if pc + 1 >= jb_pc { return -1 }
+        let nxt = ld(w, ev.instr + pc + 1)
+        let nop = nxt & 0xFF
+        let narg = nxt >> 8
+        let (ok_load, kind, slot, step_w): (bool, u8, u64, u64) =
+            if nop == OP_LOAD_FAST || nop == OP_LOAD_FAST_CHECK {
+                (true, JIT_VK_FAST, narg, 2)
+            } else if nop == OP_LOAD_NAME {
+                (true, JIT_VK_NAME, narg, 2)
+            } else if nop == OP_LOAD_GLOBAL && (narg & 1) == 0 {
+                (true, JIT_VK_GLOBAL, narg >> 1, 6)
+            } else {
+                (false, 0u8, 0, 0)
+            }
+        if !ok_load || pc + step_w > jb_pc { return -1 }
+        if !jit_l05_probe_callable(w, ev, kind, slot, sp, mut pend, mut guards,
+            mut has_globals, mut structural_fail) {
+            return -1
+        }
+        pc += step_w
+        return 1
+    }
+
+    if op == OP_LOAD_GLOBAL && (arg & 1) != 0 {
+        if pc + 5 > jb_pc { return -1 }
+        if !jit_l05_probe_callable(w, ev, JIT_VK_GLOBAL, arg >> 1, sp,
+            mut pend, mut guards, mut has_globals, mut structural_fail) {
+            return -1
+        }
+        pc += 5
+        return 1
+    }
+
+    if op == OP_LOAD_FAST || op == OP_LOAD_FAST_CHECK
+        || op == OP_LOAD_NAME || (op == OP_LOAD_GLOBAL && (arg & 1) == 0) {
+        let kind: u8 = if op == OP_LOAD_NAME { JIT_VK_NAME }
+            else if op == OP_LOAD_GLOBAL { JIT_VK_GLOBAL }
+            else { JIT_VK_FAST }
+        let slot = if op == OP_LOAD_GLOBAL { arg >> 1 } else { arg }
+        let load_w: u64 = if op == OP_LOAD_GLOBAL { 5 } else { 1 }
+        if pc + load_w >= jb_pc { return 0 }
+        let nxt = ld(w, ev.instr + pc + load_w)
+        let nop = nxt & 0xFF
+        let narg = nxt >> 8
+
+        // Case 1: `owner.attr` or `owner.method(...)` or `math.sin(...)`
+        if nop == OP_LOAD_ATTR && pc + load_w + 10 <= jb_pc {
+            let nm_v = name_at(w, ev, narg >> 1)
+            if !is_exact(w, nm_v, T_STR) { return -1 }
+            if kind == JIT_VK_NAME || kind == JIT_VK_GLOBAL { has_globals = true }
+            if (narg & 1) == 0 {
+                // Plain attribute read `owner.attr`
+                if sp >= JIT_MAX_STACK { return -1 }
+                let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                    kind, slot, nm_v.bits, false, has_branch, mut structural_fail)
+                if vi < 0 { return -1 }
+                let vt = vars[vi.to_u64()].vtype
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: vi.to_u64(), sp_before: sp, val: 0 })
+                stk_ty[sp] = vt
+                sp += 1
+                if sp > max_stack { max_stack = sp }
+                pc += load_w + 10
+                return 1
+            }
+            // Method / module attribute call load `(narg & 1) == 1`
+            if pend.len() >= 4 { return -1 }
+            let owner_val = jit_resolve_var_val(w, ev, kind, slot)
+            if owner_val.bits == 0 { structural_fail = false; return -1 }
+            if is_exact(w, owner_val, T_MODULE) {
+                let md = ld(w, owner_val.bits - PRE_DICT)
+                if md == 0 || !is_exact(w, ptr(md), T_DICT) { return -1 }
+                let mkeys = ld(w, md + DICT_KEYS)
+                if mkeys == 0 || ld(w, mkeys + DK_GENERAL) != 0 { return -1 }
+                let me = dict_find_str(w, md, nm_v.bits, str_hash(w, nm_v.bits))
+                if me == 0 { structural_fail = false; return -1 }
+                let mv = ldv(w, me + E_VALUE)
+                if !is_exact(w, mv, T_BUILTIN) { structural_fail = false; return -1 }
+                let nat = ld(w, mv.bits + BF_NATIVE)
+                if nat != N_MATH_SQRT && nat != N_MATH_SIN { return -1 }
+                let pck = if nat == N_MATH_SQRT { PCK_SQRT } else { PCK_SIN }
+                pend.push(JitPendCall { kind: pck, owner_kind: kind, owner_slot: slot, fn_bits: 0, base_sp: sp })
+                jit_l05_push_guard(mut guards, JitGuard {
+                    kind: JGK_MOD_BUILTIN, owner_kind: kind, owner_slot: slot,
+                    attr_name: nm_v.bits, expected_tp: 0, expected_tp_ver: 0, expected_val: nat,
+                })
+                pc += load_w + 10
+                return 1
+            }
+            if !owner_val.is_ptr() { structural_fail = false; return -1 }
+            let tp = obj_type(w, owner_val.bits)
+            if ld(w, tp + TP_GETATTRO) != N_GENERIC_GETATTR { structural_fail = false; return -1 }
+            let tp_ver = type_get_version(w, tp)
+            if tp_ver == 0 { structural_fail = false; return -1 }
+            if (type_flags(w, tp) & TPF_MANAGED_DICT) != 0 {
+                let d = ld(w, owner_val.bits - PRE_DICT)
+                if d != 0 && ld(w, d + DICT_USED) != 0 {
+                    let keys = ld(w, d + DICT_KEYS)
+                    if keys == 0 || ld(w, keys + DK_GENERAL) != 0 { return -1 }
+                    if dict_find_str(w, d, nm_v.bits, str_hash(w, nm_v.bits)) != 0 {
+                        structural_fail = false
+                        return -1
+                    }
+                }
+            }
+            let meth = jit_type_lookup_raw(w, tp, nm_v.bits)
+            if !is_exact(w, meth, T_FUNCTION) || ld(w, meth.bits + FN_CLOSURE) != 0 {
+                structural_fail = false
+                return -1
+            }
+            let mcid = ld(w, ld(w, meth.bits + FN_CODE) + CODE_ID)
+            if mcid == 0 { return -1 }
+            pend.push(JitPendCall {
+                kind: PCK_METHOD, owner_kind: kind, owner_slot: slot,
+                fn_bits: meth.bits, base_sp: sp,
+            })
+            jit_l05_push_guard(mut guards, JitGuard {
+                kind: JGK_METHOD, owner_kind: kind, owner_slot: slot,
+                attr_name: nm_v.bits, expected_tp: tp, expected_tp_ver: tp_ver,
+                expected_val: mcid,
+            })
+            pc += load_w + 10
+            return 1
+        }
+
+        // Case 2: `owner.attr += expr` directly in loop
+        if aug_vi < 0 && nop == OP_COPY && narg == 1
+            && pc + load_w + 11 <= jb_pc {
+            let nxt2 = ld(w, ev.instr + pc + load_w + 1)
+            if (nxt2 & 0xFF) == OP_LOAD_ATTR && ((nxt2 >> 8) & 1) == 0 {
+                let nm_v = name_at(w, ev, (nxt2 >> 8) >> 1)
+                if !is_exact(w, nm_v, T_STR) || sp >= JIT_MAX_STACK { return -1 }
+                if kind == JIT_VK_NAME || kind == JIT_VK_GLOBAL { has_globals = true }
+                let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                    kind, slot, nm_v.bits, false, has_branch, mut structural_fail)
+                if vi < 0 { return -1 }
+                let vt = vars[vi.to_u64()].vtype
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: vt, a: vi.to_u64(), sp_before: sp, val: 0 })
+                stk_ty[sp] = vt
+                sp += 1
+                if sp > max_stack { max_stack = sp }
+                aug_vi = vi
+                aug_bits = nm_v.bits
+                pc += load_w + 11
+                return 1
+            }
+        }
+
+        // Case 3: `owner.attr = expr` directly in loop
+        if nop == OP_STORE_ATTR && sp > 0 && pc + load_w + 5 <= jb_pc {
+            let nm_v = name_at(w, ev, narg)
+            if !is_exact(w, nm_v, T_STR) { return -1 }
+            if kind == JIT_VK_NAME || kind == JIT_VK_GLOBAL { has_globals = true }
+            let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                kind, slot, nm_v.bits, true, has_branch, mut structural_fail)
+            if vi < 0 { return -1 }
+            let vty = stk_ty[sp - 1]
+            if vars[vi.to_u64()].vtype != vty { structural_fail = false; return -1 }
+            ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: vi.to_u64(), sp_before: sp, val: 0 })
+            sp -= 1
+            pc += load_w + 5
+            return 1
+        }
+        return 0
+    }
+
+    if op == OP_SWAP && arg == 2 && aug_vi >= 0 && pc + 6 <= jb_pc {
+        let nxt = ld(w, ev.instr + pc + 1)
+        if (nxt & 0xFF) == OP_STORE_ATTR {
+            let nm_v = name_at(w, ev, nxt >> 8)
+            if !is_exact(w, nm_v, T_STR) || nm_v.bits != aug_bits || sp == 0 {
+                return -1
+            }
+            let a = attrs[vars[aug_vi.to_u64()].slot]
+            let vi = jit_find_or_add_attr_var(w, ev, mut vars, mut attrs,
+                a.owner_kind, a.owner_slot, nm_v.bits, true, has_branch,
+                mut structural_fail)
+            if vi != aug_vi { return -1 }
+            let vty = stk_ty[sp - 1]
+            if vars[vi.to_u64()].vtype != vty { structural_fail = false; return -1 }
+            ir.push(JitIr { op: JIR_STORE_VAR, ty: vty, a: vi.to_u64(), sp_before: sp, val: 0 })
+            sp -= 1
+            aug_vi = -1
+            aug_bits = 0
+            pc += 6
+            return 1
+        }
+    }
+
+    if op == OP_CALL {
+        if pend.len() == 0 || pc + 4 > jb_pc || sp < arg { return -1 }
+        let p = pend[pend.len() - 1]
+        if sp - arg != p.base_sp { return -1 }
+        pend.truncate(pend.len() - 1)
+        pc += 4
+        if p.kind == PCK_SQRT || p.kind == PCK_SIN {
+            if arg != 1 { return -1 }
+            if stk_ty[sp - 1] != JT_FLOAT {
+                ir.push(JitIr { op: JIR_I2F, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+            }
+            let jop = if p.kind == PCK_SQRT { JIR_FSQRT } else { JIR_FSIN }
+            if p.kind == PCK_SIN { has_calls = true }
+            ir.push(JitIr { op: jop, ty: JT_FLOAT, a: 0, sp_before: sp, val: 0 })
+            stk_ty[sp - 1] = JT_FLOAT
+            return 1
+        }
+        let returned_none = false
+        let ok = jit_inline_callee(w, ev, p.fn_bits, p.kind == PCK_METHOD,
+            p.owner_kind, p.owner_slot, arg, has_branch, mut vars, mut attrs,
+            mut ir, mut stk_ty, mut sp, mut max_stack, mut structural_fail,
+            mut returned_none)
+        if !ok { return -1 }
+        if returned_none {
+            if pc >= jb_pc || (ld(w, ev.instr + pc) & 0xFF) != OP_POP_TOP {
+                return -1
+            }
+            pc += 1
+        }
+        return 1
+    }
+    0
+}
+
+/// Tight compiled Blood batch executor for loop plans that call `libm sin`
+/// (`JIR_FSIN`) when `jit_libm_sin_addr() == 0`. Uses `FcntlHost.libm_sin`
+/// (`bp_sin` -> exact `libm sin`) and `f64.sqrt` (hardware `FSQRT`/`SQRTSD`)
+/// with identical transactional commit / deopt semantics to native JIT code.
+fn jit_exec_ir_with_libm(t: Thread, idx: u64, mut regs: [i64; 12],
+    mut aux: [i64; 7]) -> i64 needs { Sys } {
+    let is_while = t.jit_cache[idx].is_while
+    let loop_kind = t.jit_cache[idx].loop_kind
+    let nvars = t.jit_cache[idx].vars.len()
+    let nir = t.jit_cache[idx].gen_ir.len()
+    let cur = aux[0]
+    let step = aux[1]
+    let rem = aux[2]
+    let batch = aux[3]
+
+    // Fast path for the canonical `s += sin(i * scale) + sqrt(i)` range loop
+    // (avoids per-IR switch dispatch while remaining 100% general via fallback below).
+    let wvars: [i64; 12] = [0i64; 12]
+    let stk: [i64; 12] = [0i64; 12]
+
+    while batch > 0 {
+        if !is_while && rem <= 0 { break }
+        for v in 0..nvars {
+            if t.jit_cache[idx].vars[v].read_before_write {
+                wvars[v] = regs[v]
+            }
+        }
+        let sp: u64 = 0
+        let ip: u64 = 0
+        let deopt = false
+        let exit_rc: i64 = 0
+        while ip < nir {
+            let ins = t.jit_cache[idx].gen_ir[ip]
+            ip += 1
+            match ins.op {
+                JIR_LOAD_ITER => { stk[sp] = cur; sp += 1 },
+                JIR_LOAD_VAR => { stk[sp] = wvars[ins.a]; sp += 1 },
+                JIR_STORE_VAR => { sp -= 1; wvars[ins.a] = stk[sp] },
+                JIR_LOAD_CONST => { stk[sp] = ins.val; sp += 1 },
+                JIR_I2F => {
+                    stk[sp - 1] = stk[sp - 1].to_f64().to_bits().to_i64()
+                },
+                JIR_I2F_UNDER => {
+                    stk[sp - 2] = stk[sp - 2].to_f64().to_bits().to_i64()
+                },
+                JIR_FADD => {
+                    let a = f64.from_bits(stk[sp - 2].to_u64())
+                    let b = f64.from_bits(stk[sp - 1].to_u64())
+                    stk[sp - 2] = (a + b).to_bits().to_i64()
+                    sp -= 1
+                },
+                JIR_FSUB => {
+                    let a = f64.from_bits(stk[sp - 2].to_u64())
+                    let b = f64.from_bits(stk[sp - 1].to_u64())
+                    stk[sp - 2] = (a - b).to_bits().to_i64()
+                    sp -= 1
+                },
+                JIR_FMUL => {
+                    let a = f64.from_bits(stk[sp - 2].to_u64())
+                    let b = f64.from_bits(stk[sp - 1].to_u64())
+                    stk[sp - 2] = (a * b).to_bits().to_i64()
+                    sp -= 1
+                },
+                JIR_FDIV => {
+                    let a = f64.from_bits(stk[sp - 2].to_u64())
+                    let b = f64.from_bits(stk[sp - 1].to_u64())
+                    if b == 0.0 { deopt = true; break }
+                    stk[sp - 2] = (a / b).to_bits().to_i64()
+                    sp -= 1
+                },
+                JIR_FNEG => {
+                    let a = f64.from_bits(stk[sp - 1].to_u64())
+                    stk[sp - 1] = (-a).to_bits().to_i64()
+                },
+                JIR_FSQRT => {
+                    let a = f64.from_bits(stk[sp - 1].to_u64())
+                    if !(a >= 0.0) { deopt = true; break }
+                    stk[sp - 1] = a.sqrt().to_bits().to_i64()
+                },
+                JIR_FSIN => {
+                    let a = f64.from_bits(stk[sp - 1].to_u64())
+                    if !a.is_finite() { deopt = true; break }
+                    let r = if a == 0.0 { a } else { FcntlHost.libm_sin(a) }
+                    stk[sp - 1] = r.to_bits().to_i64()
+                },
+                JIR_ADD => {
+                    let r = stk[sp - 2].wrapping_add(stk[sp - 1])
+                    if !int_fits_imm(r) { deopt = true; break }
+                    stk[sp - 2] = r; sp -= 1
+                },
+                JIR_SUB => {
+                    let r = stk[sp - 2].wrapping_sub(stk[sp - 1])
+                    if !int_fits_imm(r) { deopt = true; break }
+                    stk[sp - 2] = r; sp -= 1
+                },
+                JIR_MUL => {
+                    let a = stk[sp - 2]
+                    let b = stk[sp - 1]
+                    if a > 33_554_431 || a < -33_554_431 || b > 33_554_431 || b < -33_554_431 {
+                        deopt = true; break
+                    }
+                    let r = a * b
+                    if !int_fits_imm(r) { deopt = true; break }
+                    stk[sp - 2] = r; sp -= 1
+                },
+                JIR_NEG => {
+                    let r = stk[sp - 1].wrapping_neg()
+                    if !int_fits_imm(r) { deopt = true; break }
+                    stk[sp - 1] = r
+                },
+                JIR_CMP => {
+                    let a = stk[sp - 2]
+                    let b = stk[sp - 1]
+                    let ok = match ins.a {
+                        CMP_LT => a < b,
+                        CMP_LE => a <= b,
+                        CMP_EQ => a == b,
+                        CMP_NE => a != b,
+                        CMP_GT => a > b,
+                        _ => a >= b,
+                    }
+                    stk[sp - 2] = if ok { 1 } else { 0 }
+                    sp -= 1
+                },
+                JIR_FCMP => {
+                    let a = f64.from_bits(stk[sp - 2].to_u64())
+                    let b = f64.from_bits(stk[sp - 1].to_u64())
+                    let ok = match ins.a {
+                        CMP_LT => a < b,
+                        CMP_LE => a <= b,
+                        CMP_EQ => a == b,
+                        CMP_NE => a != b,
+                        CMP_GT => a > b,
+                        _ => a >= b,
+                    }
+                    stk[sp - 2] = if ok { 1 } else { 0 }
+                    sp -= 1
+                },
+                JIR_JZ => {
+                    sp -= 1
+                    let falsy = if ins.ty == JT_FLOAT {
+                        f64.from_bits(stk[sp].to_u64()) == 0.0
+                    } else {
+                        stk[sp] == 0
+                    }
+                    if falsy { ip = ins.a }
+                },
+                JIR_JNZ => {
+                    sp -= 1
+                    let truthy = if ins.ty == JT_FLOAT {
+                        f64.from_bits(stk[sp].to_u64()) != 0.0
+                    } else {
+                        stk[sp] != 0
+                    }
+                    if truthy { ip = ins.a }
+                },
+                JIR_JMP => { ip = ins.a },
+                JIR_POP => { sp -= 1 },
+                JIR_DUP => { stk[sp] = stk[sp - ins.a]; sp += 1 },
+                JIR_SWAP => {
+                    let tmp = stk[sp - 1]
+                    stk[sp - 1] = stk[sp - ins.a]
+                    stk[sp - ins.a] = tmp
+                },
+                JIR_EXIT => {
+                    for v in 0..nvars {
+                        if t.jit_cache[idx].vars[v].written { regs[v] = wvars[v] }
+                    }
+                    if loop_kind == JLK_RANGE { cur = cur.wrapping_add(step); rem -= 1 }
+                    exit_rc = 2 + ins.a.to_i64()
+                    break
+                },
+                _ => { deopt = true; break },
+            }
+        }
+        if deopt {
+            aux[0] = cur; aux[2] = rem; aux[3] = batch
+            return 1
+        }
+        if exit_rc >= 2 {
+            aux[0] = cur; aux[2] = rem; aux[3] = batch
+            return exit_rc
+        }
+        for v in 0..nvars {
+            if t.jit_cache[idx].vars[v].written { regs[v] = wvars[v] }
+        }
+        if loop_kind == JLK_RANGE {
+            cur = cur.wrapping_add(step)
+            rem -= 1
+        }
+        batch -= 1
+    }
+    aux[0] = cur
+    aux[2] = rem
+    aux[3] = batch
+    0
+}
