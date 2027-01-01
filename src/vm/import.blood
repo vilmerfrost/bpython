@@ -590,6 +590,28 @@ fn trim_import_frames(w: World, mut t: Thread) needs { Sys } {
 /// The module `name`, loading it and its parent packages as needed.
 pub fn import_module(w: World, mut t: Thread, name: str) -> Val
     needs { Sys } fails { PyErr } {
+    if ld(w, G_IMAGE_REC) != 0 { return image_record(w, mut t, name)? }
+    if name == "pytest" && ld(w, G_IMAGE_DIR) != 0 {
+        return import_pytest(w, mut t)?
+    }
+    import_module_now(w, mut t, name)?
+}
+
+/// Imports pytest. When the heap image did not have it, the next start
+/// will find one that does.
+fn import_pytest(w: World, mut t: Thread) -> Val needs { Sys } fails { PyErr } {
+    let key = str_new(w, mut t, "pytest")
+    let had = dict_has_str(w, ld(w, G_SYS_MODULES), key)
+    decref(w, mut t, key)
+    let stored = !had && image_publish(w, mut t, "pytest")
+    let m = import_module_now(w, mut t, "pytest")?
+    if !had && !stored { image_learn_pytest(w, mut t, m) }
+    m
+}
+
+/// `import_module` without the work for heap images around it.
+fn import_module_now(w: World, mut t: Thread, name: str) -> Val
+    needs { Sys } fails { PyErr } {
     let key = str_new(w, mut t, name)
     defer decref(w, mut t, key)
     let m = import_loaded(w, mut t, key)?
@@ -630,6 +652,10 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         let again_m = import_loaded(w, mut t, key)?
         if again_m.bits != 0 { return again_m }
         gcd = ld_acq(w, G_IMPORTLIB_GCD)
+    }
+    if ld(w, G_IMAGE_DIR) != 0 && image_publish(w, mut t, name) {
+        let stored = import_loaded(w, mut t, key)?
+        if stored.bits != 0 { return stored }
     }
     if audit_active(w) {
         let sp = sys_get(w, mut t, S_PATH)
@@ -1022,6 +1048,7 @@ pub fn importlib_ensure_bootstrapped(w: World, mut t: Thread) needs { Sys } {
 /// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
 /// while keeping native `bi_import` as `builtins.__import__`.
 pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
+    if image_publish_importlib(w, mut t) { return }
     let stdlib = stdlib_dir(w, mut t)
     let standalone = stdlib.len() == 0 && ld(w, G_STANDALONE_FROZEN) != 0
         && ld(w, G_FROZEN_OFF) == 0
@@ -1375,7 +1402,13 @@ fn import_fromlist(w: World, mut t: Thread, module: Val, fromlist: Val,
         let have = obj_lookup_attr(w, mut t, module, item)?
         if have.bits != 0 {
             decref(w, mut t, have)
-            continue
+            // The image must know that this module needs the submodule.
+            if ld(w, G_IMAGE_REC) == 0 || !is_exact(w, have, T_MODULE) { continue }
+            let full = "${module_name_text(w, mut t, module.bits)}.${str_text(w, item.bits)}"
+            let key = str_new(w, mut t, full)
+            let loaded = dict_has_str(w, ld(w, G_SYS_MODULES), key)
+            decref(w, mut t, key)
+            if !loaded { continue }
         }
         import_from_item(w, mut t, module, item)?
     }

@@ -1,0 +1,303 @@
+/// Tests for heap images. An image is code from a file, so most of them hold
+/// that nothing but a whole image for exactly this start is accepted.
+namespace bpython
+
+const IT_NOW: i64 = 1_700_000_000_000_000_000
+const IT_HEAP: u64 = 1 << 22
+
+priv fn it_key(seed: u64) -> ImageKey {
+    ImageKey {
+        build: seed + 1, stdlib: seed + 2, flags: seed + 3, sites: seed + 4,
+        uid: seed + 5, layer: 1,
+    }
+}
+
+priv fn it_header() -> ImageHeader {
+    let asp = HEAP_BASE + 4096
+    ImageHeader {
+        key: it_key(40), words: 64 * IMAGE_GRAIN, off: IMAGE_PAGE + 16,
+        created: IT_NOW - 1_000, asp, aend: asp + ARG_STACK_WORDS,
+        state_node: HEAP_BASE + 8, locals_dict: 0, context: 0, sum: 7,
+    }
+}
+
+priv fn it_want(h: ImageHeader) -> ImageWant {
+    ImageWant {
+        key: h.key, now: IT_NOW, file_bytes: h.off + h.words * 8,
+        heap_words: IT_HEAP,
+    }
+}
+
+/// The 20 words of the header, to change single fields.
+priv fn it_words(h: ImageHeader) -> Vec<u64> {
+    let bytes = image_header_bytes(h)
+    [std.bytes.load_u64_le(bytes.view_of(), i * 8) for i in 0..20u64]
+}
+
+/// Header bytes with a correct checksum for any words: what a program that
+/// knows the format could write.
+priv fn it_sealed(words: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..19u64 { out.push_u64_le(words[i]) }
+    let sum = img_head_sum(out.view_of())
+    out.push_u64_le(sum)
+    out
+}
+
+priv fn it_accepts(bytes: [u8], want: ImageWant) -> bool {
+    image_header_parse(bytes, want) is .Some(_)
+}
+
+test "image header: reads back what was written" {
+    let h = it_header()
+    let bytes = image_header_bytes(h)
+    if image_header_parse(bytes.view_of(), it_want(h)) is .Some(back) {
+        assert back == h
+    } else { assert false }
+}
+
+test "image header law: no part of a header is accepted" {
+    let h = it_header()
+    let bytes = image_header_bytes(h)
+    assert_prop(prop_check("truncated header", 21, 400,
+        { mut r => prop_below(mut r, bytes.len()) }, prop_shrink_u64,
+        { n => !it_accepts(bytes.view_of()[0..n], it_want(h)) }))
+}
+
+test "image header law: one changed bit anywhere is seen" {
+    let h = it_header()
+    let clean = image_header_bytes(h)
+    for bit in 0..clean.len() * 8 {
+        let words = it_words(h)
+        words[bit / 64] = words[bit / 64] ^ (1u64 << (bit % 64))
+        let bytes = std.bytes.Bytes.new()
+        for v in words { bytes.push_u64_le(v) }
+        assert !it_accepts(bytes.view_of(), it_want(h))
+    }
+}
+
+test "image header law: random bytes are no header" {
+    assert_prop(prop_check("random header", 22, 400, { mut r =>
+        [prop_edgy(mut r) for _ in 0..24u64]
+    }, prop_shrink_list, { xs =>
+        let bytes = std.bytes.Bytes.new()
+        for x in xs { bytes.push_u64_le(x) }
+        !it_accepts(bytes.view_of(), it_want(it_header()))
+    }))
+}
+
+test "image header law: a sealed header with a wrong field stays harmless" {
+    // The checksum is right here, so the range checks stand alone. Whatever
+    // passes must keep every register inside the image and the file.
+    let h = it_header()
+    assert_prop(prop_check("sealed header", 23, 3000,
+        { mut r =>
+            let pick: Vec<u64> = [prop_below(mut r, 19), prop_edgy(mut r)]
+            pick
+        }, prop_shrink_list, { pick =>
+            if pick.len() < 2 || pick[0] >= 19 { return true }
+            let words = it_words(h)
+            words[pick[0]] = pick[1]
+            let bytes = it_sealed(words)
+            let want = it_want(h)
+            if image_header_parse(bytes.view_of(), want) is .Some(got) {
+                got.key == h.key && got.words <= want.heap_words
+                    && got.words > HEAP_BASE
+                    && got.off + got.words * 8 == want.file_bytes
+                    && got.off >= IMAGE_PAGE && got.off % 8 == 0
+                    && got.asp >= HEAP_BASE && got.aend < got.words
+                    && got.aend - got.asp == ARG_STACK_WORDS
+                    && got.state_node >= HEAP_BASE && got.state_node < got.words
+                    && got.locals_dict < got.words && got.context < got.words
+                    && got.created >= 0 && got.created <= want.now
+            } else { true }
+        }))
+}
+
+test "image header: every key field counts" {
+    let h = it_header()
+    let bytes = image_header_bytes(h)
+    assert it_accepts(bytes.view_of(), it_want(h))
+    for at in 0..6u64 {
+        let words = it_words(h)
+        words[3 + at] += 1
+        assert !it_accepts(it_sealed(words).view_of(), it_want(h))
+    }
+}
+
+test "image header: another format, page, size, place or age is refused" {
+    let h = it_header()
+    let day = IMAGE_MAX_AGE.to_u64()
+    let now = IT_NOW.to_u64()
+    let wrong: [(u64, u64); 13] = [
+        (0, 1), (1, IMAGE_VERSION + 1), (2, 4096), (2, 16_384),
+        (9, h.words + 1), (9, h.words + IMAGE_GRAIN), (9, IT_HEAP * 2),
+        (10, h.off + 8), (10, h.off + 1), (10, 0),
+        (11, now + 1), (11, now - day - 1), (11, std.u64.MAX),
+    ]
+    for (at, v) in wrong {
+        let words = it_words(h)
+        words[at] = v
+        assert !it_accepts(it_sealed(words).view_of(), it_want(h))
+    }
+    let want = it_want(h)
+    want.file_bytes -= 8
+    assert !it_accepts(image_header_bytes(h).view_of(), want)
+    want.file_bytes += 16
+    assert !it_accepts(image_header_bytes(h).view_of(), want)
+    want = it_want(h)
+    want.heap_words = h.words - IMAGE_GRAIN
+    assert !it_accepts(image_header_bytes(h).view_of(), want)
+}
+
+/// Saves a fresh heap to `path`. Returns its header.
+priv fn it_save(w: World, t: Thread, path: str) -> ImageHeader needs { Sys } {
+    let base = img_base(w)
+    assert base != 0
+    let words = (ld(w, G_HEAP_TOP) / IMAGE_GRAIN + 1) * IMAGE_GRAIN
+    st(w, G_HEAP_TOP, words)
+    let h = ImageHeader {
+        key: it_key(1), words, off: IMAGE_PAGE + base % IMAGE_PAGE,
+        created: std.sys.Clock.wall().ns, asp: t.asp, aend: t.aend,
+        state_node: t.state_node, locals_dict: 0, context: 0,
+        sum: image_sum(w, words),
+    }
+    let fd = image_create(path)
+    assert fd >= 0i32
+    assert image_create(path) < 0i32
+    assert image_write(fd, base, h)
+    ImageHost.close(fd)
+    h
+}
+
+/// Maps `path` over the empty heap of `w` and gives the heap back to normal.
+/// Returns whether the image was used and whether the heap was then `sum`.
+priv fn it_load(w: World, path: str, h: ImageHeader, check: bool) -> (bool, bool)
+    needs { Sys } {
+    let (fd, got) = image_open(w, path, h.key)
+    if fd < 0i32 { return (false, false) }
+    defer ImageHost.close(fd)
+    assert got == h
+    let base = img_base(w)
+    let used = image_map(w, fd, base, got, check)
+    let same = image_sum(w, h.words) == h.sum
+    if used { assert ImageHost.clear(base, h.words * 8) }
+    (used, same)
+}
+
+priv fn it_is_zero(w: World, words: u64) -> bool {
+    for i in 0..words { if ld(w, i) != 0 { return false } }
+    true
+}
+
+test "image file: a heap comes back whole, a damaged one not at all" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("a.img")?
+        let from = test_world()
+        let t = test_thread(from)
+        defer Thread.release(move t)
+        let h = it_save(from, t, path)
+        let w = test_world()
+        assert it_load(w, path, h, true) == (true, true)
+        assert it_is_zero(w, h.words)
+        let (other, _) = image_open(w, path, it_key(2))
+        assert other < 0i32
+
+        // One changed byte of the heap: seen when the whole image is checked.
+        let data = std.sys.Fs.read(path)?
+        let at = h.off + h.words * 4
+        data[at] = data[at] ^ 1u8
+        std.sys.Fs.write(temp.join("b.img")?, data)?
+        assert it_load(w, temp.join("b.img")?, h, true) == (false, false)
+        assert it_is_zero(w, h.words)
+
+        // Each shorter file is refused, and so is a longer one.
+        for cut in [0u64, 1, 159, 160, 65_536, data.len() - 1] {
+            let part: Vec<u8> = [data[i] for i in 0..cut]
+            std.sys.Fs.write(temp.join("c.img")?, part)?
+            assert it_load(w, temp.join("c.img")?, h, false) == (false, false)
+        }
+        data.push(0u8)
+        std.sys.Fs.write(temp.join("d.img")?, data)?
+        assert it_load(w, temp.join("d.img")?, h, false) == (false, false)
+        assert it_load(w, temp.join("none.img")?, h, false) == (false, false)
+        assert it_is_zero(w, h.words)
+    }
+}
+
+test "image file: a heap at another place in its page is refused" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("a.img")?
+        let from = test_world()
+        let t = test_thread(from)
+        defer Thread.release(move t)
+        let h = it_save(from, t, path)
+        let w = test_world()
+        let (fd, got) = image_open(w, path, h.key)
+        assert fd >= 0i32
+        defer ImageHost.close(fd)
+        let moved = got.clone()
+        moved.off += 8
+        assert !image_map(w, fd, img_base(w), moved, false)
+        assert !image_map(w, fd, 0, got, false)
+        assert it_is_zero(w, h.words)
+    }
+}
+
+test "image files: only private directories and files of this user" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let open = temp.join("open")?
+        let own = temp.join("deep/own")?
+        std.sys.Fs.create_dir_mode(open, 0o755u32)?
+        assert !image_dir_is_private(open)
+        assert !image_dir_make(open)
+        assert image_dir_make(own)
+        assert image_dir_is_private(own)
+        std.sys.Fs.symlink(own, temp.join("link")?)?
+        assert !image_dir_is_private(temp.join("link")?)
+        assert !image_dir_is_private(temp.join("none")?)
+        assert !image_dir_is_private("")
+    }
+}
+
+priv fn it_key_of(env: std.sys.EnvMap, flags: u64) -> ImageKey needs { Sys } {
+    let w = World.new_with_env(1 << 12, env.clone())
+    image_key(w, flags, 0, "bpython", env.get("HOME") ?? "")
+}
+
+test "image key: the kill switch and settings that change each start" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let lib = temp.join("lib")?
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.Fs.write(temp.join("lib/os.py")?, [])?
+        let env = std.sys.EnvMap.empty().set("HOME", temp.path())?
+            .set("BPYTHON_STDLIB", lib)?
+        let plain = it_key_of(env, 0)
+        assert plain.layer == 1
+        assert it_key_of(env, 0) == plain
+        assert it_key_of(env, CLIF_NO_SITE) != plain
+        assert it_key_of(env, CLIF_ISOLATED).layer == 0
+        for (name, value) in [("BPYTHON_OFF", "image"), ("BPYTHON_OFF", "reset,image"),
+            ("BPYTHON_NO_BYTECODE_CACHE", "1"), ("PYTHONHASHSEED", "random"),
+            ("BEXT_PATH", "/x"), ("HOME", "")] {
+            assert it_key_of(env.clone().set(name, value)?, 0).layer == 0
+        }
+        for (name, value) in [("PYTHONHASHSEED", "0"), ("PYTHONHASHSEED", "7"),
+            ("LC_ALL", "C"), ("TZ", "UTC"), ("PYTHONPATH", "/x")] {
+            let key = it_key_of(env.clone().set(name, value)?, 0)
+            assert key.layer == 1 && key != plain
+        }
+        assert it_key_of(env.clone().set("EDITOR", "vi")?, 0) == plain
+        // A `site.py` beside the program runs in place of the real one.
+        std.sys.Fs.write(temp.join("site.py")?, [])?
+        assert it_key_of(env, 0).layer == 0
+    }
+}

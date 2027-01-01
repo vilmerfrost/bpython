@@ -398,15 +398,15 @@ and swap `Thread.handled` across resume/suspend boundaries.
 
 ## Seams for the performance waves
 
-These files hold fixed signatures that do nothing yet. Each one has a
-final call place, so a later change stays inside its own file:
+Each of these files has fixed signatures and a final call place, so a
+change stays inside its own file. Only the heap image does something yet:
 
 | File | Called from | Now |
 |------|-------------|-----|
-| `src/vm/image.blood` | `interpreter` in `src/main.blood` | No image, normal start |
-| `src/vm/image_reset.blood` | `btest_worker.blood` will call it | `.Retire("unimplemented")` |
-| `src/vm/jit_call.blood` | `op_call` and `core_call`, before they enter a frame | `.Miss` |
-| `src/vm/jit_host.blood` | `jit_call.blood` and `jit.blood` will call it | No executable memory |
+| `src/vm/image.blood` | `interpreter` in `src/main.blood` | Saves and maps the heap, see "Heap images" |
+| `src/vm/image_reset.blood` | `btest_worker.blood` will call it | Always `.Retire` (Wave 2A next) |
+| `src/vm/jit_call.blood` | `op_call` and `core_call`, before they enter a frame | Native pure calls with guarded replay |
+| `src/vm/jit_host.blood` | `jit_call.blood` and `jit.blood` | Executable JIT bridge |
 
 `interpreter` asks for an image before `runtime_init`. An image replaces
 `runtime_init`, the core boot, the `warnings` import and `site`. Both kinds
@@ -428,6 +428,54 @@ obey it too. An unknown name prints one line to standard error. The bits
 live in `World.off` and not in `World.mem`, because an image or a reset
 replaces that memory. Test a feature with `switched_off(w, OFF_X)`, which
 is one relaxed load.
+
+## Heap images
+
+The first start saves its heap to a file. Later starts map that file over
+the empty heap in place of the boot. Word addresses are indexes, so the heap
+works at every base address. `src/vm/image.blood` decides what is saved and
+when, `src/vm/image_host.blood` has the file format and its checks.
+
+- **Place.** `$XDG_CACHE_HOME/bpython/images` or
+  `$HOME/.cache/bpython/images`, mode `0700`, files `0600`. Another owner,
+  another mode or a link in place of the directory gives a normal start. No
+  image is ever read from a project. A writer fills a new `.tmp` file,
+  syncs it and renames it. The directory keeps the newest 8 images of 15 to
+  30 MB each.
+- **Key.** Executable, standard library, command line flags, user, the
+  `site` directories, `/etc/localtime` and every environment variable that
+  the boot reads (`PYTHON*`, `BPYTHON*`, `LC_*`, `LANG`, `TZ`, `HOME`).
+- **Checks.** The header has its own checksum, and every field is checked
+  against the file and the heap before the map. The heap itself is not read
+  at each start, as that would touch every page. `BPYTHON_IMAGE_CHECK=1`
+  checks it, and tells on standard error why an image was not made.
+- **Map.** Private and copy-on-write. `bp_img_base` finds the heap's address
+  by question and answer, because safe Blood cannot give it out. It reads
+  only pages that are in memory: reading an untouched page would make it a
+  private page.
+
+An image also holds 31 common standard library modules, loaded but hidden:
+they are not in `sys.modules` until an import asks for one. The import then
+repeats the steps of the real one: the same modules in the same order, with
+their exit functions, fork hooks and codecs. Before that, it checks device,
+inode, size and change times of each source file, and that no directory
+earlier on `sys.path` has the name. Any difference leads to the normal
+import. `image_renew` sets what belongs to one process: `os.environ`, the
+main thread, the `random` seed and the start time of `logging`.
+
+After a normal `import pytest`, a child process makes a second image for the
+working directory that holds this pytest too. The first import waits for it
+once, for about half a second.
+
+These starts use no image: `-I`, `-R`, `-W`, `-X`, `-v`, `-b`, `-i`, a
+virtual environment as prefix, `BEXT_PATH`, `PYTHONWARNINGS`,
+`PYTHONHASHSEED=random`, `BPYTHON_NO_BYTECODE_CACHE=1`, and a `site` that
+runs `.pth` or customize hooks.
+
+Two effects can be seen. Starts without `PYTHONHASHSEED` share the hash seed
+of their image for up to a day. Use `-R` or `PYTHONHASHSEED=random` for a
+server that hashes input from strangers. And `object.__subclasses__()` also
+lists the classes of hidden modules.
 
 ## Imports and strings
 

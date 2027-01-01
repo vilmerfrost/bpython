@@ -11,15 +11,20 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/shared_region.h>
 #include <sys/event.h>
 #include <uuid/uuid.h>
 #endif
@@ -1583,3 +1588,154 @@ int32_t bp_uuid_generate_time(uint8_t *out16, size_t len) {
     return -1;
 #endif
 }
+
+/* ---- heap images (src/vm/image_host.blood) ----------------------------- */
+
+/* Blood cannot give out the address of its heap. It writes two random words
+ * into the unused heap words 6 and 7 instead. The run that holds both is the
+ * heap. The answer in word 16 proves it to the caller, who clears all three.
+ * Only pages in memory are read, as the page with the words is: reading an
+ * untouched page would make it one more private page of this process. */
+static uint64_t bp_img_ask(uint64_t at, uint64_t len, uint64_t bytes,
+    uint64_t n0, uint64_t n1) {
+    uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (len < bytes || len - bytes > (64u << 20)) { return 0; }
+    uint64_t pages = (len - bytes) / pg + 1u;
+#ifdef __APPLE__
+    static char here[1024];
+#else
+    static unsigned char here[1024];
+#endif
+    for (uint64_t p = 0; p < pages; p++) {
+        if (p % sizeof here == 0) {
+            uint64_t n = pages - p < sizeof here ? pages - p : sizeof here;
+            if (mincore((void *)(uintptr_t)(at + p * pg), (size_t)(n * pg), here)
+                != 0) { return 0; }
+        }
+        if ((here[p % sizeof here] & 1) == 0) { continue; }
+        for (uint64_t k = 0; k <= 64u && p * pg + k + bytes <= len; k += 8u) {
+            uint64_t base = at + p * pg + k;
+            volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)base;
+            if (w[6] == n0 && w[7] == n1) {
+                w[16] = n0 ^ ~n1;
+                return base;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The address of the heap of `bytes` bytes, or 0. Neighbouring maps with
+ * read and write access count as one run, as the kernel may split them. */
+static uint64_t bp_img_find(uint64_t n0, uint64_t n1, uint64_t bytes, int skip) {
+    uint64_t run = 0, end = 0, base = 0;
+#ifdef __APPLE__
+    mach_vm_address_t at = 0;
+    while (base == 0) {
+        /* The place of the system libraries: hundreds of maps, and no heap. */
+        if (skip && at >= SHARED_REGION_BASE
+            && at - SHARED_REGION_BASE < SHARED_REGION_SIZE) {
+            at = SHARED_REGION_BASE + SHARED_REGION_SIZE;
+        }
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                (vm_region_info_t)&info, &n, &obj) != KERN_SUCCESS) { break; }
+        int rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE))
+            == (VM_PROT_READ | VM_PROT_WRITE);
+        if (!rw || at != end) {
+            base = bp_img_ask(run, end - run, bytes, n0, n1);
+            run = at;
+        }
+        end = rw ? at + size : at;
+        at += size;
+    }
+#else
+    if (!skip) { return 0; }
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (f == NULL) { return 0; }
+    char line[512];
+    while (base == 0 && fgets(line, sizeof line, f) != NULL) {
+        unsigned long long lo = 0, hi = 0;
+        char perm[5] = {0};
+        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perm) != 3) { continue; }
+        int rw = perm[0] == 'r' && perm[1] == 'w';
+        if (!rw || lo != end) {
+            base = bp_img_ask(run, end - run, bytes, n0, n1);
+            run = lo;
+        }
+        end = rw ? hi : lo;
+    }
+    (void)fclose(f);
+#endif
+    return base != 0 ? base : bp_img_ask(run, end - run, bytes, n0, n1);
+}
+
+uint64_t bp_img_base(uint64_t n0, uint64_t n1, uint64_t bytes) {
+    if (bytes < 17u * 8u) { return 0; }
+    uint64_t base = bp_img_find(n0, n1, bytes, 1);
+    return base != 0 ? base : bp_img_find(n0, n1, bytes, 0);
+}
+
+/* Makes `bytes` bytes of the heap zero again and gives their pages back. */
+int32_t bp_img_clear(uint64_t base, uint64_t bytes) {
+    uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    uint64_t end = base + bytes;
+    uint64_t lo = (base + pg - 1u) / pg * pg, hi = end / pg * pg;
+    if (lo >= hi) {
+        memset((void *)(uintptr_t)base, 0, (size_t)bytes);
+        return 0;
+    }
+    memset((void *)(uintptr_t)base, 0, (size_t)(lo - base));
+    memset((void *)(uintptr_t)hi, 0, (size_t)(end - hi));
+    void *p = mmap((void *)(uintptr_t)lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? -1 : 0;
+}
+
+/* Maps file bytes `off ..` copy-on-write over the heap. A heap that does not
+ * start on a page reads its first bytes instead. `off` and `base` must agree
+ * modulo the page size. On failure the heap is zero again. */
+int32_t bp_img_map(int32_t fd, uint64_t base, uint64_t off, uint64_t bytes) {
+    uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (off % pg != base % pg) { errno = EINVAL; return -1; }
+    uint64_t head = (pg - base % pg) % pg;
+    if (head > bytes) { head = bytes; }
+    if (head != 0 && pread((int)fd, (void *)(uintptr_t)base, (size_t)head,
+            (off_t)off) != (ssize_t)head) {
+        (void)bp_img_clear(base, bytes);
+        return -1;
+    }
+    if (bytes > head) {
+        void *want = (void *)(uintptr_t)(base + head);
+        if (mmap(want, (size_t)(bytes - head), PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_FIXED, (int)fd, (off_t)(off + head)) != want) {
+            int saved = errno;
+            if (bp_img_clear(base, bytes) != 0) { abort(); }
+            errno = saved;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Writes the heap to the file at `off`. Blocks of zeros stay holes. */
+int32_t bp_img_write(int32_t fd, uint64_t base, uint64_t off, uint64_t bytes) {
+    static const uint8_t zero[65536];
+    if (ftruncate((int)fd, (off_t)(off + bytes)) != 0) { return -1; }
+    const uint8_t *src = (const uint8_t *)(uintptr_t)base;
+    for (uint64_t at = 0; at < bytes;) {
+        uint64_t n = bytes - at < sizeof zero ? bytes - at : sizeof zero;
+        if (memcmp(src + at, zero, (size_t)n) == 0) { at += n; continue; }
+        ssize_t k = pwrite((int)fd, src + at, (size_t)n, (off_t)(off + at));
+        if (k < 0 && errno == EINTR) { continue; }
+        if (k <= 0) { return -1; }
+        at += (uint64_t)k;
+    }
+    return 0;
+}
+
+int32_t bp_img_close(int32_t fd) { return close((int)fd); }
+int32_t bp_img_sync(int32_t fd) { return fsync((int)fd); }

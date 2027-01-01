@@ -53,6 +53,8 @@ struct CliOpts {
     tracemalloc_nframe: u64
     tracemalloc_err: bool
     check_hash_pycs: u64
+    /// `-R`: no seed that an earlier start chose.
+    fresh_seed: bool
 }
 
 fn usage() -> u8 needs { Sys } {
@@ -68,7 +70,7 @@ fn usage() -> u8 needs { Sys } {
 -b, -d, -v       Bytes warnings, parser debug flag, verbose imports.
 -W arg, -X opt   Warning filter or option (dev, utf8, importtime, tracemalloc,
                  no_debug_ranges, faulthandler, warn_default_encoding).
--B, -R           Accepted for compatibility.
+-B, -R           Accepted for compatibility. -R never reuses a hash seed.
 --check-hash-based-pycs default|always|never
 --diagnose file... [--strict] [--json]  Parse and inspect imports without execution.
 --check-syntax   Alias for --diagnose. Syntax errors exit 1. With --strict,
@@ -83,7 +85,8 @@ worker [--seed N]  Run isolated JSONL requests, e.g. {"code":"print(42)"}.
 
 BPYTHON_STDLIB=DIR           Use the standard library in DIR.
 BPYTHON_NO_VENV=1            Disable project package discovery.
-BPYTHON_NO_BYTECODE_CACHE=1  Disable the bpython bytecode cache.
+BPYTHON_NO_BYTECODE_CACHE=1  Disable the bytecode cache and heap images.
+BPYTHON_OFF=image            Disable heap images only.
 BEXT_PATH                    Colon-separated extension search paths.
 "#
     ) ?? ()
@@ -177,6 +180,7 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
         tracemalloc_nframe: 0,
         tracemalloc_err: false,
         check_hash_pycs: 0,
+        fresh_seed: false,
     }
     let i: u64 = 0
     let n = args.len()
@@ -263,7 +267,10 @@ fn parse_cli(args: [str]) -> (CliOpts, bool) needs { Sys } {
             let consumed_next = false
             while j < bytes.len() {
                 let c = bytes[j]
-                if c == 'B' || c == 'R' {
+                if c == 'B' {
+                    j += 1
+                } else if c == 'R' {
+                    opts.fresh_seed = true
                     j += 1
                 } else if c == 's' {
                     opts.no_user_site = true
@@ -1503,7 +1510,7 @@ priv fn image_fits(w: World, opts: CliOpts) -> bool {
         && !opts.inspect && !opts.env_inspect && !opts.import_time
         && !opts.faulthandler && opts.tracemalloc_nframe == 0
         && opts.bytes_warning == 0 && opts.verbose == 0
-        && opts.check_hash_pycs == 0
+        && opts.check_hash_pycs == 0 && !opts.fresh_seed
         && (opts.ignore_env || (world_env_get(w, "PYTHONWARNINGS").len() == 0
             && world_env_get(w, "BPYTHON_NO_FROZEN") != "1"))
 }
