@@ -35,21 +35,23 @@ int32_t bp_sql_load(void) { return bp_opt_load(); }
 #define SVAL_BLOB   4
 #define SVAL_ERROR  5
 
-/* Idle prepared statements kept per connection, and the longest SQL text
- * worth keeping. */
-#define BP_SQL_CACHE_MAX 16
+/* Prepared statements kept per connection, as many as CPython has by default,
+ * and the longest SQL text worth keeping. */
+#define BP_SQL_CACHE_MAX 128
 #define BP_SQL_CACHE_TEXT_MAX 8192
 
 typedef struct bp_sql_conn bp_sql_conn_t;
 
-/* One idle statement. It is reset, has no bindings and belongs to no cursor:
- * taking it out of the cache is what gives it to one. */
+/* One SQL text in the cache. Its statement is idle, which means reset and
+ * without bindings, or a cursor has it, or it is of a kind that is not reused.
+ * In all cases the text takes a place, as in the LRU cache of CPython. */
 typedef struct {
-    sqlite3_stmt *stmt; /* NULL in a free slot */
-    const char *sql;    /* sqlite3_sql(stmt), stable while it is idle */
+    char *sql;          /* NULL in a free slot */
     size_t len;
-    uint64_t used;      /* cache_tick of the last return, for LRU */
-} bp_sql_idle_t;
+    sqlite3_stmt *stmt; /* NULL unless it is idle */
+    uint64_t id;        /* never used twice, and never 0 */
+    uint64_t used;      /* cache_tick of the last request, for LRU */
+} bp_sql_kept_t;
 
 typedef struct bp_sql_cb {
     bp_sql_conn_t *conn;
@@ -61,17 +63,20 @@ struct bp_sql_conn {
     sqlite3 *db;
     int refcnt; /* protected by mu; 1 for Connection + 1 per live stmt/blob */
     int has_callbacks;
+    int no_cache; /* callbacks that a kept statement would not notice */
     int in_op;  /* 1 while a worker op is active */
     uint64_t next_agg_key;
 
     /* Callback metadata list to free on close */
     bp_sql_cb_t *cbs;
 
-    /* Idle statements; protected by mu. cache_cap 0 turns the cache off. */
-    bp_sql_idle_t idle[BP_SQL_CACHE_MAX];
+    /* Kept statements; protected by mu. cache_cap 0 turns the cache off. */
+    bp_sql_kept_t kept[BP_SQL_CACHE_MAX];
     int cache_cap;
+    int cache_paused;
     uint32_t cache_gen; /* bumped by every drop */
     uint64_t cache_tick;
+    uint64_t cache_last_id;
 
     /* Persistent worker pthread (started lazily on first callback-enabled op) */
     pthread_t worker;
@@ -90,6 +95,9 @@ struct bp_sql_conn {
     sqlite3_stmt *prep_out_stmt;
     int32_t prep_out_rc;
     int64_t prep_out_tail;
+    uint64_t prep_kept_id; /* the entry of prep_out_stmt, or 0 */
+    uint32_t prep_gen;     /* cache_gen when the prepare began */
+    int prep_keep;         /* whether to make an entry for it */
 
     sqlite3_stmt *step_stmt;
     int32_t step_out_rc;
@@ -116,7 +124,7 @@ struct bp_sql_conn {
 typedef struct {
     bp_sql_conn_t *conn;
     sqlite3_stmt *stmt;
-    uint32_t gen; /* cache_gen when it was prepared */
+    uint64_t kept_id; /* its entry in the cache, or 0 */
 } bp_sql_stmt_t;
 
 typedef struct {
@@ -701,19 +709,20 @@ int32_t bp_sql_errname(int32_t code, uint8_t *buf, size_t cap) {
     return 0;
 }
 
-/* ---- Idle statement cache ---------------------------------------------- */
+/* ---- Statement cache --------------------------------------------------- */
 
-/* Only queries and row changes are kept. Some PRAGMAs act while they are
+static int bp_sql_is_space(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+/* Only queries and row changes are reused. Some PRAGMAs act while they are
  * prepared, and DDL runs once. */
-static int bp_sql_cacheable(const char *sql, size_t len) {
+static int bp_sql_reusable(const char *sql, size_t len) {
     static const char *const words[] = {
         "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "VALUES",
     };
     size_t i = 0;
-    while (i < len && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n' ||
-                       sql[i] == '\r')) {
-        i++;
-    }
+    while (i < len && bp_sql_is_space(sql[i])) i++;
     for (size_t k = 0; k < sizeof(words) / sizeof(words[0]); k++) {
         size_t n = strlen(words[k]);
         if (len - i < n) continue;
@@ -724,17 +733,40 @@ static int bp_sql_cacheable(const char *sql, size_t len) {
     return 0;
 }
 
-/* Takes an idle statement for exactly this text, or returns NULL. */
+static int bp_sql_cache_on(const bp_sql_conn_t *c) {
+    return c->cache_cap > 0 && !c->no_cache && !c->cache_paused;
+}
+
+/* Empties a slot and returns its statement. The caller holds mu, and
+ * finalizes the statement without it. */
+static sqlite3_stmt *bp_sql_slot_clear(bp_sql_kept_t *e) {
+    sqlite3_stmt *st = e->stmt;
+    free(e->sql);
+    memset(e, 0, sizeof(*e));
+    return st;
+}
+
+/* Looks for exactly this text. Returns its statement with the id of the entry
+ * when it is idle. Otherwise NULL, and then *keep says whether a new one may
+ * get an entry: not when a cursor has the kept one. */
 static sqlite3_stmt *bp_sql_cache_take(bp_sql_conn_t *c, const char *sql,
-                                       size_t len) {
-    if (c->cache_cap == 0 || c->has_callbacks || len == 0) return NULL;
+                                       size_t len, uint64_t *id, int *keep) {
+    *id = 0;
+    *keep = 0;
+    if (!bp_sql_cache_on(c) || !sql || len == 0 || len > BP_SQL_CACHE_TEXT_MAX) {
+        return NULL;
+    }
     sqlite3_stmt *st = NULL;
+    *keep = 1;
     pthread_mutex_lock(&c->mu);
     for (int i = 0; i < c->cache_cap; i++) {
-        bp_sql_idle_t *e = &c->idle[i];
-        if (e->stmt && e->len == len && memcmp(e->sql, sql, len) == 0) {
+        bp_sql_kept_t *e = &c->kept[i];
+        if (e->sql && e->len == len && memcmp(e->sql, sql, len) == 0) {
+            e->used = ++c->cache_tick;
             st = e->stmt;
             e->stmt = NULL;
+            if (st) *id = e->id;
+            *keep = 0;
             break;
         }
     }
@@ -742,45 +774,62 @@ static sqlite3_stmt *bp_sql_cache_take(bp_sql_conn_t *c, const char *sql,
     return st;
 }
 
-/* Keeps a statement its cursor is done with, or finalizes it. Resetting a
- * failed statement leaves its error on the connection, as finalizing does. */
-static void bp_sql_cache_put(bp_sql_conn_t *c, sqlite3_stmt *st,
-                             uint32_t gen) {
-    const char *sql = sqlite3_sql(st);
-    size_t len = sql ? strlen(sql) : 0;
-    if (!c->db || c->cache_cap == 0 || c->has_callbacks ||
-        gen != c->cache_gen || len == 0 || len > BP_SQL_CACHE_TEXT_MAX ||
-        !bp_sql_cacheable(sql, len) || sqlite3_reset(st) != SQLITE_OK) {
-        sqlite3_finalize(st);
-        return;
-    }
-    sqlite3_clear_bindings(st);
-    sqlite3_stmt *old = NULL;
+/* Makes an entry for a statement that a cursor is about to get. The entry that
+ * nobody has asked for the longest makes room. Returns the id, or 0. */
+static uint64_t bp_sql_cache_enter(bp_sql_conn_t *c, const char *sql,
+                                   size_t len) {
+    if (!bp_sql_cache_on(c)) return 0;
+    char *copy = (char *)malloc(len);
+    if (!copy) return 0;
+    memcpy(copy, sql, len);
     pthread_mutex_lock(&c->mu);
-    bp_sql_idle_t *slot = &c->idle[0];
+    bp_sql_kept_t *slot = &c->kept[0];
     for (int i = 0; i < c->cache_cap; i++) {
-        bp_sql_idle_t *e = &c->idle[i];
-        if (!e->stmt) { slot = e; break; }
+        bp_sql_kept_t *e = &c->kept[i];
+        if (!e->sql) { slot = e; break; }
         if (e->used < slot->used) slot = e;
     }
-    old = slot->stmt;
-    slot->stmt = st;
-    slot->sql = sql;
+    sqlite3_stmt *old = bp_sql_slot_clear(slot);
+    uint64_t id = ++c->cache_last_id;
+    slot->sql = copy;
     slot->len = len;
+    slot->id = id;
     slot->used = ++c->cache_tick;
     pthread_mutex_unlock(&c->mu);
     if (old) sqlite3_finalize(old);
+    return id;
 }
 
-/* Finalizes every idle statement. Needed before close, which otherwise
- * leaves the database file open, and before anything that changes how SQL
- * text compiles. */
+/* Gives a statement that its cursor is done with back to its entry, or
+ * finalizes it when that is gone or not for reuse. Resetting a statement that
+ * failed leaves its error on the connection, as finalizing does. */
+static void bp_sql_cache_put(bp_sql_conn_t *c, sqlite3_stmt *st, uint64_t id) {
+    if (id != 0 && c->db) {
+        (void)sqlite3_reset(st);
+        (void)sqlite3_clear_bindings(st);
+        pthread_mutex_lock(&c->mu);
+        for (int i = 0; i < c->cache_cap; i++) {
+            bp_sql_kept_t *e = &c->kept[i];
+            if (e->id != id) continue;
+            if (bp_sql_reusable(e->sql, e->len)) {
+                e->stmt = st;
+                st = NULL;
+            }
+            break;
+        }
+        pthread_mutex_unlock(&c->mu);
+    }
+    if (st) sqlite3_finalize(st);
+}
+
+/* Forgets every entry and finalizes the idle statements. Needed before close,
+ * which otherwise leaves the database file open, and before anything that
+ * changes how SQL text compiles. */
 static void bp_sql_cache_drop(bp_sql_conn_t *c) {
     c->cache_gen++;
     for (int i = 0; i < BP_SQL_CACHE_MAX; i++) {
         pthread_mutex_lock(&c->mu);
-        sqlite3_stmt *st = c->idle[i].stmt;
-        c->idle[i].stmt = NULL;
+        sqlite3_stmt *st = bp_sql_slot_clear(&c->kept[i]);
         pthread_mutex_unlock(&c->mu);
         if (st) sqlite3_finalize(st);
     }
@@ -793,12 +842,18 @@ void bp_sql_cache_limit(uint64_t conn_h, int32_t n) {
     c->cache_cap = n < 0 ? 0 : n > BP_SQL_CACHE_MAX ? BP_SQL_CACHE_MAX : (int)n;
 }
 
+/* While `on`, statements neither come from the cache nor go into it. */
+void bp_sql_cache_pause(uint64_t conn_h, int32_t on) {
+    if (!conn_h) return;
+    ((bp_sql_conn_t *)(uintptr_t)conn_h)->cache_paused = on != 0;
+}
+
 int32_t bp_sql_cache_count(uint64_t conn_h) {
     if (!conn_h) return 0;
     bp_sql_conn_t *c = (bp_sql_conn_t *)(uintptr_t)conn_h;
     int32_t n = 0;
     pthread_mutex_lock(&c->mu);
-    for (int i = 0; i < BP_SQL_CACHE_MAX; i++) n += c->idle[i].stmt != NULL;
+    for (int i = 0; i < BP_SQL_CACHE_MAX; i++) n += c->kept[i].stmt != NULL;
     pthread_mutex_unlock(&c->mu);
     return n;
 }
@@ -989,7 +1044,9 @@ int32_t bp_sql_prepare_start(uint64_t conn_h, const uint8_t *sql, size_t len) {
         c->prep_out_tail = (int64_t)len;
         return SEV_DONE;
     }
-    sqlite3_stmt *idle = bp_sql_cache_take(c, (const char *)sql, len);
+    c->prep_gen = c->cache_gen;
+    sqlite3_stmt *idle = bp_sql_cache_take(c, (const char *)sql, len,
+                                           &c->prep_kept_id, &c->prep_keep);
     if (idle) {
         c->prep_out_stmt = idle;
         c->prep_out_rc = SQLITE_OK;
@@ -1056,7 +1113,17 @@ uint64_t bp_sql_prepare_finish(uint64_t conn_h, int32_t *out_rc, size_t out_rc_n
     bp_sql_conn_ref(c);
     wrap->conn = c;
     wrap->stmt = st;
-    wrap->gen = c->cache_gen;
+    wrap->kept_id = c->prep_kept_id;
+    if (c->prep_keep && c->prep_gen == c->cache_gen) {
+        /* A text with a second statement is an error for the caller. */
+        size_t end = (size_t)c->prep_out_tail;
+        while (end < c->prep_sql_len && bp_sql_is_space(c->prep_sql[end])) end++;
+        if (end == c->prep_sql_len) {
+            wrap->kept_id = bp_sql_cache_enter(c, c->prep_sql, c->prep_sql_len);
+        }
+    }
+    c->prep_kept_id = 0;
+    c->prep_keep = 0;
     return (uint64_t)(uintptr_t)wrap;
 }
 
@@ -1161,7 +1228,7 @@ void bp_sql_stmt_finalize(uint64_t stmt_h) {
     if (!stmt_h) return;
     bp_sql_stmt_t *s = (bp_sql_stmt_t *)(uintptr_t)stmt_h;
     bp_sql_conn_t *c = s->conn;
-    if (s->stmt) bp_sql_cache_put(c, s->stmt, s->gen);
+    if (s->stmt) bp_sql_cache_put(c, s->stmt, s->kept_id);
     free(s);
     bp_sql_conn_unref(c);
 }
@@ -1360,6 +1427,7 @@ int32_t bp_sql_create_func(uint64_t conn_h, const uint8_t *name, size_t nlen,
         bp_sql_cb_t *cb = bp_sql_add_cb(c, cb_id);
         if (!cb) { free(z); return SQLITE_NOMEM; }
         c->has_callbacks += 1;
+        c->no_cache += 1;
         if (kind == 1) {
             rc = sqlite3_create_function_v2(c->db, z, nargs, enc, cb,
                 cb_sql_func, NULL, NULL, NULL);
@@ -1393,6 +1461,7 @@ int32_t bp_sql_create_collation(uint64_t conn_h, const uint8_t *name,
         bp_sql_cb_t *cb = bp_sql_add_cb(c, cb_id);
         if (!cb) { free(z); return SQLITE_NOMEM; }
         c->has_callbacks += 1;
+        c->no_cache += 1;
         rc = sqlite3_create_collation_v2(c->db, z, SQLITE_UTF8, cb,
             cb_sql_collation, NULL);
     }
@@ -1407,6 +1476,7 @@ void bp_sql_set_trace(uint64_t conn_h, int32_t enable) {
     bp_sql_cache_drop(c);
     if (enable) {
         c->has_callbacks += 1;
+        c->no_cache += 1;
         sqlite3_trace_v2(c->db, SQLITE_TRACE_STMT, cb_sql_trace, c);
     } else {
         sqlite3_trace_v2(c->db, 0, NULL, NULL);
@@ -1419,6 +1489,7 @@ int32_t bp_sql_set_authorizer(uint64_t conn_h, int32_t enable) {
     if (!c->db) return SQLITE_MISUSE;
     bp_sql_cache_drop(c);
     if (enable) {
+        /* SQLite asks only while it compiles, so statements can be kept. */
         c->has_callbacks += 1;
         return (int32_t)sqlite3_set_authorizer(c->db, cb_sql_authorizer, c);
     }
@@ -1432,6 +1503,7 @@ void bp_sql_set_progress(uint64_t conn_h, int32_t n) {
     bp_sql_cache_drop(c);
     if (n > 0) {
         c->has_callbacks += 1;
+        c->no_cache += 1;
         sqlite3_progress_handler(c->db, n, cb_sql_progress, c);
     } else {
         sqlite3_progress_handler(c->db, 0, NULL, NULL);

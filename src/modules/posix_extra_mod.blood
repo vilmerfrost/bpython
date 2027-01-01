@@ -1041,7 +1041,8 @@ fn posix_spawn_impl(w: World, mut t: Thread, args: Args, use_path: bool) -> Val
         0, 0, // has_sigdef, sigdef
         0, 0, 0, 0, // has_sched, has_pol, sched_pol, sched_prio
     ]
-    if pg_v.bits != 0 && pg_v.bits != NONE.bits {
+    // For these three None is a wrong value, and not the same as no argument.
+    if pg_v.bits != 0 {
         let pg = mod_as_i32(w, mut t, pg_v)?
         if pg < 0 { fail value_error(w, mut t, "setpgroup must be >= 0") }
         opts[1] = 1
@@ -1053,13 +1054,17 @@ fn posix_spawn_impl(w: World, mut t: Thread, args: Args, use_path: bool) -> Val
     if sid_v.bits != 0 && sid_v.bits != NONE.bits {
         opts[4] = if obj_truth(w, mut t, sid_v)? { 1 } else { 0 }
     }
-    if smask_v.bits != 0 && smask_v.bits != NONE.bits {
+    if smask_v.bits != 0 {
         opts[5] = 1
         opts[6] = spawn_parse_sigset(w, mut t, smask_v)?.to_i64()
     }
-    if sdef_v.bits != 0 && sdef_v.bits != NONE.bits {
+    if sdef_v.bits != 0 {
         opts[7] = 1
         opts[8] = spawn_parse_sigset(w, mut t, sdef_v)?.to_i64()
+    }
+    if sched_v.bits != 0 && FcntlHost.is_darwin() != 0 {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "The scheduler option is not supported in this system.")
     }
     if sched_v.bits != 0 && sched_v.bits != NONE.bits {
         if !has_flag(w, sched_v, TPF_TUPLE) || tuple_len(w, sched_v.bits) != 2 {

@@ -14,11 +14,15 @@ priv fn rt_world(off: str) -> World {
 /// An interpreter that can import the standard library.
 priv fn rt_thread(w: World) -> Thread needs { Sys } {
     let t = Thread.new(1)
+    rt_start(w, mut t)
+    move t
+}
+
+priv fn rt_start(w: World, mut t: Thread) needs { Sys } {
     runtime_init(w, mut t, RT_HEAP, 7)
     builtins_init(w, mut t)
     sys_init_opts(w, mut t, [], [], "\x01", path_abs("bpython"))
     importlib_bootstrap_init(w, mut t)
-    move t
 }
 
 /// Runs `src` in a module of its own. Returns the message of the exception
@@ -441,8 +445,8 @@ priv fn rt_io(bytes: [u8]) -> WorkerIo needs { Sys } fails { std.sys.IoError, st
     while at < bytes.len() { at += FcntlHost.write(fd, bytes[at..])?.to_u64() }
     let _ = FcntlHost.lseek(fd, 0, 0i32)?
     WorkerIo {
-        input: fd, output: -1i32, errors: -1i32, sink: -1i32, keeps_raw: false,
-        buf: [], from: 0, eof: false,
+        input: fd, output: -1i32, errors: -1i32, sink: -1i32, err_sink: -1i32,
+        keeps_raw: false, for_runners: true, buf: [], from: 0, eof: false,
     }
 }
 
@@ -493,8 +497,8 @@ test "worker resume: the next process gets counters, reason and input" {
     }
 }
 
-/// Sends `requests` through the worker's own Python code. Returns the
-/// replies as JSON lines.
+/// Sends `requests` through the worker's own Python code, whose streams lead
+/// to files like in the worker. Returns the replies as JSON lines.
 priv fn rt_worker(off: str, requests: [str]) -> Vec<str> needs { Sys } fails { PyErr } {
     let w = rt_world(off)
     let t = rt_thread(w)
@@ -507,6 +511,15 @@ priv fn rt_worker(off: str, requests: [str]) -> Vec<str> needs { Sys } fails { P
     decref(w, mut t, ran)
     let boot = worker_global(w, mut t, g.bits, "_worker_boot")
     let step = worker_global(w, mut t, g.bits, "_worker_step")
+    let io = rt_io([]) ?? { return [] }
+    io.sink = worker_raw_file(w)
+    io.err_sink = worker_raw_file(w)
+    io.keeps_raw = true
+    defer { for fd in [io.input, io.sink, io.err_sink] { ImageHost.close(fd) } }
+    let connect = worker_global(w, mut t, g.bits, "_connect")
+    let connected = call3(w, mut t, connect, imm(io.sink.to_i64()),
+        imm(io.err_sink.to_i64()), imm(-1))?
+    decref(w, mut t, connected)
     let resets: Vec<Resetter> = []
     if reset_open(w) is .Some(r) { resets.push(r) }
     let booted = call1(w, mut t, boot, if resets.len() > 0 { TRUE } else { FALSE })?
@@ -517,7 +530,10 @@ priv fn rt_worker(off: str, requests: [str]) -> Vec<str> needs { Sys } fails { P
         let got = worker_step(w, mut t, step, std.bytes.of_str(requests[i]).view_of(),
             (i.to_i64() + 1, 0, 0), resets.len() == 0)?
         assert tuple_get(w, got.bits, 0).int() == WORKER_RAN
-        let line = worker_reply_line(w, mut t, tuple_get(w, got.bits, 1), NULL)
+        let reply = tuple_get(w, got.bits, 1)
+        worker_raw_add(w, mut t, reply, "stdout", worker_raw_take(io, io.sink))
+        worker_raw_add(w, mut t, reply, "stderr", worker_raw_take(io, io.err_sink))
+        let line = worker_reply_line(w, mut t, reply, NULL)
         out.push(line.to_str() ?? "")
         decref(w, mut t, got)
         if resets.len() > 0 { assert rt_why(image_reset(w, mut t, mut resets[0], 0)) == "" }
@@ -686,14 +702,14 @@ test "worker: text on descriptor 1 goes into the reply, never into the protocol"
         for i in 0..3u64 {
             let src = "import os\nassert os.write(${io.sink}, b'raw$i \\xff') == 6\nos.lseek(${io.sink}, 0, 0)\nos.write(${io.sink}, b'end')"
             assert rt_exec(w, mut t, src) == ""
-            let raw = worker_raw_take(io)
+            let raw = worker_raw_take(io, io.sink)
             assert raw[0..5].to_vec() == std.bytes.of_str("raw$i ") && raw.len() == 9
-            assert worker_raw_take(io).len() == 0
+            assert worker_raw_take(io, io.sink).len() == 0
             let reply = dict_new(w, mut t)
             let text = str_new(w, mut t, "print\n")
             dict_put_text(w, mut t, reply.bits, "stdout", text)
-            worker_raw_add(w, mut t, reply, raw)
-            worker_raw_add(w, mut t, reply, [])
+            worker_raw_add(w, mut t, reply, "stdout", raw)
+            worker_raw_add(w, mut t, reply, "stdout", [])
             let line = worker_reply_line(w, mut t, reply, NULL)
             decref(w, mut t, reply)
             assert (line.to_str() ?? "") == "{\"stdout\": \"print\\nraw$i \\ufffdend\"}"
@@ -702,16 +718,114 @@ test "worker: text on descriptor 1 goes into the reply, never into the protocol"
         // A runner's reply without text gets one, another value stays.
         let reply = dict_new(w, mut t)
         defer decref(w, mut t, reply)
-        worker_raw_add(w, mut t, reply, std.bytes.of_str("x").view_of())
+        worker_raw_add(w, mut t, reply, "stdout", std.bytes.of_str("x").view_of())
         assert (worker_reply_line(w, mut t, reply, NULL).to_str() ?? "") == "{\"stdout\": \"x\"}"
         dict_put_text(w, mut t, reply.bits, "stdout", NONE)
-        worker_raw_add(w, mut t, reply, std.bytes.of_str("x").view_of())
+        worker_raw_add(w, mut t, reply, "stdout", std.bytes.of_str("x").view_of())
         assert (worker_reply_line(w, mut t, reply, NULL).to_str() ?? "") == "{\"stdout\": null}"
-        worker_raw_add(w, mut t, NONE, std.bytes.of_str("x").view_of())
+        worker_raw_add(w, mut t, NONE, "stdout", std.bytes.of_str("x").view_of())
         // Without the file there is nothing to take.
         io.keeps_raw = false
         assert rt_exec(w, mut t, "import os; os.write(${io.sink}, b'x')") == ""
-        assert worker_raw_take(io).len() == 0
+        assert worker_raw_take(io, io.sink).len() == 0
+    }
+}
+
+/// Writes to both streams and straight to their descriptors.
+const RT_MIXED: str = r#"
+import os, sys
+def both(stream, flush):
+    print('a', end='', flush=flush, file=stream)
+    os.write(stream.fileno(), b'b')
+    print('c', end='', flush=flush, file=stream)
+def test_mixed():
+    both(sys.stdout, FLUSH)
+    both(sys.stderr, FLUSH)
+    assert sys.stdout is sys.__stdout__ and sys.stderr is sys.__stderr__
+    assert not sys.stdout.isatty() and sys.stdout.encoding == 'utf-8'
+if __name__ == '__main__': test_mixed()
+"#
+
+test "worker: print and os.write keep their order, with and without reset" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyreset")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let requests: Vec<str> = []
+        for flush in ["True", "False"] {
+            let file = temp.join("test_$flush.py")?
+            std.sys.Fs.write(file, std.bytes.of_str(RT_MIXED.replace("FLUSH", flush)))?
+            for mode in ["exec", "pytest"] {
+                requests.push("{\"mode\": \"$mode\", \"file\": \"$file\"}")
+            }
+        }
+        // A test that closes its streams, or takes them apart, loses nothing.
+        let close = temp.join("test_close.py")?
+        std.sys.Fs.write(close, std.bytes.of_str(
+            "import sys\nprint('out')\nsys.stdout.close()\nraw = sys.stderr.detach()\nraw.write(b'err')\n"))?
+        requests.push("{\"mode\": \"exec\", \"file\": \"$close\"}")
+        for off in ["", "reset"] {
+            let got = rt_worker(off, requests)?
+            // `python file.py > out` has a buffer, pytest has none.
+            for (i, want) in [(0u64, "abc"), (1, "abc"), (2, "bac"), (3, "abc")] {
+                if rt_counts(got[i]) != (1, 0, 0, 0)
+                    || !got[i].contains("\"stdout\": \"$want\", \"stderr\": \"$want\"") {
+                    std.test.fail_msg(got[i])
+                }
+            }
+            if !got[4].contains("\"stdout\": \"out\\n\", \"stderr\": \"err\"") {
+                std.test.fail_msg(got[4])
+            }
+        }
+    }
+}
+
+/// What the audit without a saved heap gets wrong, or "".
+priv fn rt_watch(w: World, mut t: Thread) -> str needs { Sys } {
+    if reset_open(w) is .Some(_) { return "the heap is saved" }
+    let ready = rt_exec(w, mut t, "import _thread, io, os")
+    if ready != "" { return ready }
+    let .Some(v) = watch_open(w, mut t) else { return "no watch" }
+    defer watch_close(v)
+    let first = rt_why(watch_check(w, mut t, v))
+    if first != "" { return "before any run: $first" }
+    let cases: [(str, str, str); 5] = [
+        ("import os; os.f = os.open('/dev/null', os.O_RDONLY)", "was left open",
+            "import os; os.close(os.f)"),
+        ("import os; os.m = os.umask(0o57)", "the umask changed", "import os; os.umask(os.m)"),
+        ("import os; os.d = os.getcwd(); os.chdir('/')", "the working directory changed",
+            "import os; os.chdir(os.d)"),
+        ("import _thread, os\nos.go = _thread.allocate_lock(); os.go.acquire()\n_thread.start_new_thread(os.go.acquire, ())",
+            "a thread is still running", "import os; os.go.release()"),
+        // A file in garbage is no leak, and libc's environment is put back.
+        ("import io, os\nc = [io.FileIO('/dev/null')]; c.append(c); del c\nos.putenv('RT_Z', '1')",
+            "", "import os\nassert os.system('test -z \"$$RT_Z\"') == 0, 'RT_Z'"),
+    ]
+    for (leave, why, undo) in cases {
+        let left = rt_exec(w, mut t, leave)
+        let got = rt_why(watch_check(w, mut t, v))
+        let undone = rt_exec(w, mut t, undo)
+        let after = rt_why(watch_check(w, mut t, v))
+        if left != "" || undone != "" || after != "" || !got.contains(why)
+            || (why == "" && got != "") {
+            return "$leave: $left, $got, $undone, $after"
+        }
+    }
+    ""
+}
+
+test "os audit: a worker whose heap stays finds the same leaks" {
+    provide { Sys } {
+        let env = std.sys.EnvMap.empty().set("BPYTHON_OFF", "reset") ?? std.sys.EnvMap.empty()
+        // Only a world with an owner can start threads.
+        let owner = WorldOwner.new_with_env(RT_HEAP, move env)
+        defer WorldOwner.release(move owner)
+        let wrong = std.sync.Shared.with(owner.inner, { w =>
+            let t = Thread.new_with_owner(1, WorldOwner.share(owner))
+            defer Thread.release(move t)
+            rt_start(w, mut t)
+            rt_watch(w, mut t)
+        })
+        assert wrong == ""
     }
 }
 

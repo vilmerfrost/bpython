@@ -34,6 +34,43 @@ test "the compiled file of a source sits in __pycache__ beside it" {
         == "/pkg/__pycache__/__init__.cpython-312.pyc"
 }
 
+/// What `__spec__.loader` and `__loader__` are for modules that were loaded
+/// before importlib. CPython gives the same answers.
+const IMPORT_LOADER_TEST: str = r#"
+import ast, json, _functools, tempns, tempns.inner
+assert 'importlib' not in __import__('sys').modules, 'started too early'
+def kind(m):
+    l = m.__spec__.loader
+    assert m.__loader__ is l, m
+    return l.__name__ if isinstance(l, type) else type(l).__name__
+assert kind(ast) == kind(json) == kind(tempns.inner) == 'SourceFileLoader', kind(ast)
+assert kind(_functools) == 'BuiltinImporter' and kind(tempns) == 'NamespaceLoader'
+assert ast.__spec__.loader.path == ast.__file__ and ast.__spec__.loader.name == 'ast'
+assert 'class NodeVisitor' in ast.__spec__.loader.get_source('ast')
+assert json.__spec__.loader.is_package('json') and 'SourceFileLoader' in repr(ast.__spec__)
+assert tempns.inner.__spec__.loader.get_data(tempns.inner.__file__) == b'x = 1\n'
+"#
+
+test "modules loaded before importlib get the loaders of CPython" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyloader")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("tempns")?
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write(path_join(dir, "inner.py"), std.bytes.of_str("x = 1\n"))?
+        let w = rt_world("image")
+        let t = Thread.new(1)
+        defer Thread.release(move t)
+        runtime_init(w, mut t, RT_HEAP, 7)
+        builtins_init(w, mut t)
+        sys_init_opts(w, mut t, [], [], "\x01", path_abs("bpython"))
+        let add = "import sys; sys.path.append('${path_dirname(dir)}')"
+        assert rt_exec(w, mut t, add) == ""
+        let got = rt_exec(w, mut t, IMPORT_LOADER_TEST)
+        if got != "" { std.test.fail_msg(got) }
+    }
+}
+
 test "a compiled file must record its source's time and size" {
     provide { Sys } {
         let short: Vec<u8> = [1, 2, 3]

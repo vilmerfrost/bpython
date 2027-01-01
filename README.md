@@ -28,7 +28,7 @@ against Ubuntu CPython 3.12.3) and **1,264 / 1,340** on macOS `arm64`
 (**94.3%** against Homebrew CPython 3.12.15; `tests/passing.txt` floor is
 **1,322** entries, and exact differential counts vary slightly by host
 platform and CPython 3.12 patch level; **755 / 755** non-test stdlib `.py`
-modules compile under bpython's own compiler; **601 / 601** Blood unit tests
+modules compile under bpython's own compiler; **608 / 608** Blood unit tests
 pass with `0` lint findings; **22,670** passing cases across **313**
 unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
 with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
@@ -104,7 +104,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **601 / 601** passed on macOS `arm64` |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **608 / 608** passed on macOS `arm64` |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,340** usable on macOS `arm64` (94.3% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,322** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
@@ -368,9 +368,16 @@ that the worker had after its own start, so nothing that a test changes in
 Python reaches the next one. Exit functions and finalizers run at the end of
 each file, and their output is part of its response. Responses are written
 outside Python and to a private descriptor, so each stdout line remains a JSON
-response. What a test or its child processes write straight to descriptor 1,
-for example with `os.write(1, b"raw")`, follows the other text in `stdout`.
-Set `BTEST_WORKER_DEDICATED_FD=1` to drop it.
+response. `print`, `os.write(1, b"raw")` and child processes all write to one
+file, so their text is in `stdout` in the order in which they wrote it.
+Descriptor 2 and `stderr` work the same way. As with `python file.py > out`,
+`print` has a buffer: use `flush=True` when the order counts. Only `pytest`
+mode writes at once. When a test kills the worker, the text that it wrote to
+descriptor 2 is lost with the response.
+
+A runner module of your own can hold its text itself. Text that is still
+written to the descriptors follows it in `stdout` and `stderr`. Set
+`BTEST_WORKER_DEDICATED_FD=1` to keep it out of the responses of such runners.
 
 Request (one JSON object per line on stdin):
 
@@ -431,7 +438,9 @@ the time zone are put back in place.
 `{"cmd": "ping"}` tells under `reset` how many files ran, how long the last
 reset took in microseconds, and how often and why the process was replaced.
 `BPYTHON_OFF=reset` goes back to one heap that Python code cleans up. It is
-slower and cannot undo leaked threads or open files.
+slower. The worker makes the same comparison then, and replaces itself too.
+Only a runner with a `shutdown` function is left out, because a new process
+would lose what it keeps between files.
 
 ### Native Blood Shared-Library Extensions (`bext` v1 ABI)
 

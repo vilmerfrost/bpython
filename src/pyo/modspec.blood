@@ -139,6 +139,10 @@ pub fn modspec_set_name(w: World, mut t: Thread, s: Val, v: Val)
 // @getter T_MODULE_SPEC.loader
 pub fn modspec_get_loader(w: World, mut t: Thread, s: Val) -> Val
     needs { Sys } {
+    // A module that was loaded without importlib gets its loader when that
+    // starts: see `importlib_adopt_modules`.
+    if ldv(w, s.bits + SPEC_LOADER).bits == NONE.bits
+        && ld_acq(w, G_IMPORTLIB_READY) == 0 { importlib_ensure_bootstrapped(w, mut t) }
     spec_field(w, t, s, SPEC_LOADER)
 }
 
@@ -259,7 +263,9 @@ pub fn modspec_get_parent(w: World, mut t: Thread, s: Val) -> Val
 pub fn modspec_repr(w: World, mut t: Thread, s: Val) -> Val
     needs { Sys } fails { PyErr } {
     let name = repr_text(w, mut t, ldv(w, s.bits + SPEC_NAME))?
-    let loader = repr_text(w, mut t, ldv(w, s.bits + SPEC_LOADER))?
+    let loader_v = modspec_get_loader(w, mut t, s)
+    defer decref(w, mut t, loader_v)
+    let loader = repr_text(w, mut t, loader_v)?
     let text = "${tname(w, s)}(name=$name, loader=$loader"
     let origin = ldv(w, s.bits + SPEC_ORIGIN)
     if origin.bits != NONE.bits {

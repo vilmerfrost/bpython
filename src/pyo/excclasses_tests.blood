@@ -382,6 +382,9 @@ test "the errno table is in number order and names every class" {
         assert errno_class(114) == T_BLOCKING_IO_ERROR
         assert errno_class(115) == T_BLOCKING_IO_ERROR
         assert errno_class(5) == T_OS_ERROR && errno_class(-1) == T_OS_ERROR
+        // ENOTCAPABLE on macOS, ENOTCONN on Linux.
+        assert errno_class_host(107)
+            == (if FcntlHost.is_darwin() != 0 { T_PERMISSION_ERROR } else { T_OS_ERROR })
         assert w.mem.len() != 0
     }
 }

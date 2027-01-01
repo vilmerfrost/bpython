@@ -350,13 +350,16 @@ fn os_error_fill(w: World, mut t: Thread, slf: Val, args: Args)
     set_slot(w, mut t, slf.bits + EXC_ARGS, tuple)
 }
 
+/// Linux has no such number: 107 is ENOTCONN there.
+const DARWIN_ENOTCAPABLE: i64 = 107
+
 /// Host-aware OSError subclass lookup (handles Darwin errno values on macOS
 /// while preserving `errno_class` for Linux and pure unit tests).
 pub fn errno_class_host(n: i64) -> u64 needs { Sys } {
     if FcntlHost.is_darwin() != 0 {
         if n == 35 || n == 37 || n == 36 { return T_BLOCKING_IO_ERROR }
         if n == 32 || n == 58 { return T_BROKEN_PIPE_ERROR }
-        if n == 13 || n == 1 { return T_PERMISSION_ERROR }
+        if n == 13 || n == 1 || n == DARWIN_ENOTCAPABLE { return T_PERMISSION_ERROR }
         return match n {
             10 => T_CHILD_PROCESS_ERROR,
             53 => T_CONNECTION_ABORTED_ERROR,

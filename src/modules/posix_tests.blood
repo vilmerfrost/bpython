@@ -55,6 +55,54 @@ test "posix.posix_spawn: signal numbers must be below NSIG" {
     }
 }
 
+const POSIX_SPAWN_NONE_TEST: str = r#"
+import posix, sys
+def spawn(fn, **kw):
+    try:
+        pid = fn('/usr/bin/true', ['true'], {}, **kw)
+    except (TypeError, NotImplementedError) as e:
+        return f'{type(e).__name__}: {e}'
+    return posix.waitpid(pid, 0)[1]
+for fn in (posix.posix_spawn, posix.posix_spawnp):
+    for key in ('setsigmask', 'setsigdef'):
+        got = spawn(fn, **{key: None})
+        assert got == "TypeError: 'NoneType' object is not iterable", f'{key}: {got}'
+        assert spawn(fn, **{key: []}) == 0, key
+    got = spawn(fn, setpgroup=None)
+    assert got == "TypeError: 'NoneType' object cannot be interpreted as an integer", got
+    assert spawn(fn, file_actions=None, resetids=None, setsid=None) == 0
+    if sys.platform == 'darwin':
+        got = spawn(fn, scheduler=None)
+        assert got == 'NotImplementedError: The scheduler option is not supported in this system.', got
+"#
+
+test "posix.posix_spawn: None is not the same as no argument" {
+    provide { Sys } {
+        assert posix_test_run(POSIX_SPAWN_NONE_TEST) == ""
+    }
+}
+
+const DARWIN_CONSTANTS_TEST: str = r#"
+import errno, fcntl, posix, sys
+mac = sys.platform == 'darwin'
+for name, value in (('F_NOCACHE', 48), ('F_GETPATH', 50), ('F_FULLFSYNC', 51)):
+    assert getattr(fcntl, name, None) == (value if mac else None), name
+if mac:
+    fd = posix.open('/dev/null', posix.O_RDONLY)
+    path = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+    posix.close(fd)
+    assert path.rstrip(b'\0') == b'/dev/null', path[:40]
+    assert type(OSError(errno.ENOTCAPABLE, 'qa')) is PermissionError, 'ENOTCAPABLE'
+else:
+    assert not hasattr(errno, 'ENOTCAPABLE') and type(OSError(107, 'x')) is OSError, '107'
+"#
+
+test "fcntl and errno: what only macOS has" {
+    provide { Sys } {
+        assert posix_test_run(DARWIN_CONSTANTS_TEST) == ""
+    }
+}
+
 const POSIX_LINUX_TEST: str = r#"
 import posix, sys
 linux = ['getresuid', 'getresgid', 'setresuid', 'setresgid', 'posix_fallocate',

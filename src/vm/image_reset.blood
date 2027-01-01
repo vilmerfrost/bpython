@@ -222,16 +222,22 @@ pub fn reset_to(w: World, mut t: Thread, mut r: Resetter, i: u64) -> bool
     true
 }
 
+/// What the run left behind in the process, in words, or "".
+fn reset_audit(w: World, mut t: Thread, probe: OsProbe, base: OsState) -> str
+    needs { Sys } {
+    if !reset_threads_end(w, mut t) { return "a thread is still running" }
+    let now = os_state_read(probe, base.fds)
+    os_state_mend(probe, base, mut now)
+    os_state_diff(base, now)
+}
+
 /// Gives the worker saved heap `to` after a run, if the run left nothing
 /// behind in the kernel. On `Retire` the heap is still the one of the run.
 /// Call it outside all Python code, when the reply of the run has been sent.
 pub fn image_reset(w: World, mut t: Thread, mut r: Resetter, to: u64) -> ResetVerdict
     needs { Sys } {
     if to >= r.snaps.len() { return .Retire("there is no saved heap") }
-    if !reset_threads_end(w, mut t) { return .Retire("a thread is still running") }
-    let now = os_state_read(r.probe, r.snaps[to].os.fds)
-    os_state_mend(r.probe, r.snaps[to].os, mut now)
-    let why = os_state_diff(r.snaps[to].os, now)
+    let why = reset_audit(w, mut t, r.probe, r.snaps[to].os)
     if why.len() > 0 { return .Retire(why) }
     if !reset_to(w, mut t, mut r, to) { return .Retire("the heap cannot be mapped") }
     .Clean
@@ -243,4 +249,38 @@ pub fn reset_hand_over(r: Resetter) needs { Sys } {
     // The state before any runner was imported.
     let base = r.snaps[0].os
     os_state_hand_over(r.probe, base, os_state_read(r.probe, base.fds))
+}
+
+/// The same audit for a worker whose heap stays: the state of the process that
+/// every run has to leave.
+pub struct HeapWatch {
+    priv probe: OsProbe
+    priv os: OsState
+}
+
+/// `.None` when this host cannot tell, or when a thread that is no leak runs.
+pub fn watch_open(w: World, mut t: Thread) -> Option<HeapWatch> needs { Sys } {
+    if !reset_threads_end(w, mut t) { return .None }
+    match os_probe_open() {
+        .Some(probe) => .Some(HeapWatch { os: os_state_read(probe, []), probe }),
+        .None => .None,
+    }
+}
+
+pub fn watch_close(v: HeapWatch) needs { Sys } { os_probe_close(v.probe) }
+
+/// Call it outside all Python code, when the reply of the run has been sent.
+pub fn watch_check(w: World, mut t: Thread, v: HeapWatch) -> ResetVerdict
+    needs { Sys } {
+    let why = reset_audit(w, mut t, v.probe, v.os)
+    if why.len() > 0 && !world_has_workers(w) {
+        // An object that waits for the collector may hold the descriptor.
+        let _ = gc_collect_gen(w, mut t, 2)
+        why = reset_audit(w, mut t, v.probe, v.os)
+    }
+    if why.len() > 0 { .Retire(why) } else { .Clean }
+}
+
+pub fn watch_hand_over(v: HeapWatch) needs { Sys } {
+    os_state_hand_over(v.probe, v.os, os_state_read(v.probe, v.os.fds))
 }

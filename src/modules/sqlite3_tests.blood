@@ -50,7 +50,8 @@ test "sqlite3 statement cache: one user, least recently used goes first, no bind
         assert SqlHost.col_type(b, 0i32) == SQL_TYPE_NULL
         SqlHost.stmt_finalize(b)
         SqlHost.stmt_finalize(c)
-        assert SqlHost.cache_count(h) == 2
+        // A text has one place, and the first one went back to it.
+        assert SqlHost.cache_count(h) == 1
 
         // A longer or shorter text is another statement.
         SqlHost.cache_limit(h, 3i32)
@@ -58,17 +59,104 @@ test "sqlite3 statement cache: one user, least recently used goes first, no bind
             SqlHost.stmt_finalize(tsql_prepare(h, sql))
         }
         assert SqlHost.cache_count(h) == 3
-        // "select 2" was the oldest: asking for it takes nothing out.
+        // "select 2" was the oldest and is gone. It takes the place of
+        // "select 3", which is the oldest now.
         let gone = tsql_prepare(h, "select 2")
-        assert SqlHost.cache_count(h) == 3
-        let kept = tsql_prepare(h, "select 1")
         assert SqlHost.cache_count(h) == 2
+        let kept = tsql_prepare(h, "select 1")
+        assert SqlHost.cache_count(h) == 1
         SqlHost.cache_limit(h, 0i32)
         SqlHost.stmt_finalize(gone)
         SqlHost.stmt_finalize(kept)
         assert SqlHost.cache_count(h) == 0
         SqlHost.free_conn(h)
     }
+}
+
+test "sqlite3 statement cache: a text takes a place while a cursor has it" {
+    provide { Sys } {
+        let h = tsql_open()
+        SqlHost.cache_limit(h, 1i32)
+        let held = tsql_prepare(h, "select 1")
+        // "select 2" takes the only place, so "select 1" has none to go to.
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 2"))
+        assert SqlHost.cache_count(h) == 1
+        SqlHost.stmt_finalize(held)
+        assert SqlHost.cache_count(h) == 1
+        let got = tsql_prepare(h, "select 2")
+        assert SqlHost.cache_count(h) == 0
+        // DDL takes the place too, although it is not reused.
+        SqlHost.stmt_finalize(tsql_prepare(h, "create table u(a)"))
+        SqlHost.stmt_finalize(got)
+        assert SqlHost.cache_count(h) == 0
+        // Nothing goes in or out in a pause.
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 3"))
+        SqlHost.cache_pause(h, 1i32)
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 3"))
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 4"))
+        SqlHost.cache_pause(h, 0i32)
+        let kept = tsql_prepare(h, "select 3")
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.stmt_finalize(kept)
+        // A second statement in the text is an error for the caller each time.
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 5; select 6"))
+        let same = tsql_prepare(h, "select 3")
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.stmt_finalize(same)
+        SqlHost.free_conn(h)
+    }
+}
+
+/// The numbers come from CPython 3.12.
+const SQL_AUTHORIZER_TEST: str = r#"
+import _sqlite3
+def counts(cap, queries, script=""):
+    c = _sqlite3.connect(":memory:", cached_statements=cap, isolation_level=None)
+    c.execute("create table t(a unique)")
+    calls = []
+    c.set_authorizer(lambda *a: calls.append(a) or 0)
+    out = []
+    for q in queries:
+        before = len(calls)
+        try: c.execute(q).fetchall()
+        except _sqlite3.IntegrityError: pass
+        if script: c.executescript(script)
+        out.append(len(calls) - before)
+    return sum(out), out
+seven = [f"select {n}" for n in (1, 2, 1, 3, 3, 2, 1)]
+got = [counts(cap, seven)[0] for cap in (-5, 0, 1, 2, 3, 128, 500)]
+assert got == [7, 7, 6, 5, 3, 3, 3], got
+assert counts(2, seven)[1] == [1, 1, 0, 1, 0, 1, 1]
+# The statements of a script are compiled each time and take no place.
+assert counts(1, ["select 1"] * 3, "select 1; select 2") == (7, [3, 2, 2])
+# A changed schema is noticed, and a failed statement is reused.
+c = _sqlite3.connect(":memory:", isolation_level=None)
+c.execute("create table t(a unique)")
+calls = []
+c.set_authorizer(lambda *a: calls.append(a) or 0)
+def cost(q):
+    del calls[:]
+    try: r = c.execute(q).fetchall()
+    except _sqlite3.IntegrityError as e: r = str(e)
+    return len(calls), r
+assert cost("select * from t")[0] == 2 and cost("select * from t") == (0, [])
+c.execute("alter table t add column b default 5")
+assert cost("select * from t")[0] == 3 and cost("select * from t") == (0, [])
+assert cost("insert into t(a) values(1)") == (1, [])
+bad = "UNIQUE constraint failed: t.a"
+assert cost("insert into t(a) values(1)") == (0, bad) == cost("insert into t(a) values(1)")
+# A new authorizer sees every statement again.
+c.set_authorizer(lambda *a: 1)
+try: c.execute("select * from t")
+except _sqlite3.DatabaseError as e: assert str(e) == "not authorized", e
+else: raise AssertionError("not asked")
+c.set_authorizer(None)
+assert c.execute("select * from t").fetchall() == [(1, 5)]
+ok = 1
+"#
+
+test "sqlite3 statement cache: an authorizer is asked as often as in CPython" {
+    provide { Sys } { assert perf_eval_int(SQL_AUTHORIZER_TEST, "ok")? == 1 }
 }
 
 test "sqlite3 statement cache: what is never kept" {
@@ -80,12 +168,12 @@ test "sqlite3 statement cache: what is never kept" {
             SqlHost.stmt_finalize(tsql_prepare(h, sql))
         }
         assert SqlHost.cache_count(h) == 0
-        // A failed step is not worth keeping.
+        // A failed statement is reused, as in CPython.
         assert tsql_exec(h, "create unique index i on t(a)") == SQL_OK
         let bad = tsql_prepare(h, "insert into t values(1)")
         let _ = tsql_step(h, bad)
         SqlHost.stmt_finalize(bad)
-        assert SqlHost.cache_count(h) == 0
+        assert SqlHost.cache_count(h) == 1
         // A statement prepared before a limit changed does not come back.
         let old = tsql_prepare(h, "select a from t")
         let _ = SqlHost.limit(h, 0i32, 1_000_000i32)
@@ -93,8 +181,14 @@ test "sqlite3 statement cache: what is never kept" {
         assert SqlHost.cache_count(h) == 0
         SqlHost.stmt_finalize(tsql_prepare(h, "  SeLeCt a from t"))
         assert SqlHost.cache_count(h) == 1
-        // Any callback empties the cache and turns it off.
+        // Any callback empties the cache. All but the authorizer, which is
+        // asked only while SQL is compiled, turn it off too.
         let _ = SqlHost.set_authorizer(h, 1i32)
+        assert SqlHost.cache_count(h) == 0
+        // Nobody would answer it here.
+        let _ = SqlHost.set_authorizer(h, 0i32)
+        SqlHost.set_progress(h, 1000i32)
+        SqlHost.stmt_finalize(tsql_prepare(h, "select a from t"))
         assert SqlHost.cache_count(h) == 0
         SqlHost.free_conn(h)
     }

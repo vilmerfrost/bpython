@@ -1048,7 +1048,95 @@ pub fn importlib_ensure_bootstrapped(w: World, mut t: Thread) needs { Sys } {
 /// `sys.path_hooks`, and wiring `G_IMPORTLIB_GCD` / `G_IMPORTLIB_REPR`
 /// while keeping native `bi_import` as `builtins.__import__`.
 pub fn importlib_bootstrap_init(w: World, mut t: Thread) needs { Sys } {
-    if image_publish_importlib(w, mut t) { return }
+    // The bootstrap reads `__spec__.loader` itself, which must not start it again.
+    let first = ld_acq(w, G_IMP_BOOT_OWNER) == 0
+    if first { st_rel(w, G_IMP_BOOT_OWNER, t.tid) }
+    defer { if first { st_rel(w, G_IMP_BOOT_OWNER, 0) } }
+    if !image_publish_importlib(w, mut t) { importlib_boot(w, mut t) }
+    if ld_acq(w, G_IMPORTLIB_GCD) != 0 { importlib_adopt_modules(w, mut t) }
+}
+
+/// A class of `_frozen_importlib` or `_frozen_importlib_external`, or NULL.
+fn importlib_class(w: World, mut t: Thread, module: str, name: str) -> Val
+    needs { Sys } {
+    let mk = str_new(w, mut t, module)
+    let m = dict_get_str(w, t, ld(w, G_SYS_MODULES), mk)
+    decref(w, mut t, mk)
+    if m.bits == 0 || !is_exact(w, m, T_MODULE) { decref(w, mut t, m); return NULL }
+    let ck = str_new(w, mut t, name)
+    let cls = dict_get_str(w, t, module_dict(w, mut t, m.bits), ck)
+    decref(w, mut t, ck)
+    decref(w, mut t, m)
+    cls
+}
+
+/// The loader that importlib would have given the module of `spec`, or NULL.
+fn importlib_loader_for(w: World, mut t: Thread, spec: Val, classes: [Val; 4]) -> Val
+    needs { Sys } fails { PyErr } {
+    let name = ldv(w, spec.bits + SPEC_NAME)
+    let origin = ldv(w, spec.bits + SPEC_ORIGIN)
+    let dirs = ldv(w, spec.bits + SPEC_LOCATIONS)
+    if origin.bits == NONE.bits {
+        if dirs.bits == NONE.bits || classes[3].bits == 0 { return NULL }
+        // As `_init_module_attrs` does it for a namespace package.
+        let make = getattr_id(w, mut t, classes[3], SD_NEW)?
+        defer decref(w, mut t, make)
+        let loader = call1(w, mut t, make, classes[3])?
+        errdefer decref(w, mut t, loader)
+        setattr_text(w, mut t, loader, "_path", dirs)?
+        return loader
+    }
+    if !is_exact(w, origin, T_STR) { return NULL }
+    if ldv(w, spec.bits + SPEC_FILEATTR).bits != TRUE.bits {
+        return if str_is(w, origin.bits, "built-in") { newref(w, t, classes[2]) } else { NULL }
+    }
+    let path = str_text(w, origin.bits)
+    let cls = if path.ends_with(".py") { classes[0] }
+        else if path.ends_with(".pyc") { classes[1] } else { NULL }
+    if cls.bits == 0 { return NULL }
+    call2(w, mut t, cls, name, origin)?
+}
+
+/// The interpreter itself loads modules until importlib is needed. Gives these
+/// the loaders they have in CPython: `pyclbr`, `pkgutil`, `inspect` and
+/// `importlib.resources` read source and data files through them.
+fn importlib_adopt_modules(w: World, mut t: Thread) needs { Sys } {
+    let ext = "_frozen_importlib_external"
+    let classes: [Val; 4] = [
+        importlib_class(w, mut t, ext, "SourceFileLoader"),
+        importlib_class(w, mut t, ext, "SourcelessFileLoader"),
+        importlib_class(w, mut t, "_frozen_importlib", "BuiltinImporter"),
+        importlib_class(w, mut t, ext, "NamespaceLoader"),
+    ]
+    defer { for c in classes { decref(w, mut t, c) } }
+    // A loader runs Python code, which may change `sys.modules`.
+    let found: Vec<Val> = []
+    let mods = ld(w, G_SYS_MODULES)
+    for i in 0..dict_nentries(w, mods) {
+        let e = dict_entry_at(w, mods, i)
+        if e == 0 { continue }
+        let m = ldv(w, e + E_VALUE)
+        if is_exact(w, m, T_MODULE) { found.push(newref(w, t, m)) }
+    }
+    for m in found {
+        defer decref(w, mut t, m)
+        let d = module_dict(w, mut t, m.bits)
+        let spec = dict_get_str(w, t, d, nm(w, SD_SPEC))
+        defer decref(w, mut t, spec)
+        if spec.bits == 0 || !is_exact(w, spec, T_MODULE_SPEC)
+            || ldv(w, spec.bits + SPEC_LOADER).bits != NONE.bits { continue }
+        let loader = importlib_loader_for(w, mut t, spec, classes) catch {
+            PyErr { .. } => { err_clear(w, mut t); NULL }
+        }
+        if loader.bits == 0 { continue }
+        let had = dict_get_str(w, t, d, nm(w, SD_LOADER))
+        if had.bits == NONE.bits { dict_set_str(w, mut t, d, nm(w, SD_LOADER), loader) }
+        decref(w, mut t, had)
+        set_slot(w, mut t, spec.bits + SPEC_LOADER, loader)
+    }
+}
+
+fn importlib_boot(w: World, mut t: Thread) needs { Sys } {
     let stdlib = stdlib_dir(w, mut t)
     let standalone = stdlib.len() == 0 && ld(w, G_STANDALONE_FROZEN) != 0
         && ld(w, G_FROZEN_OFF) == 0

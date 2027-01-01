@@ -102,6 +102,15 @@ class Runtime(unittest.TestCase):
             except TypeError: pass
             else: raise AssertionError
         """)
+        # `pyclbr` and others read source through `__spec__.loader`, which a
+        # start with and without a heap image must both give a module.
+        for off in ("", "image"):
+            self.env["BPYTHON_OFF"] = off
+            self.assertEqual(self.code("""
+                import sys, test.support, unittest, pyclbr, json, pkgutil
+                base = pyclbr.readmodule("pyclbr")["_ModuleBrowser"].super[0]
+                print(type(base).__name__, len(pkgutil.get_data("json", "tool.py")) > 1000)
+            """), "Class True\n", off)
 
     def test_lines(self):
         self.code(r"""
@@ -275,7 +284,54 @@ class Runtime(unittest.TestCase):
         self.assertIn("Unknown option", self.cli("-V", "-Q", status=2))
         self.assertIn(self.code("import sys; print(sys.version)").strip(), version)
 
+    def check_worker_process(self):
+        """What one run prints and leaves behind in the process."""
+        files = {
+            "late": "import os, threading, time\n"
+                    "def later():\n"
+                    "    time.sleep(0.08)\n"
+                    "    os.environ['LATE'] = 'stale'\n"
+                    "    os.write(1, b'LEAK')\n"
+                    "threading.Thread(target=later, daemon=True).start()\n",
+            "look": "import os, threading, time\n"
+                    "time.sleep(0.15)\n"
+                    "print(os.environ.get('LATE'), threading.active_count())\n",
+            "fd": "import os; print(os.open('/dev/null', os.O_RDONLY))\n",
+            "state": "import os; os.umask(0o7); os.chdir('/'); os.putenv('PUT', 'x')\n",
+            "after": "import os; print(oct(os.umask(0o22)), os.getcwd() != '/', flush=True)\n"
+                     "os.system('echo PUT=$PUT; echo err >&2')\n",
+            "mixed": "import os, sys\n"
+                     "for n, f in (1, sys.stdout), (2, sys.stderr):\n"
+                     "    print('a', end='', flush=True, file=f); os.write(n, b'b')\n"
+                     "    print('c', end='', flush=True, file=f)\n",
+        }
+        os.umask(0o22)
+        names = ["late", "look", "fd", "fd", "fd", "state", "after", "mixed"]
+        requests = []
+        for name in names:
+            p = self.root / f"{name}.py"
+            p.write_text(files[name])
+            requests.append({"mode": "exec", "file": str(p)})
+        data = "".join(json.dumps(r) + "\n" for r in requests + [{"cmd": "ping"}])
+        for off in ("", "reset"):
+            for dedicated in ("", "1"):
+                with self.subTest(off=off, dedicated=dedicated):
+                    self.env.update(BPYTHON_OFF=off, BTEST_WORKER_DEDICATED_FD=dedicated)
+                    rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=data).splitlines()]
+                    got = dict(zip(names, rows))
+                    self.assertTrue(all(r["ok"] for r in rows), rows)
+                    self.assertEqual(got["look"]["stdout"], "None 1\n")
+                    self.assertEqual([r["stdout"] for r in rows[2:5]], ["3\n"] * 3)
+                    self.assertEqual(got["after"]["stdout"], "0o22 True\nPUT=\n")
+                    self.assertEqual(got["after"]["stderr"], "err\n")
+                    self.assertEqual((got["mixed"]["stdout"], got["mixed"]["stderr"]), ("abc", "abc"))
+                    ping = rows[-1]["reset"]
+                    self.assertEqual(ping["on"], off == "")
+                    self.assertEqual((ping["runs"], ping["replaced"]), (8, 4 + (off == "")), ping)
+        del self.env["BPYTHON_OFF"], self.env["BTEST_WORKER_DEDICATED_FD"]
+
     def test_worker(self):
+        self.check_worker_process()
         p = self.root / "test_sample.py"
         p.write_text("import unittest\nclass T(unittest.TestCase):\n"
                      " def test_a(self): pass\n def test_b(self): self.fail()\n")

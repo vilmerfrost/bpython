@@ -13,7 +13,9 @@
 ///   replaces itself by a new process with the same pipes (`worker_replace`).
 ///
 /// With `BPYTHON_OFF=reset`, or when the host cannot map a heap, the heap
-/// stays and Python code restores what it knows about (`_restore_state`).
+/// stays and Python code restores what it knows about (`_restore_state`). The
+/// worker still looks at the kernel's state after each run, and replaces itself
+/// in the same way.
 namespace bpython
 
 const BTEST_WORKER_SRC: str = r#"
@@ -35,9 +37,9 @@ import types
 import unittest
 import warnings
 
-_proto_err = sys.stderr
 # Finalizers may print during module cleanup, periodic GC or shutdown. Only
-# the loop in Blood may write replies.
+# the loop in Blood may write replies. `_connect` has the details.
+_proto_err = sys.stderr
 _collect = gc.collect
 _run_exitfuncs = atexit._run_exitfuncs
 sys.stdout = _proto_err
@@ -58,6 +60,10 @@ _b_tuple = tuple
 _b_set = set
 _b_type = type
 _b_len = len
+_b_FileIO = io.FileIO
+_b_BufferedWriter = io.BufferedWriter
+_b_TextIOWrapper = io.TextIOWrapper
+_b_StringIO = io.StringIO
 _b_isinstance = isinstance
 _b_issubclass = issubclass
 _b_getattr = getattr
@@ -152,6 +158,57 @@ _boot_json_enc_snap = {}
 _boot_json_enc_items = ()
 _boot_json_dec_snap = {}
 _boot_json_dec_items = ()
+
+
+# Where a run prints to: 1 and 2, which lead to files that the loop reads and
+# empties after each run. Without such files -1, and the text stays in memory.
+_out_fd = _err_fd = -1
+_out_errors = _b_getattr(sys.__stdout__, "errors", None) or "strict"
+_out_at_once = bool(_b_getattr(sys.__stdout__, "write_through", False))
+
+
+def _open_stream(fd, name, errors, at_once):
+    raw = _b_FileIO(fd, "wb", closefd=False)
+    raw.name = name
+    out = raw if at_once else _b_BufferedWriter(raw)
+    text = _b_TextIOWrapper(out, "utf-8", errors, "\n", name == "<stderr>", at_once)
+    text.mode = "w"
+    return text, out
+
+
+def _connect(out_fd, err_fd, parent_fd):
+    """The loop calls this first. What is printed between two runs goes to
+    `parent_fd`, the standard error of the parent."""
+    global _out_fd, _err_fd, _proto_err
+    _out_fd = out_fd
+    _err_fd = err_fd
+    if parent_fd >= 0:
+        _proto_err = _open_stream(parent_fd, "<stderr>", "backslashreplace", False)[0]
+    sys.stdout = sys.stderr = _proto_err
+
+
+def _open_streams(mode):
+    """`sys.stdout` and `sys.stderr` for one run, each with what is below it.
+    They write to the same descriptors as `os.write(1, ..)` and child
+    processes, so all text keeps its order. The buffers are those of `python
+    file.py > out`. pytest has none, and writes `?` for what UTF-8 cannot hold."""
+    if _out_fd < 0:
+        out, err = _b_StringIO(), _b_StringIO()
+        return (out, out), (err, err)
+    at_once = _out_at_once or mode == "pytest"
+    return (_open_stream(_out_fd, "<stdout>", "replace" if mode == "pytest" else _out_errors, at_once),
+            _open_stream(_err_fd, "<stderr>", "backslashreplace", at_once))
+
+
+def _end_stream(stream):
+    """Writes out what is still in a buffer. The test may have closed the
+    stream or taken it apart. Returns the text when it is not in a file."""
+    for part in stream:
+        try:
+            part.flush()
+        except _b_BaseException:
+            pass
+    return "" if _out_fd >= 0 else stream[0].getvalue()
 
 
 class _BtestResult(unittest.TestResult):
@@ -1621,8 +1678,9 @@ def _handle_request_inner(req, seq, real_args):
     else:
         saved = _save_state(_b_dict(_b_sys_modules))
 
-    cap_out = io.StringIO()
-    cap_err = io.StringIO()
+    out_stream, err_stream = _open_streams(mode)
+    cap_out = out_stream[0]
+    cap_err = err_stream[0]
     mod = None
     passed = 0
     failed = 0
@@ -1668,8 +1726,8 @@ def _handle_request_inner(req, seq, real_args):
             run_cwd = _b_getcwd()
 
         _b_sys.argv[:] = [filepath] if filepath else [""]
-        _b_sys.stdout = cap_out
-        _b_sys.stderr = cap_err
+        _b_sys.stdout = _b_sys.__stdout__ = cap_out
+        _b_sys.stderr = _b_sys.__stderr__ = cap_err
 
         if mode == "real_pytest":
             passed, failed, errors, skipped, failures, more = _run_real_pytest(real_args)
@@ -1755,6 +1813,8 @@ def _handle_request_inner(req, seq, real_args):
         finally:
             _b_sys.stdout = _proto_err
             _b_sys.stderr = _proto_err
+            out_text = _end_stream(out_stream)
+            err_text = _end_stream(err_stream)
 
     duration_ms = round((_perf_counter() - t0) * 1000.0, 3)
     ok = (failed == 0 and errors == 0 and more.get("exit_status", 0) == 0)
@@ -1766,8 +1826,9 @@ def _handle_request_inner(req, seq, real_args):
         "errors": errors,
         "skipped": skipped,
         "duration_ms": duration_ms,
-        "stdout": cap_out.getvalue(),
-        "stderr": cap_err.getvalue(),
+        # The loop appends what is in the files.
+        "stdout": out_text,
+        "stderr": err_text,
         "failures": failures,
         **more,
     }
@@ -1998,7 +2059,7 @@ def _shutdown_runners():
 
 
 # What the loop does next, see `WORKER_*` in Blood.
-_REPLY, _RAN, _LOAD, _QUIT = 0, 1, 2, 3
+_REPLY, _RAN, _LOAD, _QUIT, _RAN_RUNNER = 0, 1, 2, 3, 4
 
 
 def _worker_step(raw, seq, runs, reset_ns):
@@ -2041,7 +2102,7 @@ def _worker_step(raw, seq, runs, reset_ns):
                 key = _runner_key(req)
                 if key not in _runners:
                     return _LOAD, key
-                return _RAN, _run_runner(req, seq, key)
+                return _RAN if _runners[key] is None else _RAN_RUNNER, _run_runner(req, seq, key)
         else:
             err = _validate_request(req)
             if err is None:
@@ -2060,12 +2121,14 @@ const WORKER_REPLY: i64 = 0    // send the reply, no test ran
 const WORKER_RAN: i64 = 1      // send the reply, then put the heap back
 const WORKER_LOAD: i64 = 2     // load the runner with this key first
 const WORKER_QUIT: i64 = 3
+/// Like `WORKER_RAN`, but the reply comes from a module named by the client.
+const WORKER_RAN_RUNNER: i64 = 4
 
 /// Names the file with the rest of the work of the process before this one.
 const WORKER_RESUME: str = "--resume="
 /// A reply nests as deep as a runner makes it. Deeper ones are refused.
 const WORKER_JSON_DEPTH: u64 = 100
-/// How much of what a run wrote to descriptor 1 goes into its reply.
+/// How much of what a run wrote to descriptor 1, and to 2, goes into its reply.
 const WORKER_RAW_MAX: u64 = 16 << 20
 
 /// The ends of the protocol and what was read but not yet handled. All
@@ -2076,11 +2139,15 @@ struct WorkerIo {
     input: i32
     output: i32
     errors: i32
-    /// Where descriptor 1 leads while tests run: an open file without a name,
-    /// or `/dev/null`.
+    /// Where descriptors 1 and 2 lead: open files without a name. When there
+    /// are none, 1 leads to `/dev/null` and 2 to the parent.
     sink: i32
-    /// Whether `sink` is the file. Then its text goes into the replies.
+    err_sink: i32
+    /// Whether these are files. Then `sys.stdout` and `sys.stderr` write to
+    /// them too.
     keeps_raw: bool
+    /// Whether replies of runner modules get that text as well.
+    for_runners: bool
     buf: Vec<u8>
     from: u64
     eof: bool
@@ -2099,6 +2166,9 @@ struct WorkerLoop {
     replaced: i64
     /// Empty while the heap stays and Python restores it.
     reset: Vec<Resetter>
+    /// The audit of the process for that case. Empty with a runner that keeps
+    /// its own state: a new process would lose it.
+    watch: Vec<HeapWatch>
     /// Taken before any test could change `sys.orig_argv`.
     args: Vec<Vec<u8>>
     pid: u32
@@ -2112,26 +2182,33 @@ fn worker_dup(fd: i32) -> i32 needs { Sys } {
 }
 
 /// Moves the protocol to private descriptors. Tests get `/dev/null` as stdin.
-/// Descriptor 1 never leads to the parent: `os.write(1, ..)` and programs that
-/// a test starts write to a file, and `worker_raw_add` puts that text into the
-/// reply. With `BTEST_WORKER_DEDICATED_FD=1` the parent wants it dropped.
+/// Descriptors 1 and 2 never lead to the parent: `print`, `os.write(1, ..)` and
+/// programs that a test starts all write to one file in the order in which they
+/// run, and `worker_raw_add` puts that text into the reply. With
+/// `BTEST_WORKER_DEDICATED_FD=1` the replies of runner modules, which hold
+/// their own text, do not get it.
 fn worker_open(w: World) -> WorkerIo needs { Sys } {
     let io = WorkerIo {
         input: worker_dup(0i32), output: worker_dup(1i32), errors: worker_dup(2i32),
-        sink: -1i32, keeps_raw: false, buf: [], from: 0, eof: false,
+        sink: worker_raw_file(w), err_sink: worker_raw_file(w), keeps_raw: false,
+        for_runners: world_env_get(w, "BTEST_WORKER_DEDICATED_FD") != "1",
+        buf: [], from: 0, eof: false,
     }
     let null = PosixExtHost.openat(-100i32, std.bytes.of_str("/dev/null").view_of(),
         2i32, 0u32) ?? -1i32
     if null >= 0i32 { let _ = FcntlHost.dup2_inh(null, 0i32, 1i32) ?? 0i32 }
-    if world_env_get(w, "BTEST_WORKER_DEDICATED_FD") != "1" { io.sink = worker_raw_file(w) }
-    io.keeps_raw = io.sink >= 0i32
+    io.keeps_raw = io.sink >= 0i32 && io.err_sink >= 0i32
     if io.keeps_raw { if null >= 0i32 { ImageHost.close(null) } }
-    else if null >= 0i32 { io.sink = fd_move_high(null) }
+    else {
+        for fd in [io.sink, io.err_sink] { if fd >= 0i32 { ImageHost.close(fd) } }
+        io.sink = if null >= 0i32 { fd_move_high(null) } else { null }
+        io.err_sink = -1i32
+    }
     worker_raw_connect(io)
     io
 }
 
-/// The file for what tests write to descriptor 1, or -1. It starts empty and
+/// A file for what tests write to descriptor 1 or 2, or -1. It starts empty and
 /// every write goes to its end.
 fn worker_raw_file(w: World) -> i32 needs { Sys } {
     for dir in [world_env_get(w, "TMPDIR"), "/tmp"] {
@@ -2149,41 +2226,43 @@ fn worker_raw_file(w: World) -> i32 needs { Sys } {
     -1i32
 }
 
-/// Puts descriptor 1 on the sink. Without one it gets closed: a failed write
-/// is better than one into the protocol.
+/// Puts descriptors 1 and 2 on the sinks. Without one, 1 gets closed: a failed
+/// write is better than one into the protocol.
 fn worker_raw_connect(io: WorkerIo) needs { Sys } {
+    if io.err_sink >= 0i32 { let _ = FcntlHost.dup2_inh(io.err_sink, 2i32, 1i32) ?? 0i32 }
     if io.sink < 0i32 { ImageHost.close(1i32); return }
     let _ = FcntlHost.dup2_inh(io.sink, 1i32, 1i32) ?? 0i32
 }
 
-/// Takes what was written to descriptor 1 since the last call.
-fn worker_raw_take(io: WorkerIo) -> Vec<u8> needs { Sys } {
+/// Takes what was written to `sink` since the last call.
+fn worker_raw_take(io: WorkerIo, sink: i32) -> Vec<u8> needs { Sys } {
     if !io.keeps_raw { return [] }
     let st: [i64; 13] = [0i64; 13]
-    let _ = PosixExtHost.fstat(io.sink, mut st) ?? 0i32
+    let _ = PosixExtHost.fstat(sink, mut st) ?? 0i32
     let size = std.num.max(st[6], 0).to_u64()
     if size == 0 { return [] }
     let out: Vec<u8> = Vec.zeroed_u8(std.num.min(size, WORKER_RAW_MAX))
     let at: u64 = 0
     while at < out.len() {
-        let n = PosixExtHost.preadv_buf(io.sink, mut out[at..], 1i32, at.to_i64(), 0i32) ?? 0i64
+        let n = PosixExtHost.preadv_buf(sink, mut out[at..], 1i32, at.to_i64(), 0i32) ?? 0i64
         if n <= 0 { break }
         at += n.to_u64()
     }
     out.truncate(at)
     if size > WORKER_RAW_MAX {
-        let note = "\n[${size - WORKER_RAW_MAX} more bytes on descriptor 1]\n"
+        let note = "\n[${size - WORKER_RAW_MAX} more bytes]\n"
         for b in std.bytes.of_str(note) { out.push(b) }
     }
-    let _ = posix_fd_truncate(io.sink, 0)
+    let _ = posix_fd_truncate(sink, 0)
     out
 }
 
-/// Appends `raw` to the text under "stdout" in a reply. Runs no Python code.
+/// Appends `raw` to the text under `name` in a reply. Runs no Python code.
 /// A reply of a runner that has something else there stays as it is.
-fn worker_raw_add(w: World, mut t: Thread, reply: Val, raw: [u8]) needs { Sys } {
+fn worker_raw_add(w: World, mut t: Thread, reply: Val, name: str, raw: [u8])
+    needs { Sys } {
     if raw.len() == 0 || !has_flag(w, reply, TPF_DICT) { return }
-    let key = intern_new(w, mut t, "stdout")
+    let key = intern_new(w, mut t, name)
     defer decref(w, mut t, key)
     let old = dict_get_str(w, t, reply.bits, key)
     defer decref(w, mut t, old)
@@ -2480,6 +2559,7 @@ fn worker_replace(w: World, mut t: Thread, l: WorkerLoop, mut io: WorkerIo, why:
     }
     note.push_bytes(io.buf[io.from..])
     for r in l.reset { reset_hand_over(r) }
+    for v in l.watch { watch_hand_over(v) }
     // First, as the run may have closed them. A new file must not get their
     // numbers.
     let _ = FcntlHost.dup2_inh(io.input, 0i32, 1i32) ?? 0i32
@@ -2518,12 +2598,33 @@ fn worker_replace(w: World, mut t: Thread, l: WorkerLoop, mut io: WorkerIo, why:
 // ---- the loop ------------------------------------------------------------
 
 /// From now on Python puts back what a run changed.
-fn worker_keep_heap(w: World, mut t: Thread, mut l: WorkerLoop)
+fn worker_keep_heap(w: World, mut t: Thread, mut l: WorkerLoop, own_state: bool)
     needs { Sys } fails { PyErr } {
     for r in l.reset { reset_close(r) }
     l.reset = []
     let r = call1(w, mut t, l.boot, FALSE)?
     decref(w, mut t, r)
+    worker_watch(w, mut t, mut l, own_state)
+}
+
+/// Notes the state of the process that runs in this heap start from.
+fn worker_watch(w: World, mut t: Thread, mut l: WorkerLoop, own_state: bool)
+    needs { Sys } {
+    for v in l.watch { watch_close(v) }
+    l.watch = []
+    if own_state { return }
+    if watch_open(w, mut t) is .Some(v) { l.watch.push(v) }
+}
+
+/// Ends a run in a heap that stays.
+fn worker_after_run(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo)
+    needs { Sys } fails { PyErr } {
+    // Nobody else notices a run that closed or moved them.
+    if l.watch.len() == 0 { worker_raw_connect(io); return }
+    match watch_check(w, mut t, l.watch[0]) {
+        .Clean => (),
+        .Retire(why) => worker_replace(w, mut t, l, mut io, why, [])?,
+    }
 }
 
 /// Goes to saved heap `to`, or replaces the process. `open` as above.
@@ -2561,11 +2662,15 @@ fn worker_load(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo, raw
         return false
     }
     decref(w, mut t, got)
-    if l.reset.len() == 0 { return true }
+    if l.reset.len() == 0 {
+        // What the import opened belongs to the runner.
+        if l.watch.len() > 0 { worker_watch(w, mut t, mut l, keeps_state) }
+        return true
+    }
     if keeps_state || !reset_save(w, mut t, mut l.reset[0], key) {
         // This runner needs its own state, or started a thread. It goes on in
         // this heap: a new process would only get to the same place.
-        worker_keep_heap(w, mut t, mut l)?
+        worker_keep_heap(w, mut t, mut l, keeps_state)?
     }
     true
 }
@@ -2600,7 +2705,7 @@ fn worker_step(w: World, mut t: Thread, step: Val, raw: [u8], counts: (i64, i64,
 fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
     raw: [u8]) -> bool needs { Sys } fails { PyErr } {
     // What a process of an earlier run wrote belongs to nobody.
-    let _ = worker_raw_take(io)
+    for fd in [io.sink, io.err_sink] { let _ = worker_raw_take(io, fd) }
     loop {
         let counts = (l.seq, l.runs, l.reset_ns)
         let (got, failed) = try {
@@ -2623,7 +2728,7 @@ fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
             out = worker_error_line(w, mut t, id, "<request>",
                 std.text.from_utf8_lossy(text.view_of()))
         } else {
-            kind =tuple_get(w, got.bits, 0).int()
+            kind = tuple_get(w, got.bits, 0).int()
             let value = tuple_get(w, got.bits, 1)
             if kind == WORKER_QUIT { return false }
             if kind == WORKER_LOAD {
@@ -2633,10 +2738,15 @@ fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
                 if !worker_load(w, mut t, mut l, mut io, raw, key)? { return true }
                 continue
             }
-            if kind == WORKER_RAN {
-                // `sys.__stdout__` may still hold text for descriptor 1.
+            if kind == WORKER_RAN || kind == WORKER_RAN_RUNNER {
+                // These may still hold text for descriptors 1 and 2.
                 let _ = flush_stream(w, mut t, "__stdout__")
-                worker_raw_add(w, mut t, value, worker_raw_take(io))
+                let _ = flush_stream(w, mut t, "__stderr__")
+                if kind == WORKER_RAN || io.for_runners {
+                    worker_raw_add(w, mut t, value, "stdout", worker_raw_take(io, io.sink))
+                    worker_raw_add(w, mut t, value, "stderr", worker_raw_take(io, io.err_sink))
+                }
+                kind = WORKER_RAN
             }
             out = worker_reply_line(w, mut t, value, id)
         }
@@ -2645,16 +2755,13 @@ fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
         if !worker_send(w, mut t, io, mut out)? { return false }
         if kind == WORKER_RAN {
             l.runs += 1
+            let _ = flush_stream(w, mut t, "stderr")
             if l.reset.len() > 0 {
-                let _ = flush_stream(w, mut t, "stderr")
                 let at = l.reset[0].at
                 let start = std.sys.Clock.now()
                 worker_reset(w, mut t, mut l, mut io, at, [])?
                 l.reset_ns = (std.sys.Clock.now() - start).to_i64()
-            } else {
-                // No audit here notices a run that closed or moved it.
-                worker_raw_connect(io)
-            }
+            } else { worker_after_run(w, mut t, mut l, mut io)? }
         }
         return true
     }
@@ -2672,6 +2779,8 @@ fn worker_global(w: World, mut t: Thread, d: u64, name: str) -> Val needs { Sys 
 pub fn run_btest_worker(w: World, mut t: Thread, opt: i64)
     needs { Sys } fails { PyErr } {
     let io = worker_open(w)
+    // What ends the worker is for the parent to read.
+    defer { let _ = FcntlHost.dup2_inh(io.errors, 2i32, 1i32) ?? 0i32 }
     let args = worker_args(w, mut t)
     let (seq, runs, replaced, why) = worker_resume(args, mut io)
     let code = compile_str(w, mut t, BTEST_WORKER_SRC, "<btest-worker>",
@@ -2688,15 +2797,22 @@ pub fn run_btest_worker(w: World, mut t: Thread, opt: i64)
         step: worker_global(w, mut t, globals, "_worker_step"),
         load: worker_global(w, mut t, globals, "_worker_load"),
         boot: worker_global(w, mut t, globals, "_worker_boot"),
-        globals, seq, runs, reset_ns: 0, replaced, reset: [], args,
+        globals, seq, runs, reset_ns: 0, replaced, reset: [], watch: [], args,
         pid: std.sys.Process.pid(),
     }
+    let connect = worker_global(w, mut t, globals, "_connect")
+    let out_fd = if io.keeps_raw { 1 } else { -1 }
+    let connected = call3(w, mut t, connect, imm(out_fd),
+        imm(if io.keeps_raw { 2 } else { -1 }), imm(io.errors.to_i64()))?
+    decref(w, mut t, connected)
+    decref(w, mut t, connect)
     if reset_open(w) is .Some(r) { l.reset.push(r) }
     let fresh = if l.reset.len() > 0 { TRUE } else { FALSE }
     let booted = call1(w, mut t, l.boot, fresh)?
     decref(w, mut t, booted)
-    if l.reset.len() > 0 && !reset_save(w, mut t, mut l.reset[0], "") {
-        worker_keep_heap(w, mut t, mut l)?
+    if l.reset.len() == 0 { worker_watch(w, mut t, mut l, false) }
+    else if !reset_save(w, mut t, mut l.reset[0], "") {
+        worker_keep_heap(w, mut t, mut l, false)?
     }
     loop {
         let .Some(raw) = worker_line(w, mut t, mut io)? else { break }

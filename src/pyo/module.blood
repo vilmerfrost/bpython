@@ -132,6 +132,12 @@ pub fn module_getattro(w: World, mut t: Thread, m: Val, name: Val) -> Val
         main_materialize_loader(w, mut t)
     }
     let v = generic_getattr_ex(w, mut t, m, name, true)?
+    if v.bits == NONE.bits && ld_acq(w, G_IMPORTLIB_READY) == 0
+        && is_exact(w, name, T_STR) && str_is(w, name.bits, "__loader__") {
+        // As for `__spec__.loader`.
+        importlib_ensure_bootstrapped(w, mut t)
+        return generic_getattr_ex(w, mut t, m, name, false)?
+    }
     if v.bits != 0 { return v }
     if m.bits == ld(w, G_SYS_MOD) && is_exact(w, name, T_STR)
         && str_is(w, name.bits, "stdlib_module_names") {

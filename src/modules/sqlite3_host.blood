@@ -16,6 +16,7 @@ shareable extern service SqlRaw {
     fn close(conn_h: u64) = "bp_sql_close"
     fn free_conn(conn_h: u64) = "bp_sql_free"
     fn cache_limit(conn_h: u64, n: i32) = "bp_sql_cache_limit"
+    fn cache_pause(conn_h: u64, on: i32) = "bp_sql_cache_pause"
     fn cache_count(conn_h: u64) -> i32 = "bp_sql_cache_count"
     fn get_autocommit(conn_h: u64) -> i32 = "bp_sql_get_autocommit"
     fn changes(conn_h: u64) -> i64 = "bp_sql_changes"
@@ -105,8 +106,11 @@ pub shareable service SqlHost default SqlHost.Live {
     fn open(path: [u8], uri: i32, timeout_ms: i32, mut out_rc: [i32]) -> u64
     fn close(conn_h: u64)
     fn free_conn(conn_h: u64)
-    /// Keeps at most `n` idle prepared statements (0 to 16) for reuse.
+    /// Keeps the statements of at most `n` SQL texts (0 to 128) for reuse.
     fn cache_limit(conn_h: u64, n: i32)
+    /// While `on` is not 0, statements are neither reused nor kept.
+    fn cache_pause(conn_h: u64, on: i32)
+    /// How many kept statements no cursor has.
     fn cache_count(conn_h: u64) -> i32
     fn get_autocommit(conn_h: u64) -> i32
     fn changes(conn_h: u64) -> i64
@@ -184,6 +188,7 @@ pub layer SqlHost.Live: SqlHost needs { SqlRaw } {
     fn close(conn_h: u64) { SqlRaw.close(conn_h) }
     fn free_conn(conn_h: u64) { SqlRaw.free_conn(conn_h) }
     fn cache_limit(conn_h: u64, n: i32) { SqlRaw.cache_limit(conn_h, n) }
+    fn cache_pause(conn_h: u64, on: i32) { SqlRaw.cache_pause(conn_h, on) }
     fn cache_count(conn_h: u64) -> i32 { SqlRaw.cache_count(conn_h) }
     fn get_autocommit(conn_h: u64) -> i32 { SqlRaw.get_autocommit(conn_h) }
     fn changes(conn_h: u64) -> i64 { SqlRaw.changes(conn_h) }
@@ -309,9 +314,9 @@ pub layer SqlHost.Live: SqlHost needs { SqlRaw } {
 
 // ---- Shared constants & layouts ----------------------------------------
 
-/// Idle prepared statements a connection keeps, `BP_SQL_CACHE_MAX` in C.
-/// `cached_statements` can only lower it.
-pub const SQL_CACHE_MAX: i64 = 16
+/// Prepared statements a connection keeps, `BP_SQL_CACHE_MAX` in C. It is the
+/// default of `cached_statements` in CPython, which can only lower it here.
+pub const SQL_CACHE_MAX: i64 = 128
 
 pub const SQL_LEGACY_TX: i64 = -1
 pub const SQL_PARSE_DECLTYPES: i64 = 1

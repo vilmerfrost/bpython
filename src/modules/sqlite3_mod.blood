@@ -74,7 +74,10 @@ fn sql_validate_iso(w: World, mut t: Thread, s: str) -> str
 fn sql_exec_tx_sql(w: World, mut t: Thread, ca: u64, h: u64, cmd: str)
     needs { Sys } fails { PyErr } {
     let bs = std.bytes.of_str(cmd)
+    // CPython does not cache its own commands either.
+    SqlHost.cache_pause(h, 1i32)
     let (sh, rc, _) = sql_prepare_with_cbs(w, mut t, ca, h, bs.view_of())
+    SqlHost.cache_pause(h, 0i32)
     if rc != SQL_OK {
         if sh != 0 { SqlHost.stmt_finalize(sh) }
         fail sql_raise_conn_err(w, mut t, h, rc)
@@ -2146,6 +2149,9 @@ pub fn sql_cur_executescript(w: World, mut t: Thread, slf: Val, sql_v: Val)
         && SqlHost.get_autocommit(h) == 0 {
         let _ = SqlHost.exec_simple(h, std.bytes.of_str("COMMIT").view_of())
     }
+    // CPython compiles each statement of a script anew.
+    SqlHost.cache_pause(h, 1i32)
+    defer SqlHost.cache_pause(h, 0i32)
     let full = std.bytes.of_str(str_text(w, sql_v.bits))
     let view: [u8] = full.view_of()
     let off: u64 = 0

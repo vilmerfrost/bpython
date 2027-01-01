@@ -244,7 +244,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
 | `hashlib_shim.c` | `HashlibHost` | OpenSSL 3+ `libcrypto` digests (with built-in fallbacks), XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
-| `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0, idle-statement cache and callback bridge |
+| `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0, statement cache and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3+ `libssl`/`libcrypto` TLS sockets and certs |
 | `curses_shim.c` | `CursesHost` | `libncursesw`/`libpanelw` terminal and panel UI (`_curses`, `_curses_panel`) |
 | `dlopen_dbm_shim.c` | `DbmHost` | Runtime `dlopen` bridge to `libgdbm` (`_gdbm`) and `libgdbm_compat` (`_dbm`) |
@@ -302,20 +302,31 @@ packs relative relocations (`DT_RELR`) in every Linux binary.
 
 ### SQLite statement cache
 
-Each connection keeps up to 16 idle prepared statements, least recently used
-out first (`sqlite3_shim.c`). `cached_statements` can lower the number. The
-key is the exact SQL text, and only `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
-`REPLACE`, `WITH` and `VALUES` are kept, because some `PRAGMA`s act while
-they are prepared. Four rules make a reused statement equal to a new one:
+Each connection keeps `cached_statements` prepared statements, 128 at most
+and by default, and the one not asked for the longest goes first
+(`sqlite3_shim.c`). The key is the exact SQL text, up to 8 KiB. An authorizer
+is called once for each compilation, so a program can count them. The cache
+therefore gives places as the `lru_cache` of CPython does:
 
-- A cursor takes the statement out of the cache, so each has one user.
-- It returns reset and with its bindings cleared. One that failed is
-  finalized instead.
+- A text gets its place when it is prepared, and has it while a cursor uses
+  the statement. A second cursor with the same text gets a statement that is
+  not kept.
+- `PRAGMA`, DDL and the like take a place too, but are compiled each time,
+  because some `PRAGMA`s act while they are prepared. Only `SELECT`,
+  `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `WITH` and `VALUES` are reused.
+- `executescript` and the `BEGIN` and `COMMIT` of the module take no place
+  (`bp_sql_cache_pause`).
+
+Four rules make a reused statement equal to a new one:
+
+- A cursor takes the statement out of its place, so each has one user.
+- It returns reset and with its bindings cleared, also after an error.
 - The cursor description is read after the first step. That step recompiles
   a statement whose schema changed, which can add or rename columns.
 - `close`, a new limit or config value, `deserialize` and every callback
-  registration finalize all idle statements. A connection with callbacks
-  keeps none. Without this, `close` would leave the database file open.
+  registration empty the cache. A connection with callbacks keeps nothing,
+  unless the authorizer is the only one: SQLite calls it only while it
+  compiles. Without this, `close` would leave the database file open.
 
 `BPYTHON_OFF=stmt` turns the cache off for connections opened after that.
 
@@ -572,19 +583,30 @@ The protocol is in Blood. The worker moves it to private descriptors above
 open before the first heap is saved, so the audit does not take them for
 leaks. `worker_json` writes the replies without calling any Python code.
 
-Descriptor 1 never leads to the parent, with and without resets. It is an
-unlinked file, so `os.write(1, ..)`, `sys.__stdout__` and child processes
-cannot damage a reply line. After each run `worker_raw_take` empties the file,
-and `worker_raw_add` puts its text behind the other text in `stdout`: up to
-16 MiB, as UTF-8 with replacement characters. With
-`BTEST_WORKER_DEDICATED_FD=1` descriptor 1 is `/dev/null` and the text is
-dropped.
+Descriptors 1 and 2 never lead to the parent, with and without resets. Each
+is an unlinked file opened for appending, so `os.write(1, ..)` and child
+processes cannot damage a reply line. For each run `_open_streams` puts new
+`sys.stdout` and `sys.stderr` objects on the same descriptors. All text thus
+keeps the order in which it was written. The buffers are those of `python
+file.py > out`, and `pytest` mode has none. After each run `worker_raw_take`
+empties the files, and `worker_raw_add` puts their text into the reply: up to
+16 MiB each, as UTF-8 with replacement characters. Without a writable
+temporary directory, descriptor 1 is `/dev/null` and what Python prints stays
+in memory. What is printed between two runs, and what ends the worker, goes
+to the standard error of the parent.
+
+A runner module makes its own reply, and may replace `sys.stdout`. The text of
+the files comes after the text in that reply. `BTEST_WORKER_DEDICATED_FD=1`
+leaves it out, for a parent such as `btest` whose runner makes complete replies.
 
 With `BPYTHON_OFF=reset`, or on a host that cannot map the heap, the heap
 stays and `_restore_state` puts back what it knows: modules, classes and
 functions of the worker, `logging`, `csv`, the decimal context, signal
-handlers, the umask and more. There is no audit then, so leaked threads,
-descriptors and `os.putenv` stay.
+handlers, the umask and more. The same audit runs after each reply
+(`watch_check`) and replaces the process for the same reasons. A file in an
+object that waits for the collector is no leak, so the audit collects and
+looks again before it decides. A runner with a `shutdown` function gets no
+audit, because a new process would lose the state that it asked to keep.
 
 `{"cmd": "ping"}` tells how it goes: `reset` holds `on`, `runs`, `last_us`
 (the last reset), `replaced` and `why`.
@@ -615,7 +637,10 @@ CPython's unmodified `importlib._bootstrap`,
 `importlib._bootstrap_external`, and `site` (unless `-S` is passed) to
 populate `sys.meta_path`, `sys.path_hooks`, and standard `ModuleSpec`
 machinery, with PEP 578 `sys.audit` hooks active across startup, imports,
-compilation, and runtime events. Both `.py` source files (compiled by
+compilation, and runtime events. This waits until a program needs it. Modules
+that the interpreter loaded before get their loaders then
+(`importlib_adopt_modules`), and reading a loader that is still missing starts
+it, with and without a heap image. Both `.py` source files (compiled by
 `src/comp/`) and up-to-date `__pycache__/*.cpython-312.pyc` files are
 supported. In addition, `compile_bytes()` (`src/comp/driver.blood`)
 maintains a transparent, content-addressed native bytecode cache

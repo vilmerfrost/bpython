@@ -681,6 +681,11 @@ const FCNTL_F_GETPIPE_SZ: i64 = 1032
 const FCNTL_F_ADD_SEALS: i64 = 1033
 const FCNTL_F_GET_SEALS: i64 = 1034
 
+// Only macOS has these.
+const FCNTL_F_NOCACHE: i64 = 48
+const FCNTL_F_GETPATH: i64 = 50
+const FCNTL_F_FULLFSYNC: i64 = 51
+
 const FCNTL_FD_CLOEXEC: i64 = 1
 const FCNTL_F_RDLCK: i64 = 0
 const FCNTL_F_WRLCK: i64 = 1
@@ -764,7 +769,11 @@ pub fn fcntl_mod_init(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "F_SETOWN", imm(if is_mac { 6 } else { FCNTL_F_SETOWN }))
     dict_put_text(w, mut t, d, "F_GETOWN", imm(if is_mac { 5 } else { FCNTL_F_GETOWN }))
     dict_put_text(w, mut t, d, "F_DUPFD_CLOEXEC", imm(fcntl_f_dupfd_cloexec()))
-    if !is_mac {
+    if is_mac {
+        dict_put_text(w, mut t, d, "F_NOCACHE", imm(FCNTL_F_NOCACHE))
+        dict_put_text(w, mut t, d, "F_GETPATH", imm(FCNTL_F_GETPATH))
+        dict_put_text(w, mut t, d, "F_FULLFSYNC", imm(FCNTL_F_FULLFSYNC))
+    } else {
         dict_put_text(w, mut t, d, "F_SETSIG", imm(FCNTL_F_SETSIG))
         dict_put_text(w, mut t, d, "F_GETSIG", imm(FCNTL_F_GETSIG))
         dict_put_text(w, mut t, d, "F_OFD_GETLK", imm(FCNTL_F_OFD_GETLK))
