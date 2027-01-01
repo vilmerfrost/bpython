@@ -369,6 +369,449 @@ test "EB_TRACE_SYNC ignores detached threads and re-arms on attach" {
     }
 }
 
+// ---- thread mode: every interleaving of a small model ------------------
+//
+// Three threads attach, work, reach safepoints, collect, detach and exit.
+// Each step is one section under `G_STW_LOCK` or one semaphore wait, and the
+// decisions come from the functions that the real code uses.
+
+const MT_OUT: u64 = 0      // detached
+const MT_ACK: u64 = 1      // stopped the world, waits until it is alone
+const MT_PARKED: u64 = 2
+const MT_IDLE: u64 = 3     // attached, between two heap operations
+const MT_PLAIN: u64 = 4    // in an operation that saw an unshared world
+const MT_ATOMIC: u64 = 5   // in an operation that saw a shared world
+const MT_DONE: u64 = 6
+
+@derive(Copy)
+struct ModeModel {
+    pc: [u64; 3]
+    active: u64
+    parked: u64
+    permits: u64
+    acks: u64
+    stopped: bool
+    shared: bool
+}
+
+fn mm_key(s: ModeModel) -> u64 {
+    let k: u64 = 0
+    for p in s.pc { k = (k << 3) | p }
+    k = (((k << 3 | s.active) << 3 | s.parked) << 3 | s.permits) << 3 | s.acks
+    (k << 2) | (if s.stopped { 2u64 } else { 0 }) | (if s.shared { 1u64 } else { 0 })
+}
+
+fn mm_mode(s: ModeModel) -> u64 {
+    MODE_WORKERS | (if s.shared { MODE_SHARED } else { 0 })
+}
+
+fn mm_out(mut s: ModeModel, i: u64, pc: u64) {
+    s.pc[i] = pc
+    s.active -= 1
+    if pc == MT_PARKED { s.parked += 1 }
+    if s.stopped && s.active == 1 { s.acks += 1 }
+}
+
+fn mm_leave(mut s: ModeModel, i: u64) {
+    s.active += s.parked
+    s.permits += s.parked
+    s.parked = 0
+    s.stopped = false
+    if s.active > 1 { s.shared = true }
+    s.pc[i] = MT_IDLE
+}
+
+/// The state after thread `i` takes its `n`th possible step, or `.None`.
+fn mm_step(from: ModeModel, i: u64, n: u64, broken: bool) -> Option<ModeModel> {
+    let s = from
+    match s.pc[i] {
+        MT_OUT => {
+            if n == 1 { s.pc[i] = MT_DONE; return .Some(s) }
+            if n > 1 { return .None }
+            match mode_attach_step(mm_mode(s), s.active, s.stopped) {
+                .Park => { s.pc[i] = MT_PARKED; s.parked += 1 }
+                .Join => { s.pc[i] = MT_IDLE; s.active += 1 }
+                .Stop => {
+                    s.active += 1
+                    if broken {
+                        s.pc[i] = MT_IDLE
+                    } else {
+                        s.pc[i] = MT_ACK
+                        s.stopped = true
+                    }
+                }
+            }
+        }
+        MT_ACK => {
+            if n > 0 || s.acks == 0 { return .None }
+            s.acks -= 1
+            mm_leave(mut s, i)
+        }
+        MT_PARKED => {
+            if n > 0 || s.permits == 0 { return .None }
+            s.permits -= 1
+            s.pc[i] = MT_IDLE
+        }
+        MT_IDLE => match n {
+            0 => { s.pc[i] = if s.shared { MT_ATOMIC } else { MT_PLAIN } }
+            1 => { mm_out(mut s, i, MT_OUT) }
+            2 => {
+                // A safepoint, long after the last time two were attached.
+                if s.stopped {
+                    mm_out(mut s, i, MT_PARKED)
+                } else if mode_can_settle(mm_mode(s), s.active, MODE_SETTLE_NS) {
+                    s.shared = false
+                }
+            }
+            3 => {
+                // A collection.
+                if !s.shared { return .None }
+                if s.stopped {
+                    mm_out(mut s, i, MT_PARKED)
+                } else {
+                    s.stopped = true
+                    if s.active > 1 { s.pc[i] = MT_ACK } else { mm_leave(mut s, i) }
+                }
+            }
+            _ => { return .None }
+        },
+        MT_PLAIN | MT_ATOMIC => {
+            if n > 0 { return .None }
+            s.pc[i] = MT_IDLE
+        }
+        _ => { return .None }
+    }
+    .Some(s)
+}
+
+/// What is wrong in `s`, or "".
+fn mm_wrong(s: ModeModel) -> str {
+    let working: u64 = 0
+    let plain: u64 = 0
+    for p in s.pc {
+        if p == MT_PLAIN || p == MT_ATOMIC { working += 1 }
+        if p == MT_PLAIN { plain += 1 }
+    }
+    if plain > 0 && working > 1 { return "unshared work next to another thread" }
+    if s.active > 1 && !s.stopped && !s.shared { return "two attached, not shared" }
+    ""
+}
+
+/// Visits every state. Returns how many there are and the first fault.
+fn mm_explore(broken: bool) -> (u64, str) {
+    let first = ModeModel {
+        pc: [MT_IDLE, MT_OUT, MT_OUT], active: 1, parked: 0, permits: 0,
+        acks: 0, stopped: false, shared: true,
+    }
+    let seen: Map<u64, u64> = Map.new()
+    let todo: Vec<ModeModel> = [first]
+    seen.insert(mm_key(first), 1)
+    let at: u64 = 0
+    while at < todo.len() {
+        let s = todo[at]
+        at += 1
+        let wrong = mm_wrong(s)
+        if wrong != "" { return (at, wrong) }
+        let moves: u64 = 0
+        let done: u64 = 0
+        for i in 0..3u64 {
+            if s.pc[i] == MT_DONE { done += 1 }
+            for n in 0..4u64 {
+                if mm_step(s, i, n, broken) is .Some(next) {
+                    moves += 1
+                    let key = mm_key(next)
+                    if (seen.get(key) ?? 0) == 0 {
+                        seen.insert(key, 1)
+                        todo.push(next)
+                    }
+                }
+            }
+        }
+        if moves == 0 && done < 3 { return (at, "deadlock") }
+    }
+    (at, "")
+}
+
+test "thread mode: no interleaving mixes unshared work or deadlocks" {
+    let (states, wrong) = mm_explore(false)
+    assert wrong == ""
+    assert states > 200
+    // The model can tell: without the stop, two threads meet unshared.
+    let (_, planted) = mm_explore(true)
+    assert planted != ""
+}
+
+test "thread mode: pins, settle time and steps" {
+    let m = mode_mark_shared(MODE_WORKERS, 5_000_000)
+    assert !mode_can_settle(m, 1, 5_000_000)
+    assert mode_can_settle(m, 1, 5_000_000 + MODE_SETTLE_NS)
+    assert !mode_can_settle(m, 2, 5_000_000 + MODE_SETTLE_NS)
+    let p = mode_pin(mode_pin(m))
+    assert !mode_wants_poll(p, 1)
+    assert mode_unpin(mode_unpin(p)) == m
+    assert mode_unpin(m) == m
+    // A lock holder that detaches from an unshared world shares it.
+    assert (mode_pin(MODE_WORKERS) & MODE_SHARED) != 0
+    assert mode_attach_step(MODE_WORKERS, 1, false) is .Stop
+    assert mode_attach_step(MODE_WORKERS, 0, false) is .Join
+    assert mode_attach_step(m, 3, false) is .Join
+    assert mode_attach_step(MODE_WORKERS, 1, true) is .Park
+    assert mode_attach_step(0, 1, false) is .Join
+}
+
+// ---- thread mode: real threads -----------------------------------------
+
+const MW_PHASE: u64 = 0
+const MW_COUNT: u64 = 1
+const MW_PLAIN: u64 = 2   // additions made without an atomic
+const MW_LIST: u64 = 3
+
+/// What a test worker does after it attached.
+@derive(Copy)
+enum ModeJob {
+    /// Goes away, comes back in phase 2, notes whether the world is shared.
+    Return,
+    /// The same, but holds the lock of the list at `MW_LIST` while away.
+    ReturnLocked,
+    /// Adds to the counter `rounds` times.
+    Count { rounds: u64 },
+}
+
+linear struct ModeWorkerArg {
+    owner: WorldOwner
+    tid: u64
+    at: u64
+    job: ModeJob
+}
+
+/// Waits up to 10 s for a phase, at a safepoint when `t` is attached.
+fn mode_wait(w: World, mut t: Thread, at: u64, phase: u64) -> bool needs { Sys } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while ld_acq(w, at + MW_PHASE) < phase {
+        if std.sys.Clock.now() > end { return false }
+        mode_safepoint(w, mut t)
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000 })
+    }
+    true
+}
+
+fn mode_safepoint(w: World, mut t: Thread) needs { Sys } {
+    if (ld_acq(w, G_EVAL_BREAKER) & EB_STOP_WORLD) != 0 { stw_poll(w, mut t) }
+}
+
+/// Reaches safepoints for up to `ms`, until the world is unshared.
+fn mode_settles(w: World, mut t: Thread, ms: u64) -> bool needs { Sys } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while world_shared(w) {
+        if std.sys.Clock.now() > end { return false }
+        mode_safepoint(w, mut t)
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000 })
+    }
+    true
+}
+
+/// Adds to the counter as runtime code does: plainly in an unshared world,
+/// atomically in a shared one. A mode that lies loses additions.
+fn mode_count(w: World, mut t: Thread, at: u64, rounds: u64) needs { Sys } {
+    let l = ldv(w, at + MW_LIST)
+    for i in 0..rounds {
+        if world_shared(w) {
+            let _ = mem_add(w, at + MW_COUNT, 1)
+        } else {
+            st(w, at + MW_COUNT, ld(w, at + MW_COUNT) + 1)
+            st(w, at + MW_PLAIN, ld(w, at + MW_PLAIN) + 1)
+        }
+        incref(w, t, l)
+        if (i & 7) == 0 { mode_safepoint(w, mut t) }
+        decref(w, mut t, l)
+        if (i & 63) == t.tid {
+            thread_detach(w, mut t)
+            if (i & 1023) == t.tid {
+                std.sys.Clock.sleep(std.time.Duration { ns: 400_000 })
+            }
+            thread_attach(w, mut t)
+        }
+    }
+}
+
+fn mode_worker(move arg: ModeWorkerArg) needs { Sys } {
+    let ModeWorkerArg { owner, tid, at, job } = move arg
+    std.sync.Shared.with(owner.inner, { w =>
+        let t = Thread.new(tid)
+        defer Thread.release(move t)
+        t.attached = false
+        thread_attach(w, mut t)
+        thread_init(w, mut t)
+        if job is .Count { rounds } {
+            mode_count(w, mut t, at, rounds)
+        } else {
+            let l = ld(w, at + MW_LIST)
+            let lk = if job is .ReturnLocked { obj_lock(w, mut t, l) } else { false }
+            thread_detach(w, mut t)
+            st_rel(w, at + MW_PHASE, 1)
+            let _ = mode_wait(w, mut t, at, 2)
+            thread_attach(w, mut t)
+            st(w, at + MW_COUNT, if world_shared(w) { 1 } else { 2 })
+            obj_unlock(w, mut t, l, lk)
+            st_rel(w, at + MW_PHASE, 3)
+        }
+        thread_unregister_state(w, mut t)
+        alloc_flush_thread(w, mut t)
+        thread_exit_worker(w, mut t)
+    })
+    WorldOwner.release(move owner)
+}
+
+/// Starts one worker. `.None` when the host has no thread left.
+fn mode_spawn(w: World, owner: WorldOwner, tid: u64, at: u64, job: ModeJob)
+    -> Option<std.sys.Thread<()>> needs { Sys } {
+    thread_enter_worker_spawn(w)
+    let arg = ModeWorkerArg { owner: WorldOwner.share(owner), tid, at, job }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, mode_worker) {
+        .Ok(th) => .Some(move th),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: back, .. } = move err
+            let ModeWorkerArg { owner: ro, .. } = move back
+            WorldOwner.release(move ro)
+            thread_rollback_worker_spawn(w)
+            .None
+        }
+    }
+}
+
+/// Joins while detached, so that the worker can attach to finish.
+fn mode_join(w: World, mut t: Thread, move th: Option<std.sys.Thread<()>>)
+    -> bool needs { Sys } {
+    thread_detach(w, mut t)
+    let ok = match move th {
+        .Some(h) => { let _ = std.sys.Thread.join(move h); true }
+        .None => false,
+    }
+    thread_attach(w, mut t)
+    ok
+}
+
+/// Runs `job` in one worker while main watches the mode. Returns what main
+/// saw: settled while the worker was away, the mode the worker found.
+fn mode_scene(job: ModeJob, off: u64) -> (bool, u64, bool) needs { Sys } {
+    let owner = WorldOwner.new_with_env(1 << 20, std.sys.EnvMap.empty())
+    let out = std.sync.Shared.with(owner.inner, { w =>
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        switches_set(w, off)
+        let at = alloc_words(w, mut t, PRE_PLAIN, 4)
+        for i in 0..4u64 { st(w, at + i, 0) }
+        let l = list_new(w, mut t)
+        stv(w, at + MW_LIST, l)
+        let th = mode_spawn(w, owner, 2, at, job)
+        let arrived = mode_wait(w, mut t, at, 1)
+        let settled = mode_settles(w, mut t, if off == 0 && job is .Return { 5000 } else { 5 })
+        let fine = arrived && world_has_workers(w)
+        if settled {
+            // Object locks stay real, and a long native call shares again.
+            let lk = obj_lock(w, mut t, l.bits)
+            fine = fine && lk && (ld(w, l.bits + OB_SHARED) & OBF_LOCKED) != 0
+            obj_unlock(w, mut t, l.bits, lk)
+            world_share_ahead(w, mut t, 1)
+            fine = fine && !world_shared(w)
+            world_share_ahead(w, mut t, std.u64.MAX)
+            fine = fine && world_shared(w) && mode_settles(w, mut t, 5000)
+        }
+        st_rel(w, at + MW_PHASE, 2)
+        fine = mode_wait(w, mut t, at, 3) && fine
+        let found = ld(w, at + MW_COUNT)
+        fine = mode_join(w, mut t, move th) && fine
+        fine = fine && !world_has_workers(w) && ld(w, G_ACTIVE_THREADS) == 1
+        thread_try_unlatch(w, t)
+        fine = fine && ld(w, G_THREADED) == 0
+            && (ld(w, G_EVAL_BREAKER) & EB_STOP_WORLD) == 0
+        decref(w, mut t, l)
+        (settled, found, fine)
+    })
+    WorldOwner.release(move owner)
+    out
+}
+
+test "thread mode: a waiting worker leaves the world unshared until it returns" {
+    provide { Sys } {
+        let (settled, found, fine) = mode_scene(.Return, 0)
+        assert settled
+        assert found == 1
+        assert fine
+    }
+}
+
+test "thread mode: a waiting worker that holds an object lock keeps it shared" {
+    provide { Sys } {
+        let (settled, found, fine) = mode_scene(.ReturnLocked, 0)
+        assert !settled
+        assert found == 1
+        assert fine
+    }
+}
+
+test "thread mode: BPYTHON_OFF=latch keeps the world shared while workers live" {
+    provide { Sys } {
+        let (settled, found, fine) = mode_scene(.Return, OFF_LATCH)
+        assert !settled
+        assert found == 1
+        assert fine
+    }
+}
+
+test "thread mode: no addition or reference is lost while threads come and go" {
+    provide { Sys } {
+        let rounds: u64 = 40_000
+        for off in [0u64, OFF_LATCH] {
+            let owner = WorldOwner.new_with_env(1 << 20, std.sys.EnvMap.empty())
+            let (sum, refs, active, plain) = std.sync.Shared.with(owner.inner, { w =>
+                let t = test_thread(w)
+                defer Thread.release(move t)
+                switches_set(w, off)
+                let at = alloc_words(w, mut t, PRE_PLAIN, 4)
+                for i in 0..4u64 { st(w, at + i, 0) }
+                let l = list_new(w, mut t)
+                stv(w, at + MW_LIST, l)
+                let a = mode_spawn(w, owner, 2, at, .Count { rounds })
+                let b = mode_spawn(w, owner, 3, at, .Count { rounds })
+                let c = mode_spawn(w, owner, 4, at, .Count { rounds: rounds / 4 })
+                mode_count(w, mut t, at, rounds)
+                let ja = mode_join(w, mut t, move a)
+                let jb = mode_join(w, mut t, move b)
+                let jc = mode_join(w, mut t, move c)
+                let refs = if ja && jb && jc { refcount(w, l.bits) } else { 0 }
+                decref(w, mut t, l)
+                (ld(w, at + MW_COUNT), refs, ld(w, G_ACTIVE_THREADS),
+                    ld(w, at + MW_PLAIN))
+            })
+            WorldOwner.release(move owner)
+            assert sum == rounds * 3 + rounds / 4
+            assert refs == 1
+            assert active == 1
+            // The plain path has to have run, or this proves nothing.
+            assert (plain > 0) == (off == 0)
+        }
+    }
+}
+
+test "releasing a world ends a parked signal pump" {
+    provide { Sys } {
+        let owner = WorldOwner.new_with_env(1 << 22, std.sys.EnvMap.empty())
+        let pump = std.sync.Shared.with(owner.inner, { w =>
+            let t = Thread.new_with_owner(1, WorldOwner.share(owner))
+            defer Thread.release(move t)
+            runtime_init(w, mut t, 1 << 22, 7)
+            let started = signal_ensure_pump(w, t)
+            // Long enough for the pump to go to sleep with no deadline. On
+            // Linux that wait has no timeout, so only a wakeup ends it.
+            world_yield_wait(w, 20_000_000)
+            started
+        })
+        WorldOwner.release(move owner)
+        assert pump
+    }
+}
+
 test "signal_ensure_pump sets EB_CHILD_SIG fallback when pump cannot spawn" {
     provide { Sys } {
         let w = test_world()

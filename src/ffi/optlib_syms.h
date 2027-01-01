@@ -204,6 +204,7 @@ static const bp_opt_sym_t bp_opt_syms[] = {
     X(sqlite3_blob_write) \
     X(sqlite3_busy_timeout) \
     X(sqlite3_changes64) \
+    X(sqlite3_clear_bindings) \
     X(sqlite3_close_v2) \
     X(sqlite3_column_blob) \
     X(sqlite3_column_bytes) \
@@ -282,6 +283,7 @@ static const bp_opt_sym_t bp_opt_syms[] = {
 #define sqlite3_blob_write (*bp_opt_p_sqlite3_blob_write)
 #define sqlite3_busy_timeout (*bp_opt_p_sqlite3_busy_timeout)
 #define sqlite3_changes64 (*bp_opt_p_sqlite3_changes64)
+#define sqlite3_clear_bindings (*bp_opt_p_sqlite3_clear_bindings)
 #define sqlite3_close_v2 (*bp_opt_p_sqlite3_close_v2)
 #define sqlite3_column_blob (*bp_opt_p_sqlite3_column_blob)
 #define sqlite3_column_bytes (*bp_opt_p_sqlite3_column_bytes)

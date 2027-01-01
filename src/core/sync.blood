@@ -6,17 +6,118 @@ const SPIN_LIMIT: u64 = 64
 const SPIN_YIELD_NS: i64 = 50_000
 
 // ---- thread mode -------------------------------------------------------
+//
+// `G_THREADED` is 0 while no worker thread exists. With workers it holds
+// three fields, which change only under `G_STW_LOCK`:
+//
+//   bit 0       MODE_SHARED: several attached threads may run at once
+//   bit 1       MODE_WORKERS: worker threads exist
+//   bits 2-15   pins: detached threads that hold an object lock
+//   bits 16-63  the last moment two threads were attached, in 65 us units
+//
+// The mode follows the ATTACHED threads, so workers that sleep or wait cost
+// the one that runs nothing. These rules keep it safe:
+//
+// - Two attached threads imply MODE_SHARED. A thread that attaches to an
+//   unshared world next to a running one first stops it at a safepoint.
+// - Only the sole attached thread leaves shared mode, at a safepoint, once
+//   it has been alone for `MODE_SETTLE_NS` and no pins are left.
+// - So the mode can only change under a thread at a safepoint or while it is
+//   detached. Code must not carry an answer across a call that can run
+//   Python.
+
+const MODE_SHARED: u64 = 1
+const MODE_WORKERS: u64 = 2
+const MODE_PIN: u64 = 4
+const MODE_PINS: u64 = 0xFFFC
+const MODE_STAMP: u64 = 0xFFFF_FFFF_FFFF_0000
+
+/// How long a thread must have been alone before the world stops being
+/// shared. Threads that take turns faster than this never pay for a stop.
+const MODE_SETTLE_NS: u64 = 262_144
 
 /// Whether another thread may touch the heap right now, so that shared
 /// state needs atomics and locks. This is the only way to ask: no caller
 /// reads `G_THREADED`, so the rule can change here alone.
 @inline(always)
-pub fn world_shared(w: World) -> bool { ld(w, G_THREADED) != 0 }
+pub fn world_shared(w: World) -> bool {
+    (ld(w, G_THREADED) & MODE_SHARED) != 0
+}
 
 /// `world_shared` with acquire ordering, for callers that go on to read
 /// what the thread that changed the mode wrote before it.
 @inline(always)
-pub fn world_shared_acq(w: World) -> bool { ld_acq(w, G_THREADED) != 0 }
+pub fn world_shared_acq(w: World) -> bool {
+    (ld_acq(w, G_THREADED) & MODE_SHARED) != 0
+}
+
+/// Whether worker threads exist, also when all of them are detached. Ask
+/// this, not `world_shared`, before blocking on something that another
+/// thread has to finish.
+@inline
+pub fn world_has_workers(w: World) -> bool {
+    ld_acq(w, G_LIVE_WORKERS) != 0
+}
+
+/// What `thread_attach` has to do, given the state under `G_STW_LOCK`.
+@derive(Copy)
+enum AttachStep {
+    /// Another thread stopped the world: wait until it resumes.
+    Park,
+    /// Count this thread as attached and go on.
+    Join,
+    /// Stop the one running thread first, because it works unshared.
+    Stop,
+}
+
+fn mode_attach_step(mode: u64, active: u64, stopped: bool) -> AttachStep {
+    if stopped { return .Park }
+    if active != 0 && (mode & (MODE_SHARED | MODE_WORKERS)) == MODE_WORKERS {
+        return .Stop
+    }
+    .Join
+}
+
+/// Whether the sole attached thread has to visit `stw_poll` again, because
+/// only it can end shared mode.
+fn mode_wants_poll(mode: u64, active: u64) -> bool {
+    active == 1 && (mode & MODE_PINS) == 0
+        && (mode & (MODE_SHARED | MODE_WORKERS))
+            == (MODE_SHARED | MODE_WORKERS)
+}
+
+/// Whether shared mode may end at this safepoint of an attached thread.
+fn mode_can_settle(mode: u64, active: u64, now: u64) -> bool {
+    mode_wants_poll(mode, active)
+        && now.wrapping_sub(mode & MODE_STAMP) >= MODE_SETTLE_NS
+}
+
+/// Shared mode with its clock restarted at `now`.
+fn mode_mark_shared(mode: u64, now: u64) -> u64 {
+    (now & MODE_STAMP) | (mode & MODE_PINS) | (mode & MODE_WORKERS)
+        | MODE_SHARED
+}
+
+/// The mode after a thread that holds object locks detached. Others have to
+/// see those locks, so the world stays shared until it is back.
+fn mode_pin(mode: u64) -> u64 { (mode + MODE_PIN) | MODE_SHARED }
+
+fn mode_unpin(mode: u64) -> u64 {
+    if (mode & MODE_PINS) == 0 { mode } else { mode - MODE_PIN }
+}
+
+/// Arms or clears the safepoint request that lets the sole attached thread
+/// end shared mode. The caller holds `G_STW_LOCK` and no stop is active.
+fn mode_poke_locked(w: World) {
+    let want = !switched_off(w, OFF_LATCH)
+        && mode_wants_poll(ld(w, G_THREADED), ld(w, G_ACTIVE_THREADS))
+    let armed = (ld(w, G_EVAL_BREAKER) & EB_STOP_WORLD) != 0
+    if want && !armed {
+        let _ = mem_or(w, G_EVAL_BREAKER, EB_STOP_WORLD)
+    } else if !want && armed {
+        let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_STOP_WORLD)
+    }
+}
 
 // ---- spinlocks ---------------------------------------------------------
 
@@ -41,13 +142,15 @@ pub fn spin_unlock(w: World, slot: u64) {
 
 // ---- reentrant per-object locks ----------------------------------------
 
-/// Acquires the per-object lock in `OB_SHARED` when multi-threading is
-/// active. Returns `true` when this call acquired the lock (so the
-/// matching `obj_unlock` must release it), or `false` in single-threaded
-/// mode or on a reentrant acquisition by the same thread.
+/// Acquires the per-object lock in `OB_SHARED` while worker threads exist.
+/// Returns `true` when this call acquired the lock (so the matching
+/// `obj_unlock` must release it), or `false` without workers or on a
+/// reentrant acquisition by the same thread. An unshared world with workers
+/// takes the lock too: a callback in the critical section may let another
+/// thread attach.
 @inline
 pub fn obj_lock(w: World, mut t: Thread, a: u64) -> bool {
-    if !world_shared(w) { return false }
+    if ld(w, G_THREADED) == 0 { return false }
     for held in t.locks {
         if held == a { return false }
     }
@@ -110,28 +213,46 @@ pub fn obj_unlock_leaf(w: World, a: u64, locked: bool) {
 
 // ---- stop-the-world (STW) protocol -------------------------------------
 
-/// Detaches `t` before entering a blocking operation (sleep, lock wait)
-/// or on thread exit, so STW GC never waits on a blocked thread.
-pub fn thread_detach(w: World, mut t: Thread) {
-    if !t.attached { return }
+/// Takes `t` out of the attached threads. The caller holds `G_STW_LOCK`.
+fn detach_locked(w: World, mut t: Thread) needs { Sys } {
     t.attached = false
-    spin_lock(w, G_STW_LOCK)
     let rem = ld(w, G_ACTIVE_THREADS) - 1
     st(w, G_ACTIVE_THREADS, rem)
-    if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
+    let mode = ld(w, G_THREADED)
+    if mode != 0 {
+        if t.locks.len() != 0 { mode = mode_pin(mode) }
+        if rem == 1 && (mode & MODE_SHARED) != 0 {
+            mode = mode_mark_shared(mode, std.sys.Clock.now())
+        }
+        st_rel(w, G_THREADED, mode)
+    }
+    if ld(w, G_STW_ACTIVE) == 0 {
+        mode_poke_locked(w)
+    } else if rem == 1 {
         world_stw_ack_release(w, 1)
     }
+}
+
+/// Detaches `t` before entering a blocking operation (sleep, lock wait)
+/// or on thread exit, so STW GC never waits on a blocked thread. Detached
+/// code must not touch the heap.
+pub fn thread_detach(w: World, mut t: Thread) needs { Sys } {
+    if !t.attached { return }
+    spin_lock(w, G_STW_LOCK)
+    detach_locked(w, mut t)
     spin_unlock(w, G_STW_LOCK)
     thread_detach_trace_sync(w, t)
 }
 
-/// Registers a newly spawned worker and latches multi-threaded mode before
-/// spawning the OS thread.
-pub fn thread_enter_worker_spawn(w: World) {
+/// Registers a newly spawned worker and enters shared mode before spawning
+/// the OS thread, so that threads started together need no stop each.
+pub fn thread_enter_worker_spawn(w: World) needs { Sys } {
     spin_lock(w, G_STW_LOCK)
     st(w, G_LIVE_WORKERS, ld(w, G_LIVE_WORKERS) + 1)
-    st_rel(w, G_THREADED, 1)
+    st_rel(w, G_THREADED, mode_mark_shared(ld(w, G_THREADED) | MODE_WORKERS,
+        std.sys.Clock.now()))
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_UNLATCH)
+    if ld(w, G_STW_ACTIVE) == 0 { mode_poke_locked(w) }
     spin_unlock(w, G_STW_LOCK)
 }
 
@@ -148,16 +269,9 @@ pub fn thread_rollback_worker_spawn(w: World) {
 
 /// Final worker detach and unlatch trigger, called after the worker has
 /// finished all object decrefs and flushed its thread allocator cache.
-pub fn thread_exit_worker(w: World, mut t: Thread) {
+pub fn thread_exit_worker(w: World, mut t: Thread) needs { Sys } {
     spin_lock(w, G_STW_LOCK)
-    if t.attached {
-        t.attached = false
-        let rem = ld(w, G_ACTIVE_THREADS) - 1
-        st(w, G_ACTIVE_THREADS, rem)
-        if ld(w, G_STW_ACTIVE) != 0 && rem == 1 {
-            world_stw_ack_release(w, 1)
-        }
-    }
+    if t.attached { detach_locked(w, mut t) }
     let live = ld(w, G_LIVE_WORKERS) - 1
     st(w, G_LIVE_WORKERS, live)
     if live == 0 {
@@ -172,36 +286,60 @@ pub fn is_main_thread(w: World, t: Thread) -> bool {
     t.tid == ld(w, G_MAIN_TID)
 }
 
-/// Restores single-threaded fast paths at a main-thread safepoint once all
-/// spawned worker threads have exited.
+/// Forgets the worker mode at a main-thread safepoint once all spawned
+/// worker threads have exited, so that object locks cost nothing again.
 pub fn thread_try_unlatch(w: World, t: Thread) {
     if !is_main_thread(w, t) || t.locks.len() != 0 { return }
     spin_lock(w, G_STW_LOCK)
     let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_UNLATCH)
     if ld(w, G_LIVE_WORKERS) == 0 && ld(w, G_STW_ACTIVE) == 0 {
         st_rel(w, G_THREADED, 0)
+        mode_poke_locked(w)
     }
     spin_unlock(w, G_STW_LOCK)
 }
 
-fn thread_attach_inner(w: World, mut t: Thread) {
+fn thread_attach_inner(w: World, mut t: Thread) needs { Sys } {
     spin_lock(w, G_STW_LOCK)
-    if ld(w, G_STW_ACTIVE) == 0 {
-        st(w, G_ACTIVE_THREADS, ld(w, G_ACTIVE_THREADS) + 1)
-        t.attached = true
-        spin_unlock(w, G_STW_LOCK)
-        return
+    let mode = ld(w, G_THREADED)
+    if t.locks.len() != 0 {
+        mode = mode_unpin(mode)
+        st_rel(w, G_THREADED, mode)
     }
-    st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
-    spin_unlock(w, G_STW_LOCK)
-    world_stw_park_acquire(w, 1)
-    // stw_leave already transferred our G_ACTIVE_THREADS count before waking.
-    t.attached = true
+    let active = ld(w, G_ACTIVE_THREADS)
+    match mode_attach_step(mode, active, ld(w, G_STW_ACTIVE) != 0) {
+        .Park => {
+            st(w, G_STW_PARKED, ld(w, G_STW_PARKED) + 1)
+            spin_unlock(w, G_STW_LOCK)
+            world_stw_park_acquire(w, 1)
+            // stw_leave counted this thread as attached before waking it.
+            t.attached = true
+        }
+        .Join => {
+            st(w, G_ACTIVE_THREADS, active + 1)
+            t.attached = true
+            mode_poke_locked(w)
+            spin_unlock(w, G_STW_LOCK)
+        }
+        .Stop => {
+            // The running thread parks at a safepoint or detaches. Either
+            // way it is outside unshared code when the ack arrives, and
+            // `stw_leave` decides whether the world has to be shared.
+            st(w, G_STW_ACTIVE, 1)
+            st(w, G_ACTIVE_THREADS, active + 1)
+            let _ = mem_or(w, G_EVAL_BREAKER, EB_STOP_WORLD)
+            spin_unlock(w, G_STW_LOCK)
+            world_stw_ack_acquire(w, 1)
+            t.attached = true
+            stw_leave(w, true)
+        }
+    }
 }
 
 /// Re-attaches `t` after a blocking call or at worker start, waiting if
-/// a stop-the-world pause is in progress.
-pub fn thread_attach(w: World, mut t: Thread) {
+/// a stop-the-world pause is in progress. Attaching next to a thread that
+/// runs unshared waits until that thread reaches a safepoint.
+pub fn thread_attach(w: World, mut t: Thread) needs { Sys } {
     if t.attached { return }
     thread_attach_inner(w, mut t)
     thread_attach_trace_sync(w, t)
@@ -225,19 +363,57 @@ fn stw_park_locked(w: World, mut t: Thread) {
 }
 
 /// Safe-point handler called from `pending_work` when `EB_STOP_WORLD` is
-/// armed. Parks the thread until the STW initiator calls `stw_leave`.
-pub fn stw_poll(w: World, mut t: Thread) {
+/// armed. Parks the thread until the STW initiator calls `stw_leave`, or
+/// ends shared mode when `t` has been the only attached thread long enough.
+pub fn stw_poll(w: World, mut t: Thread) needs { Sys } {
     if !t.attached { return }
     spin_lock(w, G_STW_LOCK)
-    if ld(w, G_STW_ACTIVE) == 0 {
+    if ld(w, G_STW_ACTIVE) != 0 {
+        stw_park_locked(w, mut t)
+        return
+    }
+    let mode = ld(w, G_THREADED)
+    if !switched_off(w, OFF_LATCH)
+        && mode_can_settle(mode, ld(w, G_ACTIVE_THREADS), std.sys.Clock.now()) {
+        st_rel(w, G_THREADED, MODE_WORKERS)
+    }
+    mode_poke_locked(w)
+    spin_unlock(w, G_STW_LOCK)
+}
+
+/// Bytes a native call may process before it counts as long.
+const NATIVE_LONG_BYTES: u64 = 65_536
+
+/// Enters shared mode before a native call that works on `bytes` bytes, or
+/// `std.u64.MAX` when it can block. Such a call reaches no safepoint, so in
+/// an unshared world a thread that wakes up would wait for its end. May
+/// park `t`, so the caller must be able to run Python here. A thread that
+/// holds object locks never parks: another one may spin on such a lock and
+/// could then not park either.
+pub fn world_share_ahead(w: World, mut t: Thread, bytes: u64) needs { Sys } {
+    if bytes < NATIVE_LONG_BYTES || !world_has_workers(w) { return }
+    loop {
+        spin_lock(w, G_STW_LOCK)
+        if ld(w, G_STW_ACTIVE) != 0 {
+            if t.locks.len() != 0 {
+                spin_unlock(w, G_STW_LOCK)
+                return
+            }
+            stw_park_locked(w, mut t)
+            continue
+        }
+        st_rel(w, G_THREADED,
+            mode_mark_shared(ld(w, G_THREADED), std.sys.Clock.now()))
+        mode_poke_locked(w)
         spin_unlock(w, G_STW_LOCK)
         return
     }
-    stw_park_locked(w, mut t)
 }
 
 /// Stops all other attached threads. Returns `true` when STW was entered
-/// (and must be matched with `stw_leave`), or `false` when single-threaded.
+/// (and must be matched with `stw_leave`), or `false` in an unshared world:
+/// no other thread is attached there, and none can attach before the caller
+/// reaches a safepoint.
 pub fn stw_enter(w: World, mut t: Thread) -> bool {
     if !world_shared_acq(w) { return false }
     loop {
@@ -260,17 +436,21 @@ pub fn stw_enter(w: World, mut t: Thread) -> bool {
 
 /// Resumes all threads parked by `stw_enter`, handing over their
 /// `G_ACTIVE_THREADS` count atomically before waking so back-to-back
-/// collections cannot starve woken threads.
-pub fn stw_leave(w: World, entered: bool) {
+/// collections cannot starve woken threads. The world becomes shared before
+/// a second thread runs.
+pub fn stw_leave(w: World, entered: bool) needs { Sys } {
     if !entered { return }
     spin_lock(w, G_STW_LOCK)
-    let _ = mem_and(w, G_EVAL_BREAKER, 0xFFFF_FFFF_FFFF_FFFF ^ EB_STOP_WORLD)
     let parked = ld(w, G_STW_PARKED)
     st(w, G_STW_PARKED, 0)
-    if parked > 0 {
-        st(w, G_ACTIVE_THREADS, ld(w, G_ACTIVE_THREADS) + parked)
+    let active = ld(w, G_ACTIVE_THREADS) + parked
+    st(w, G_ACTIVE_THREADS, active)
+    let mode = ld(w, G_THREADED)
+    if active > 1 && mode != 0 {
+        st_rel(w, G_THREADED, mode_mark_shared(mode, std.sys.Clock.now()))
     }
     st(w, G_STW_ACTIVE, 0)
+    mode_poke_locked(w)
     if parked > 0 {
         world_stw_park_release(w, parked)
     }

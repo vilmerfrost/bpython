@@ -241,7 +241,7 @@ pub const STATIC_BASE: u64 = 256
 // ---- object header -----------------------------------------------------
 
 /// Reference count (`>= IMMORTAL_REF` marks an immortal object). Non-atomic
-/// when `!world_shared(w)`; atomic `fetch_add` when worker threads exist.
+/// when `!world_shared(w)`; atomic `fetch_add` in a shared world.
 pub const OB_REF: u64 = 0
 /// Per-object lock bit (`OBF_LOCKED`) and object flags (`OBF_*`), updated
 /// atomically.

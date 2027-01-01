@@ -186,7 +186,17 @@ pub fn Thread.new_with_owner(tid: u64, move owner: WorldOwner) -> Thread {
     move t
 }
 
-pub fn Thread.release(move t: Thread) {
+/// Frees `t`. The main thread first ends the helper threads of its world:
+/// whoever lets go of the last `WorldOwner` joins them, and they only end
+/// while something still wakes them.
+pub fn Thread.release(move t: Thread) needs { Sys } {
+    if t.world_owner.len() > 0 {
+        let owner = WorldOwner.share(t.world_owner[0])
+        std.sync.Shared.with(owner.inner, { w =>
+            if is_main_thread(w, t) { world_helpers_stop(w, mut t, owner) }
+        })
+        WorldOwner.release(move owner)
+    }
     let Thread { world_owner, .. } = move t
     for o in move world_owner {
         WorldOwner.release(move o)

@@ -167,6 +167,7 @@ pub fn bz2_comp_compress(w: World, mut t: Thread, slf: Val, data_v: Val) -> Val
     if h == 0 {
         fail value_error(w, mut t, "Compressor has not been initialized")
     }
+    world_share_ahead(w, mut t, data.len())
     let rc = Bz2Host.compress(h, data.view_of())
     if rc != BZ2_OK {
         fail bz2_raise_code(w, mut t, rc, false)
@@ -183,6 +184,7 @@ pub fn bz2_comp_flush(w: World, mut t: Thread, slf: Val) -> Val
     if h == 0 {
         fail value_error(w, mut t, "Compressor has not been initialized")
     }
+    world_share_ahead(w, mut t, std.u64.MAX)
     let rc = Bz2Host.flush(h)
     if rc != BZ2_OK {
         fail bz2_raise_code(w, mut t, rc, true)
@@ -244,6 +246,7 @@ pub fn bz2_decomp_decompress(w: World, mut t: Thread, slf: Val, args: Args)
         if data.len() == 0 { return bytes_empty(w) }
         fail value_error(w, mut t, "Decompressor has not been initialized")
     }
+    world_share_ahead(w, mut t, data.len())
     let rc = Bz2Host.decompress(h, data.view_of(), max_len)
     if rc != BZ2_OK {
         obj_unlock(w, mut t, slf.bits, lk)

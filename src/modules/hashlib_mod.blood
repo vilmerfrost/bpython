@@ -285,6 +285,7 @@ pub fn hash_update_m(w: World, mut t: Thread, slf: Val, data_v: Val) -> Val
     let lk = obj_lock(w, mut t, slf.bits)
     defer obj_unlock(w, mut t, slf.bits, lk)
     let h = ld(w, slf.bits + H_HANDLE)
+    world_share_ahead(w, mut t, data.len())
     if HashlibHost.hash_update(h, data.view_of()) != 0 {
         fail value_error(w, mut t, "OpenSSL digest update failed")
     }
@@ -1122,6 +1123,7 @@ pub fn hashlib_pbkdf2_hmac_f(w: World, mut t: Thread, slf: Val, args: Args)
     let v: Vec<u8> = Vec.with_capacity(dkl)
     for _ in 0..dkl { v.push(0) }
     let bb = std.bytes.Bytes.from_vec(move v)
+    world_share_ahead(w, mut t, std.u64.MAX)
     let rc = HashlibHost.pbkdf2_hmac(algo.to_i32(), pw.view_of(),
         salt.view_of(), iters.to_i32(), mut bb.slice_mut(0, dkl))
     if rc != 0 { fail value_error(w, mut t, "OpenSSL PBKDF2 failed") }
@@ -1172,6 +1174,7 @@ pub fn hashlib_scrypt_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let v: Vec<u8> = Vec.with_capacity(dkl)
     for _ in 0..dkl { v.push(0) }
     let bb = std.bytes.Bytes.from_vec(move v)
+    world_share_ahead(w, mut t, std.u64.MAX)
     let rc = HashlibHost.scrypt(pw.view_of(), salt.view_of(), nu, ru, pu,
         limit, mut bb.slice_mut(0, dkl))
     if rc != 0 {

@@ -37,23 +37,28 @@ fn sql_conn_check(w: World, mut t: Thread, ca: u64) -> u64
     h
 }
 
-fn sql_is_dml_prefix(sql: str) -> bool {
-    let bs = std.bytes.of_str(sql)
+fn sql_is_dml_prefix(sql: [u8]) -> bool {
     let i: u64 = 0
-    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n'
-        || bs[i] == '\r') {
+    while i < sql.len() && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\n'
+        || sql[i] == '\r') {
         i += 1
     }
-    let word: Vec<u8> = []
-    while i < bs.len() && word.len() < 8 {
-        let b = bs[i]
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-            word.push(if b >= 'a' && b <= 'z' { b - 32 } else { b })
-            i += 1
-        } else { break }
+    let word = sql[i..]
+    sql_word_is(word, "INSERT") || sql_word_is(word, "UPDATE")
+        || sql_word_is(word, "DELETE") || sql_word_is(word, "REPLACE")
+}
+
+/// Whether `sql` starts with the upper-case keyword `word`, in any case.
+fn sql_word_is(sql: [u8], word: str) -> bool {
+    let want: [u8] = word
+    let n = want.len()
+    if sql.len() < n { return false }
+    for i in 0..n {
+        if (sql[i] & 0xDF) != want[i] { return false }
     }
-    let s = std.text.from_utf8_lossy(word.view_of())
-    s == "INSERT" || s == "UPDATE" || s == "DELETE" || s == "REPLACE"
+    if sql.len() == n { return true }
+    let c = sql[n] & 0xDF
+    c < 'A' || c > 'Z'
 }
 
 fn sql_validate_iso(w: World, mut t: Thread, s: str) -> str
@@ -82,14 +87,14 @@ fn sql_exec_tx_sql(w: World, mut t: Thread, ca: u64, h: u64, cmd: str)
     }
 }
 
-fn sql_begin_tx_if_needed(w: World, mut t: Thread, ca: u64, h: u64, sql: str)
+fn sql_begin_tx_if_needed(w: World, mut t: Thread, ca: u64, h: u64, is_dml: bool)
     needs { Sys } fails { PyErr } {
     let ac = ldi(w, ca + SQLC_AUTOCOMMIT)
     if ac != SQL_LEGACY_TX { return }
     let iso = ldv(w, ca + SQLC_ISO_LEVEL)
     if iso.bits == 0 || iso.bits == NONE.bits { return }
     if SqlHost.get_autocommit(h) == 0 { return }
-    if !sql_is_dml_prefix(sql) { return }
+    if !is_dml { return }
     let iso_s = str_text(w, iso.bits)
     let cmd = if iso_s.len() == 0 { "BEGIN" } else { "BEGIN $iso_s" }
     sql_exec_tx_sql(w, mut t, ca, h, cmd)?
@@ -428,14 +433,20 @@ fn sql_dispatch_cb(w: World, mut t: Thread, ca: u64, h: u64, ev: i32)
     SqlHost.set_reply(h, SVAL_NULL, 0, 0.0, empty)
 }
 
+/// Lets other threads run during a SQLite call. Without workers there is
+/// nobody to let run, and `thread_attach` then finds `t` still attached.
+fn sql_detach(w: World, mut t: Thread) needs { Sys } {
+    if world_has_workers(w) { thread_detach(w, mut t) }
+}
+
 fn sql_prepare_with_cbs(w: World, mut t: Thread, ca: u64, h: u64,
     sql_bytes: [u8]) -> (u64, i32, i64) needs { Sys } {
-    thread_detach(w, mut t)
+    sql_detach(w, mut t)
     let ev = SqlHost.prepare_start(h, sql_bytes)
     thread_attach(w, mut t)
     while ev != SEV_DONE {
         sql_dispatch_cb(w, mut t, ca, h, ev)
-        thread_detach(w, mut t)
+        sql_detach(w, mut t)
         ev = SqlHost.op_continue(h)
         thread_attach(w, mut t)
     }
@@ -447,12 +458,12 @@ fn sql_prepare_with_cbs(w: World, mut t: Thread, ca: u64, h: u64,
 
 fn sql_step_with_cbs(w: World, mut t: Thread, ca: u64, h: u64,
     stmt_h: u64) -> i32 needs { Sys } {
-    thread_detach(w, mut t)
+    sql_detach(w, mut t)
     let ev = SqlHost.step_start(stmt_h)
     thread_attach(w, mut t)
     while ev != SEV_DONE {
         sql_dispatch_cb(w, mut t, ca, h, ev)
-        thread_detach(w, mut t)
+        sql_detach(w, mut t)
         ev = SqlHost.op_continue(h)
         thread_attach(w, mut t)
     }
@@ -697,6 +708,37 @@ fn sql_bind_params_fast(w: World, mut t: Thread, stmt_h: u64, params: Val,
         return
     }
     sql_bind_params(w, mut t, stmt_h, params)?
+}
+
+/// Whether `params` is an exact tuple or list of exact `int`, `float` and
+/// `str` values that no adapter can change.
+fn sql_params_plain(w: World, params: Val) -> bool {
+    if params.bits == 0 || ld_acq(w, G_SQL_BASE_TYPE_ADAPTED) != 0 { return false }
+    let is_tup = is_exact(w, params, T_TUPLE)
+    if !is_tup && !is_exact(w, params, T_LIST) { return false }
+    let n = if is_tup { tuple_len(w, params.bits) } else { list_len(w, params.bits) }
+    for i in 0..n {
+        let v = if is_tup { tuple_get(w, params.bits, i) } else { list_get(w, params.bits, i) }
+        if !v.is_int() && !v.is_float() && !is_exact(w, v, T_STR)
+            && !is_exact(w, v, T_FLOAT) {
+            return false
+        }
+    }
+    true
+}
+
+/// Binds the parameters of one `execute` call.
+fn sql_bind_execute(w: World, mut t: Thread, stmt_h: u64, params: Val)
+    needs { Sys } fails { PyErr } {
+    if !sql_params_plain(w, params) {
+        return sql_bind_params(w, mut t, stmt_h, params)?
+    }
+    let ad_ver: u64 = 0
+    let base_adapted: u64 = 0
+    let has_adapters = false
+    let scratch = std.bytes.Bytes.new()
+    sql_bind_params_fast(w, mut t, stmt_h, params, SqlHost.bind_count(stmt_h),
+        0, mut ad_ver, mut base_adapted, mut has_adapters, mut scratch)?
 }
 
 fn sql_bind_param_key(w: World, mut t: Thread, stmt_h: u64, idx: i32) -> str
@@ -1021,6 +1063,10 @@ pub fn sql_conn_init(w: World, mut t: Thread, slf: Val, args: Args)
     let detect = if out[2].bits == 0 { 0 } else { as_ssize(w, mut t, out[2], T_OVERFLOW_ERROR)? }
     let check_th = if out[4].bits == 0 { true } else { obj_truth(w, mut t, out[4])? }
     let uri = if out[7].bits == 0 { false } else { obj_truth(w, mut t, out[7])? }
+    let asked = if out[6].bits == 0 { SQL_CACHE_MAX }
+        else { as_ssize(w, mut t, out[6], T_OVERFLOW_ERROR)? }
+    let cached = if asked < 0 { 0 }
+        else if asked > SQL_CACHE_MAX { SQL_CACHE_MAX } else { asked }
     let iso_v = if out[3].bits == 0 {
         str_new(w, mut t, "")
     } else if out[3].bits == NONE.bits {
@@ -1056,6 +1102,8 @@ pub fn sql_conn_init(w: World, mut t: Thread, slf: Val, args: Args)
     if h == 0 {
         fail sql_raise_conn_err(w, mut t, 0, rc_buf[0])
     }
+    SqlHost.cache_limit(h,
+        if switched_off(w, OFF_STMT) { 0i32 } else { cached.to_i32() })
     let a = slf.bits
     let old = ld(w, a + SQLC_HANDLE)
     if old != 0 { SqlHost.free_conn(old) }
@@ -1892,7 +1940,8 @@ pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "You can only execute one statement at a time.")
     }
 
-    let ok_bind = try { sql_bind_params(w, mut t, st_h, params)?; true } catch {
+    let is_dml = sql_is_dml_prefix(sql_bs.view_of())
+    let ok_bind = try { sql_bind_execute(w, mut t, st_h, params)?; true } catch {
         PyErr { .. } => {
             SqlHost.stmt_finalize(st_h)
             fail PyErr {}
@@ -1900,7 +1949,7 @@ pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let _ = ok_bind
 
-    let ok_tx = try { sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?; true } catch {
+    let ok_tx = try { sql_begin_tx_if_needed(w, mut t, ca, h, is_dml)?; true } catch {
         PyErr { .. } => {
             SqlHost.stmt_finalize(st_h)
             fail PyErr {}
@@ -1908,11 +1957,14 @@ pub fn sql_cur_execute(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     }
     let _ = ok_tx
 
-    let desc = sql_build_description(w, mut t, ca, st_h)
-    set_slot(w, mut t, a + SQLCUR_DESC, desc)
-
     let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
-    let is_dml = SqlHost.stmt_readonly(st_h) == 0 && sql_is_dml_prefix(sql_s)
+    if rc == SQL_ROW || rc == SQL_DONE {
+        // Only now: the first step recompiles a statement whose schema
+        // changed, and that can add or rename columns.
+        let desc = sql_build_description(w, mut t, ca, st_h)
+        set_slot(w, mut t, a + SQLCUR_DESC, desc)
+    }
+    is_dml = is_dml && SqlHost.stmt_readonly(st_h) == 0
     if rc == SQL_ROW {
         st(w, a + SQLCUR_STMT, st_h)
         st(w, a + SQLCUR_HAS_ROW, 1)
@@ -1978,9 +2030,9 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "executemany() can only execute DML statements.")
     }
 
-    sql_begin_tx_if_needed(w, mut t, ca, h, sql_s)?
+    let is_dml = sql_is_dml_prefix(sql_bs.view_of())
+    sql_begin_tx_if_needed(w, mut t, ca, h, is_dml)?
     let changes_acc: [i64; 1] = [0i64]
-    let is_dml = sql_is_dml_prefix(sql_s)
     let has_cols = SqlHost.col_count(st_h) > 0
     let is_dml_i32 = if is_dml { 1i32 } else { 0i32 }
     let nparam = SqlHost.bind_count(st_h)
@@ -2004,7 +2056,9 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             base_adapted = cur_ba
             has_native_ad = sql_has_native_adapters(w, mut t, ad)
         }
-        let threaded = world_shared_acq(w)
+        // A step can wait for a lock that another thread holds, even when
+        // that thread is detached right now.
+        let threaded = world_has_workers(w)
         // Ultra-fast 1-integer-param path: single C FFI call for bind+step+changes+reset.
         if !has_cols && nparam == 1 && !has_native_ad && !threaded {
             let fast_v = NULL
@@ -2049,18 +2103,13 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
                 fail sql_raise_conn_err(w, mut t, h, frc)
             }
         }
-        if has_cols && !desc_built {
+        let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
+        if !desc_built && (rc == SQL_ROW || (rc == SQL_DONE && has_cols)) {
             let desc = sql_build_description(w, mut t, ca, st_h)
             set_slot(w, mut t, a + SQLCUR_DESC, desc)
             desc_built = true
         }
-        let rc = sql_step_with_cbs(w, mut t, ca, h, st_h)
         if rc == SQL_ROW {
-            if !desc_built {
-                let desc = sql_build_description(w, mut t, ca, st_h)
-                set_slot(w, mut t, a + SQLCUR_DESC, desc)
-                desc_built = true
-            }
             has_row = true
             continue
         }
