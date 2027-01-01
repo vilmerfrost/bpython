@@ -258,6 +258,8 @@ pub fn world_py_lock_release(w: World, idx: u64) needs { Sys } {
 /// The services a runtime function may reach. Every member is shareable, so
 /// a function that needs `Sys` can run on any interpreter thread.
 pub bundle Sys = {
+    // `std.os.from_raw` needs it to adopt a descriptor.
+    std.os.Libc,
     std.sys.SystemFs,
     std.sys.SystemStdio,
     std.sys.Clock.Live,

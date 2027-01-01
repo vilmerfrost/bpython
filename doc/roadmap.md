@@ -53,7 +53,7 @@ Continue profiling with `blood profile bpython.main --release --sample
 
 ## 4. Blood v0.0.25+ toolchain follow-up
 
-Pinned at Blood `0.0.25` (`package.blood`) with `std.sys.Thread` replacing
+Pinned at Blood `0.0.30` (`package.blood`) with `std.sys.Thread` replacing
 `PoolTasks`:
 
 - Run `blood rewrite --pass explicit-visibility` (or scripted sweep) for

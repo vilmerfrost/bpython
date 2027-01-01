@@ -6,9 +6,10 @@ and limits relevant to this code base.
 
 ## Prerequisites
 
-- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.28"`).
-  Install with `blood toolchain install 0.0.28` (or fetch the release
-  archive from `anomalyco/blood`).
+- **Blood toolchain:** pinned in `package.blood` (`toolchain: "0.0.30"`).
+  Install with `blood toolchain install 0.0.30` (or fetch the release
+  archive from `anomalyco/blood`). On arm64 it needs Clang 18 or later, or
+  Apple Clang 17 or later.
 - **Python 3.12:** used by code generators and as the oracle for
   differential tests.
 - **Native C libraries (Ubuntu/Debian):**

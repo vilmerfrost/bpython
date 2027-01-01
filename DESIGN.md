@@ -231,7 +231,8 @@ interactive REPL (`src/vm/repl.blood`) all drive this pipeline.
 System C libraries and POSIX syscalls unavailable in `std.sys` sit behind
 isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 `Link`) and exposed to Blood through `extern service` hosts bundled in
-`bundle Sys`:
+`bundle Sys`. The bundle also holds `std.os.Libc`, which `std.os.from_raw`
+needs to adopt a descriptor:
 
 | Shim | Service host | Purpose |
 |------|--------------|---------|
@@ -297,7 +298,7 @@ when it is present, because it is faster. `_hashlib` always needs libcrypto.
 
 `src/ffi/glibc_compat.c` binds `fmod` and `hypot` to their original glibc
 versions. Otherwise a build on glibc 2.38 would refuse to start on an older
-one. The oldest supported glibc is 2.36, because the Blood `0.0.28` linker
+one. The oldest supported glibc is 2.36, because the Blood `0.0.30` linker
 packs relative relocations (`DT_RELR`) in every Linux binary.
 
 ### SQLite statement cache

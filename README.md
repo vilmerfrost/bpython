@@ -160,7 +160,7 @@ interpreters:
 ## Quick start
 
 Install the Blood toolchain pinned in `package.blood` (`blood toolchain
-install 0.0.28`), then:
+install 0.0.30`), then:
 
 ```sh
 blood build --release -o bpython          # build ./bpython
