@@ -28,7 +28,7 @@ against Ubuntu CPython 3.12.3) and **1,264 / 1,337** on macOS `arm64`
 (**94.5%** against Homebrew CPython 3.12.15; `tests/passing.txt` floor is
 **1,320** entries, and exact differential counts vary slightly by host
 platform and CPython 3.12 patch level; **755 / 755** non-test stdlib `.py`
-modules compile under bpython's own compiler; **504 / 504** Blood unit tests
+modules compile under bpython's own compiler; **514 / 514** Blood unit tests
 pass with `0` lint findings; **22,670** passing cases across **313**
 unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
 with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
@@ -79,6 +79,7 @@ Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
 - **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it.
 - **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
 - **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates, and periodic GC hygiene in `--btest-worker`.
+- **Register loop (`src/vm/eval_core.blood`, `src/pyo/code.blood`, `src/pyo/strbuild.blood`):** Single-threaded code without a tracer runs in a loop that keeps its program counter and stack pointer in locals, runs common instruction pairs as one, enters and leaves Python functions in place, and builds an f-string with one allocation. `fib(26)`, method calls and `dict.get` take about half the time or less. Set `BPYTHON_OFF=core` to use the old loop. Numbers are in [doc/experiments.md](doc/experiments.md).
 
 Run `./bpython tools/check_perf_paths.py -v` after building. It checks descriptor inheritance (including close-on-exec on standard streams), cache recovery, nonblocking I/O, text positions across split characters and newlines, JSON callback counts, threaded searches and worker output.
 
@@ -96,7 +97,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **504 / 504** passed on macOS `arm64` and Linux `x86_64` |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **514 / 514** passed on macOS `arm64` (last Linux `x86_64` run: **504 / 504**, before the register loop) |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,337** usable on macOS `arm64` (94.5% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,320** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |

@@ -1,0 +1,217 @@
+/// Builds the result of an f-string in one allocation.
+///
+/// The parts of an f-string wait on the value stack for BUILD_STRING. An int
+/// part waits as the int itself, or as a packed int with its width when it has
+/// a spec such as `05d` (`part_pack`). `str_build` measures all parts, takes
+/// one block and writes text and digits into it from left to right.
+///
+/// `code_fuse` proves that only BUILD_STRING takes such a part. The stack of a
+/// running frame is visible to nobody else, and a packed int is not a pointer,
+/// so an exception drops it like any other immediate.
+namespace bpython
+
+// The bits between floats and ints in `Val`, which no value uses.
+const PART_TAG: u64 = 0xFFF4_0000_0000_0000
+const PART_TAG_MASK: u64 = 0xFFFF_0000_0000_0000
+const PART_ZERO: u64 = 1 << 47        // pad with zeros, not spaces
+const PART_WIDTH_SHIFT: u64 = 40
+pub const PART_WIDTH_MAX: u64 = 127
+const PART_INT_MASK: u64 = (1 << 40) - 1
+const PART_INT_EDGE: i64 = 1 << 39
+
+const TEN8: u64 = 100_000_000
+const ASCII_ZEROS: u64 = 0x3030_3030_3030_3030
+
+/// An int that waits with a width of at most `PART_WIDTH_MAX`, or 0 when it is
+/// too large to pack.
+@overflow(wrap)
+pub fn part_pack(n: i64, width: u64, zeros: bool) -> u64 {
+    if n < -PART_INT_EDGE || n >= PART_INT_EDGE { return 0 }
+    PART_TAG | (if zeros { PART_ZERO } else { 0 })
+        | (width << PART_WIDTH_SHIFT) | (n.to_u64() & PART_INT_MASK)
+}
+
+/// Reads a spec of the form `[0][width]d` and returns its width and whether
+/// it pads with zeros, or a width above `PART_WIDTH_MAX` for another spec.
+pub fn part_spec(w: World, spec: u64) -> (u64, bool) {
+    let n = str_len(w, spec)
+    let other = PART_WIDTH_MAX + 1
+    if n == 0 || n > 5 || !str_is_ascii(w, spec) { return (other, false) }
+    if wldb(w, spec + STR_DATA, n - 1) != 'd' { return (other, false) }
+    let zeros = n > 1 && wldb(w, spec + STR_DATA, 0) == '0'
+    let width: u64 = 0
+    for i in 0..n - 1 {
+        let c = wldb(w, spec + STR_DATA, i)
+        if c < '0' || c > '9' { return (other, false) }
+        width = width * 10 + (c - '0').to_u64()
+    }
+    (width, zeros)
+}
+
+/// The eight decimal digits of `x < 10^8` as bytes 0..=9, the first digit in
+/// the lowest byte.
+@inline(always)
+@overflow(wrap)
+fn digits8(x: u64) -> u64 {
+    let hi = x / 10_000
+    let quads = hi | ((x - hi * 10_000) << 32)
+    let h = ((quads * 10_486) >> 20) & 0x0000_007F_0000_007F
+    let pairs = h | ((quads - h * 100) << 16)
+    let t = ((pairs * 103) >> 10) & 0x000F_000F_000F_000F
+    t | ((pairs - t * 10) << 8)
+}
+
+/// How many decimal digits `x < 10^17` has.
+@inline(always)
+@overflow(wrap)
+fn digit_count(x: u64) -> u64 {
+    if x < 10 { return 1 }
+    if x < 100 { return 2 }
+    if x < TEN8 { return 8 - (digits8(x).trailing_zeros() >> 3) }
+    let hi = x / TEN8
+    if hi < TEN8 {
+        return 16 - (digits8(hi).trailing_zeros() >> 3)
+    }
+    17
+}
+
+/// A part as a number: the value, its width and whether zeros pad it.
+@inline(always)
+@overflow(wrap)
+fn part_number(b: u64) -> (i64, u64, bool) {
+    if b >= V_INT_LO { return (Val { bits: b }.int(), 0, false) }
+    let n = ((b & PART_INT_MASK) << 24).to_i64() >> 24
+    (n, (b >> PART_WIDTH_SHIFT) & PART_WIDTH_MAX, (b & PART_ZERO) != 0)
+}
+
+@inline(always)
+fn part_is_number(b: u64) -> bool {
+    b >= V_INT_LO || (b & PART_TAG_MASK) == PART_TAG
+}
+
+@inline(always)
+@overflow(wrap)
+fn magnitude(n: i64) -> u64 { if n < 0 { 0 - n.to_u64() } else { n.to_u64() } }
+
+/// Writes bytes from left to right, a word at a time.
+@derive(Copy)
+struct ByteSink {
+    at: u64
+    word: u64
+    /// Bytes in `word`, 0..=7.
+    fill: u64
+}
+
+/// Appends the low `n` bytes of `x`, 1..=8. The other bytes of `x` are zero.
+@inline(always)
+@overflow(wrap)
+fn sink_put(m: [std.sync.Atomic<u64>], mut s: ByteSink, x: u64, n: u64) {
+    let sh = s.fill << 3
+    s.word |= x << sh
+    s.fill += n
+    if s.fill < 8 { return }
+    m[s.at].store(s.word, .Relaxed)
+    s.at += 1
+    s.fill -= 8
+    s.word = if s.fill == 0 { 0 } else { x >> (64 - sh) }
+}
+
+/// Appends the `n` low digits of `x`, 1..=8, with leading zeros.
+@inline(always)
+@overflow(wrap)
+fn sink_digits(m: [std.sync.Atomic<u64>], mut s: ByteSink, x: u64, n: u64) {
+    sink_put(m, mut s, (digits8(x) | ASCII_ZEROS) >> ((8 - n) << 3), n)
+}
+
+@overflow(wrap)
+fn sink_number(m: [std.sync.Atomic<u64>], mut s: ByteSink, b: u64) {
+    let (n, width, zeros) = part_number(b)
+    let mag = magnitude(n)
+    let digits = digit_count(mag)
+    let used = if n < 0 { digits + 1 } else { digits }
+    if n < 0 && zeros { sink_put(m, mut s, 45, 1) }
+    let pad = if width > used { width - used } else { 0 }
+    let fill = if zeros { ASCII_ZEROS } else { 0x2020_2020_2020_2020 }
+    while pad >= 8 {
+        sink_put(m, mut s, fill, 8)
+        pad -= 8
+    }
+    if pad > 0 { sink_put(m, mut s, fill >> ((8 - pad) << 3), pad) }
+    if n < 0 && !zeros { sink_put(m, mut s, 45, 1) }
+    if digits <= 8 {
+        sink_digits(m, mut s, mag, digits)
+        return
+    }
+    let hi = mag / TEN8
+    if digits > 16 {
+        sink_digits(m, mut s, hi / TEN8, digits - 16)
+        sink_digits(m, mut s, hi % TEN8, 8)
+    } else {
+        sink_digits(m, mut s, hi, digits - 8)
+    }
+    sink_digits(m, mut s, mag % TEN8, 8)
+}
+
+/// The text of a number part as a str.
+pub fn part_str(w: World, mut t: Thread, b: u64) -> Val needs { Sys } {
+    let (n, width, zeros) = part_number(b)
+    str_from_i64_dec(w, mut t, n, width, if zeros { '0' } else { ' ' })
+}
+
+/// The concatenation of `n` consecutive parts: strs, ints and packed ints.
+/// The caller keeps its references to the parts.
+@overflow(wrap)
+pub fn str_build(w: World, mut t: Thread, base: u64, n: u64) -> Val
+    needs { Sys } {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let total: u64 = 0
+    let max: u32 = 0
+    let numbers: u64 = 0
+    for i in 0..n {
+        let b = m[base + i].load(.Relaxed)
+        if part_is_number(b) {
+            let (v, width, _) = part_number(b)
+            let len = digit_count(magnitude(v)) + (if v < 0 { 1 } else { 0 })
+            total += if len < width { width } else { len }
+            numbers += 1
+        } else {
+            total += m[b + STR_LEN].load(.Relaxed)
+            max |= str_max(w, b)
+        }
+    }
+    if max >= 0x100 {
+        // Wide text takes the general path, which needs strs.
+        if numbers != 0 {
+            for i in 0..n {
+                let b = m[base + i].load(.Relaxed)
+                if part_is_number(b) {
+                    stv(w, base + i, part_str(w, mut t, b))
+                }
+            }
+        }
+        return str_join_words(w, mut t, base, n)
+    }
+    if n == 1 && numbers == 0 || total == 0 {
+        return str_join_words(w, mut t, base, n)
+    }
+    let r = str_alloc_raw(w, mut t, total, max)
+    let s = ByteSink { at: r + STR_DATA, word: 0, fill: 0 }
+    for i in 0..n {
+        let b = m[base + i].load(.Relaxed)
+        if part_is_number(b) {
+            sink_number(m, mut s, b)
+            continue
+        }
+        let len = m[b + STR_LEN].load(.Relaxed)
+        let from = b + STR_DATA
+        while len >= 8 {
+            sink_put(m, mut s, m[from].load(.Relaxed), 8)
+            from += 1
+            len -= 8
+        }
+        // The padding of a str is zero.
+        if len > 0 { sink_put(m, mut s, m[from].load(.Relaxed), len) }
+    }
+    if s.fill > 0 { m[s.at].store(s.word, .Relaxed) }
+    ptr(r)
+}

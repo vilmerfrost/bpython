@@ -531,6 +531,78 @@ pub fn dict_get_imm_int(w: World, t: Thread, d: u64, key: Val) -> Val {
     }
 }
 
+/// The value for an immediate int key, borrowed, for a heap that one thread
+/// owns. 0 when the key is absent or an `__eq__` has to decide.
+@overflow(wrap)
+pub fn dict_peek_imm_int(w: World, d: u64, key: u64) -> u64 {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let keys = m[d + DICT_KEYS].load(.Relaxed)
+    if keys == 0 { return 0 }
+    let hash = hash_imm(Val { bits: key }.int()).to_u64()
+    let size = m[keys + DK_SIZE].load(.Relaxed)
+    let mask = size - 1
+    let index = keys + DK_INDEX
+    let entries = index + (size >> 1)
+    let perturb = hash
+    let i = hash & mask
+    loop {
+        let ix = (m[index + (i >> 1)].load(.Relaxed) >> ((i & 1) << 5))
+            & 0xFFFF_FFFF
+        if ix == 0 { return 0 }
+        if ix != IX_DUMMY.to_u64() {
+            let e = entries + (ix - 2) * E_WORDS
+            let k = m[e + E_KEY].load(.Relaxed)
+            if k == key { return m[e + E_VALUE].load(.Relaxed) }
+            if k < V_INT_LO && m[e + E_HASH].load(.Relaxed) == hash {
+                return 0
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// The same for an exact str key.
+@overflow(wrap)
+pub fn dict_peek_str(w: World, d: u64, key: u64) -> u64 {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let keys = m[d + DICT_KEYS].load(.Relaxed)
+    if keys == 0 { return 0 }
+    let hash = str_hash(w, key).to_u64()
+    let size = m[keys + DK_SIZE].load(.Relaxed)
+    let mask = size - 1
+    let index = keys + DK_INDEX
+    let entries = index + (size >> 1)
+    let perturb = hash
+    let i = hash & mask
+    loop {
+        let ix = (m[index + (i >> 1)].load(.Relaxed) >> ((i & 1) << 5))
+            & 0xFFFF_FFFF
+        if ix == 0 { return 0 }
+        if ix != IX_DUMMY.to_u64() {
+            let e = entries + (ix - 2) * E_WORDS
+            let k = m[e + E_KEY].load(.Relaxed)
+            if k == key { return m[e + E_VALUE].load(.Relaxed) }
+            if m[e + E_HASH].load(.Relaxed) == hash {
+                // A key of another type may still be equal to this one.
+                if !is_exact(w, Val { bits: k }, T_STR) { return 0 }
+                if str_eq(w, k, key) { return m[e + E_VALUE].load(.Relaxed) }
+            }
+        }
+        perturb = perturb >> 5
+        i = probe_next(i, perturb, mask)
+    }
+}
+
+/// True when a dict certainly has no entry for the exact str `key`.
+@inline(never)
+pub fn dict_lacks_str(w: World, d: u64, key: u64) -> bool {
+    let keys = ld(w, d + DICT_KEYS)
+    if keys == 0 { return true }
+    ld(w, keys + DK_GENERAL) == 0
+        && dict_find_str(w, d, key, str_hash(w, key)) == 0
+}
+
 /// Lock-free single-threaded single-probe store for an immediate int key.
 /// Steals ownership of `value` on success and returns `true`; returns `false`
 /// (leaving `value` intact) only if a hash-colliding non-int key needs `__eq__`.

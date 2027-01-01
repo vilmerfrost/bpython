@@ -803,7 +803,25 @@ fn eval_unpack_fast(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     }
 }
 
+/// Runs the frame in `ev` until the entry frame returns or yields. Two loops
+/// share the work: `run_core` runs while nobody traces and one thread owns
+/// the heap, and `run_hooked` runs otherwise. A loop returns NULL to hand over
+/// to the other one.
 fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
+    needs { Sys } fails { PyErr } {
+    loop {
+        if core_ready(w, t) {
+            let r = run_core(w, mut t, mut ev)?
+            if r.bits != 0 { return r }
+        }
+        let r = run_hooked(w, mut t, mut ev)?
+        if r.bits != 0 { return r }
+    }
+}
+
+/// The loop that fires trace and monitoring events and shares the heap with
+/// other threads. With `BPYTHON_OFF=core` it runs everything.
+fn run_hooked(w: World, mut t: Thread, mut ev: Eval) -> Val
     needs { Sys } fails { PyErr } {
     loop {
         let ins = ld(w, ev.instr + ev.pc)
@@ -843,6 +861,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     eval_hook_resume(w, mut t, ev, arg)?
                 }
                 if arg < 2 { eval_breaker(w, mut t)? }
+                if core_ready(w, t) { return NULL }
             },
             OP_COPY => {
                 let v = peek(w, ev, arg)
@@ -853,13 +872,6 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 let top = peek(w, ev, 1)
                 set_top(w, ev, peek(w, ev, arg))
                 stv(w, ev.sp - arg, top)
-            },
-            OP_END_FOR => { drop_n(w, mut t, mut ev, 2) },
-            OP_END_SEND => {
-                let v = pop(w, mut ev)
-                let receiver = peek(w, ev, 1)
-                set_top(w, ev, v)
-                decref(w, mut t, receiver)
             },
 
             OP_JUMP_FORWARD => {
@@ -885,9 +897,11 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 }
                 eval_breaker(w, mut t)?
                 if (t.tracing | ld(w, G_MON_ACTIVE)) == 0
+                    && (ld(w, ev.instr + dst) & 0xFF) != OP_FOR_ITER
                     && ev.sp == ld(w, ev.f + F_STACK) {
                     let _ = jit_try_run_while_loop(w, mut t, mut ev, dst, ev.ipc)?
                 }
+                if core_ready(w, t) { return NULL }
             },
             OP_JUMP_BACKWARD_NO_INTERRUPT => {
                 let dst = ev.pc - arg
@@ -983,24 +997,6 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                     op_compare_slow(w, mut t, mut ev, a, b, cmp)?
                 }
             },
-            OP_IS_OP => {
-                let b = pop(w, mut ev)
-                let a = peek(w, ev, 1)
-                set_top(w, ev, bool_val((a.bits == b.bits) != (arg != 0)))
-                decref(w, mut t, a)
-                decref(w, mut t, b)
-            },
-            OP_CONTAINS_OP => op_contains(w, mut t, mut ev, arg)?,
-            OP_UNARY_NOT => {
-                let v = peek(w, ev, 1)
-                let r = obj_not(w, mut t, v)?
-                set_top(w, ev, r)
-                decref(w, mut t, v)
-            },
-            OP_UNARY_NEGATIVE =>
-                op_unary(w, mut t, mut ev, NB_NEG, "unary -")?,
-            OP_UNARY_INVERT =>
-                op_unary(w, mut t, mut ev, NB_INVERT, "unary ~")?,
             OP_BINARY_SUBSCR => {
                 ev.pc += 1
                 op_subscr(w, mut t, mut ev)?
@@ -1009,34 +1005,13 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 ev.pc += 1
                 op_store_subscr(w, mut t, mut ev)?
             },
-            OP_DELETE_SUBSCR => op_delete_subscr(w, mut t, mut ev)?,
-            OP_BINARY_SLICE => op_binary_slice(w, mut t, mut ev)?,
-            OP_STORE_SLICE => op_store_slice(w, mut t, mut ev)?,
-            OP_GET_LEN => {
-                let n = obj_len(w, mut t, peek(w, ev, 1))?
-                push(w, mut ev, int_from_i64(w, mut t, n))
-            },
-            OP_GET_ITER => {
-                let v = peek(w, ev, 1)
-                let it = obj_iter(w, mut t, v)?
-                set_top(w, ev, it)
-                decref(w, mut t, v)
-            },
 
             OP_LOAD_GLOBAL => {
                 ev.pc += 4
                 op_load_global(w, mut t, mut ev, arg)?
             },
-            OP_STORE_GLOBAL => op_store_global(w, mut t, mut ev, arg)?,
-            OP_DELETE_GLOBAL => op_delete_global(w, mut t, mut ev, arg)?,
             OP_LOAD_NAME => op_load_name(w, mut t, mut ev, arg)?,
             OP_STORE_NAME => op_store_name(w, mut t, mut ev, arg)?,
-            OP_DELETE_NAME => op_delete_name(w, mut t, mut ev, arg)?,
-            OP_LOAD_LOCALS => op_load_locals(w, mut t, mut ev)?,
-            OP_LOAD_FROM_DICT_OR_GLOBALS =>
-                op_load_from_dict_or_globals(w, mut t, mut ev, arg)?,
-            OP_LOAD_FROM_DICT_OR_DEREF =>
-                op_load_from_dict_or_deref(w, mut t, mut ev, arg)?,
             OP_LOAD_ATTR => {
                 ev.pc += 9
                 op_load_attr(w, mut t, mut ev, arg)?
@@ -1044,40 +1019,6 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
             OP_STORE_ATTR => {
                 ev.pc += 4
                 op_store_attr(w, mut t, mut ev, arg)?
-            },
-            OP_DELETE_ATTR => op_delete_attr(w, mut t, mut ev, arg)?,
-            OP_LOAD_SUPER_ATTR => {
-                ev.pc += 1
-                op_load_super_attr(w, mut t, mut ev, arg)?
-            },
-
-            OP_LOAD_FAST_CHECK => {
-                let v = ldv(w, ev.lp + arg)
-                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
-                incref(w, t, v)
-                push(w, mut ev, v)
-            },
-            OP_LOAD_FAST_AND_CLEAR => {
-                push(w, mut ev, ldv(w, ev.lp + arg))
-                st(w, ev.lp + arg, 0)
-            },
-            OP_DELETE_FAST => {
-                let v = ldv(w, ev.lp + arg)
-                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
-                st(w, ev.lp + arg, 0)
-                decref(w, mut t, v)
-            },
-            OP_MAKE_CELL => {
-                let v = ldv(w, ev.lp + arg)
-                let cell = cell_new(w, mut t, v)
-                stv(w, ev.lp + arg, cell)
-                decref(w, mut t, v)
-            },
-            OP_LOAD_CLOSURE => {
-                let v = ldv(w, ev.lp + arg)
-                if v.bits == 0 { fail unbound_local(w, mut t, ev, arg) }
-                incref(w, t, v)
-                push(w, mut ev, v)
             },
             OP_LOAD_DEREF => {
                 let cell = ld(w, ev.lp + arg)
@@ -1097,63 +1038,24 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 obj_unlock_leaf(w, cell, lk)
                 decref(w, mut t, old)
             },
-            OP_DELETE_DEREF => {
-                let cell = ld(w, ev.lp + arg)
-                let lk = obj_lock_leaf(w, cell)
-                let old = ldv(w, cell + CELL_VALUE)
-                if old.bits == 0 {
-                    obj_unlock_leaf(w, cell, lk)
-                    fail unbound_deref(w, mut t, ev, arg)
-                }
-                st(w, cell + CELL_VALUE, 0)
-                obj_unlock_leaf(w, cell, lk)
-                decref(w, mut t, old)
-            },
-            OP_COPY_FREE_VARS => { op_copy_free_vars(w, t, ev, arg) },
-
-            OP_BUILD_TUPLE => {
-                let v = tuple_from_words(w, mut t, ev.sp - arg, arg)
-                drop_n(w, mut t, mut ev, arg)
-                push(w, mut ev, v)
-            },
-            OP_BUILD_LIST => op_build_list_fast(w, mut t, mut ev, arg),
-            OP_BUILD_SET => op_build_set(w, mut t, mut ev, arg)?,
-            OP_BUILD_MAP => op_build_map(w, mut t, mut ev, arg)?,
-            OP_BUILD_CONST_KEY_MAP =>
-                op_build_const_key_map(w, mut t, mut ev, arg)?,
-            OP_BUILD_STRING => {
-                let v = str_join_words(w, mut t, ev.sp - arg, arg)
-                drop_n(w, mut t, mut ev, arg)
-                push(w, mut ev, v)
-            },
-            OP_BUILD_SLICE => { op_build_slice(w, mut t, mut ev, arg) },
             OP_LIST_APPEND => {
                 let v = pop(w, mut ev)
                 list_push(w, mut t, peek(w, ev, arg).bits, v)
             },
-            OP_SET_ADD => eval_set_add(w, mut t, mut ev, arg)?,
-            OP_MAP_ADD => eval_map_add(w, mut t, mut ev, arg)?,
-            OP_LIST_EXTEND => op_list_extend(w, mut t, mut ev, arg)?,
-            OP_SET_UPDATE => eval_set_update(w, mut t, mut ev, arg)?,
-            OP_DICT_UPDATE => op_dict_update(w, mut t, mut ev, arg)?,
-            OP_DICT_MERGE => op_dict_merge(w, mut t, mut ev, arg)?,
             OP_UNPACK_SEQUENCE => {
                 ev.pc += 1
                 eval_unpack_fast(w, mut t, mut ev, arg)?
             },
-            OP_UNPACK_EX => op_unpack_ex(w, mut t, mut ev, arg)?,
             OP_FORMAT_VALUE => op_format_value(w, mut t, mut ev, arg)?,
-
+            OP_BUILD_LIST => op_build_list_fast(w, mut t, mut ev, arg),
+            OP_CONTAINS_OP => op_contains(w, mut t, mut ev, arg)?,
+            OP_BUILD_TUPLE | OP_BUILD_STRING | OP_GET_ITER =>
+                op_common(w, mut t, mut ev, op, arg)?,
             OP_KW_NAMES => { ev.kwnames = const_at(w, ev, arg) },
             OP_CALL => {
                 ev.pc += 3
                 op_call(w, mut t, mut ev, arg)?
             },
-            OP_CALL_FUNCTION_EX => op_call_ex(w, mut t, mut ev, arg)?,
-            OP_CALL_INTRINSIC_1 => op_intrinsic_1(w, mut t, mut ev, arg)?,
-            OP_CALL_INTRINSIC_2 => op_intrinsic_2(w, mut t, mut ev, arg)?,
-            OP_MAKE_FUNCTION => { op_make_function(w, mut t, mut ev, arg) },
-            OP_LOAD_BUILD_CLASS => op_load_build_class(w, mut t, mut ev)?,
             OP_RETURN_VALUE => {
                 let v = pop(w, mut ev)
                 if (t.tracing | ld(w, G_MON_ACTIVE)) != 0 {
@@ -1169,19 +1071,8 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 if do_return(w, mut t, mut ev, v)? { return v }
             },
             OP_RETURN_GENERATOR => {
-                let flags = ld(w, ev.f + F_FLAGS)
-                let entry = (flags & FF_ENTRY) != 0
-                let exec_none = (flags & FF_EXEC_NONE) != 0
-                let back = ld(w, ev.f + F_BACK)
-                let gen = return_generator(w, mut t, mut ev)
-                if entry { return gen }
-                load_frame(w, mut ev, back)
-                if exec_none {
-                    decref(w, mut t, gen)
-                    push(w, mut ev, NONE)
-                } else {
-                    push(w, mut ev, gen)
-                }
+                let gen = op_return_generator(w, mut t, mut ev)
+                if gen.bits != 0 { return gen }
             },
             OP_YIELD_VALUE => {
                 let v = pop(w, mut ev)
@@ -1191,63 +1082,7 @@ fn run(w: World, mut t: Thread, mut ev: Eval) -> Val
                 do_yield(w, mut t, mut ev)
                 return v
             },
-            OP_SEND => {
-                ev.pc += 1
-                op_send(w, mut t, mut ev, arg)?
-            },
-            OP_GET_YIELD_FROM_ITER =>
-                op_get_yield_from_iter(w, mut t, mut ev)?,
-            OP_GET_AWAITABLE => op_get_awaitable(w, mut t, mut ev, arg)?,
-            OP_GET_AITER => op_get_aiter(w, mut t, mut ev)?,
-            OP_GET_ANEXT => op_get_anext(w, mut t, mut ev)?,
-            OP_BEFORE_ASYNC_WITH => op_before_async_with(w, mut t, mut ev)?,
-            OP_END_ASYNC_FOR => op_end_async_for(w, mut t, mut ev)?,
-            OP_CLEANUP_THROW => op_cleanup_throw(w, mut t, mut ev)?,
-
-            OP_RAISE_VARARGS => op_raise(w, mut t, mut ev, arg)?,
-            OP_RERAISE => op_reraise(w, mut t, mut ev, arg)?,
-            OP_PUSH_EXC_INFO => {
-                let exc = peek(w, ev, 1)
-                let prev = if t.handled.bits == 0 { NONE } else { t.handled }
-                t.handled = newref(w, t, exc)
-                if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
-                set_top(w, ev, prev)
-                push(w, mut ev, exc)
-            },
-            OP_POP_EXCEPT => {
-                let v = pop(w, mut ev)
-                let old = t.handled
-                t.handled = if v.bits == NONE.bits { NULL } else { v }
-                if t.state_node != 0 { st(w, t.state_node + 2, t.handled.bits) }
-                decref(w, mut t, old)
-            },
-            OP_CHECK_EXC_MATCH => op_check_exc_match(w, mut t, mut ev)?,
-            OP_CHECK_EG_MATCH => op_check_eg_match(w, mut t, mut ev)?,
-            OP_BEFORE_WITH => op_before_with(w, mut t, mut ev)?,
-            OP_WITH_EXCEPT_START => op_with_except_start(w, mut t, mut ev)?,
-            OP_LOAD_ASSERTION_ERROR => {
-                push(w, mut ev, ptr(T_ASSERTION_ERROR))
-            },
-            OP_SETUP_ANNOTATIONS => op_setup_annotations(w, mut t, ev)?,
-
-            OP_IMPORT_NAME => op_import_name(w, mut t, mut ev, arg)?,
-            OP_IMPORT_FROM => op_import_from(w, mut t, mut ev, arg)?,
-            OP_MATCH_MAPPING => {
-                let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
-                push(w, mut ev, bool_val((flags & TPF_MAPPING) != 0))
-            },
-            OP_MATCH_SEQUENCE => {
-                let flags = type_flags(w, type_of(w, peek(w, ev, 1)))
-                push(w, mut ev, bool_val((flags & TPF_SEQUENCE) != 0))
-            },
-            OP_MATCH_KEYS => op_match_keys(w, mut t, mut ev)?,
-            OP_MATCH_CLASS => op_match_class(w, mut t, mut ev, arg)?,
-            _ => {
-                let op = ins & 0xFF
-                let oname = op_name(op)
-                let label = if oname == "<unknown>" { "$op" } else { oname }
-                fail system_error(w, mut t, "unknown opcode $label")
-            },
+            _ => op_cold(w, mut t, mut ev, op, arg)?,
         }
     }
 }

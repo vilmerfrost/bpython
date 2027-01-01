@@ -267,6 +267,9 @@ fn fast_subiter_next(w: World, mut t: Thread, sub: Val) -> Val
     iter_next(w, mut t, sub)?
 }
 
+/// Part of `run_hooked`, which has no other way to step an iterator. The
+/// register loop calls it through `core_for_iter` for the cases it lacks.
+@inline(always)
 pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     if (ld(w, G_MON_ACTIVE) & (MON_STOP_ITERATION | MON_BRANCH)) != 0
@@ -1018,6 +1021,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                                 if dv != 0 {
                                     st(w, c + 2, dv)
                                     st(w, c + 3, (e + E_VALUE) - keys)
+                                    st(w, c + 4, ld(w, keys + DK_SIZE))
                                 }
                                 let v = ldv(w, e + E_VALUE)
                                 incref(w, t, v)
@@ -1046,6 +1050,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
                                     st(w, c + 1, ver)
                                     st(w, c + 2, dv)
                                     st(w, c + 3, (e + E_VALUE) - keys)
+                                    st(w, c + 4, ld(w, keys + DK_SIZE))
                                     st(w, c, 1)
                                 }
                                 let v = ldv(w, e + E_VALUE)
@@ -1182,7 +1187,10 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                         return
                     }
                     // Cross-instance hit: check cached slot offset directly by interned key ptr.
-                    if keys != 0 && ld(w, keys + DK_GENERAL) == 0 {
+                    // The index must have the cached size. In a table of another size the
+                    // offset can fall inside an entry, where a value may look like the key.
+                    if keys != 0 && ld(w, keys + DK_GENERAL) == 0
+                        && ld(w, keys + DK_SIZE) == ld(w, c + 4) {
                         let base = dk_entries(w, keys)
                         let nent = ld(w, keys + DK_NENTRIES)
                         let e_addr = keys + eoff - E_VALUE
@@ -1270,6 +1278,7 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
                             if dv != 0 {
                                 st(w, c + 1, dv)
                                 st(w, c + 2, (e + E_VALUE) - keys)
+                                st(w, c + 3, ld(w, keys + DK_SIZE))
                             }
                             let old = ldv(w, e + E_VALUE)
                             stv(w, e + E_VALUE, v)
@@ -1321,6 +1330,7 @@ fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
                                 if e != 0 {
                                     st(w, c + 1, dv)
                                     st(w, c + 2, (e + E_VALUE) - keys)
+                                    st(w, c + 3, ld(w, keys + DK_SIZE))
                                 }
                             }
                         }
@@ -1377,7 +1387,9 @@ pub fn op_store_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                     return
                 }
                 let nm_v = name_at(w, ev, arg)
-                if keys != 0 && ld(w, keys + DK_GENERAL) == 0 && eoff >= E_VALUE {
+                // As in `op_load_attr`, the offset only fits an index of its size.
+                if keys != 0 && ld(w, keys + DK_GENERAL) == 0 && eoff >= E_VALUE
+                    && ld(w, keys + DK_SIZE) == ld(w, c + 3) {
                     let base = dk_entries(w, keys)
                     let nent = ld(w, keys + DK_NENTRIES)
                     let e_addr = keys + eoff - E_VALUE
@@ -1548,6 +1560,8 @@ pub fn op_build_map(w: World, mut t: Thread, mut ev: Eval, n: u64)
         push(w, mut ev, d)
         return
     }
+    // A few entries fit the first table; more would make it grow twice.
+    if n > 3 { dict_reserve(w, mut t, d.bits, n) }
     let base = ev.sp - 2 * n
     for i in 0..n {
         let k = ldv(w, base + 2 * i)

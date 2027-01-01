@@ -372,9 +372,15 @@ pub fn frame_finish(w: World, mut t: Thread, f: u64, sp: u64) needs { Sys } {
         return
     }
     st(w, f + F_BACK, 0)
-    // Release locals/stack and owned metadata directly, then recycle the
-    // block onto `t.frame_pool` if no finalizer tracked it.
-    let i = f + F_LOCALSPLUS
+    frame_release(w, mut t, f, f + F_LOCALSPLUS, sp)
+}
+
+/// Releases the values of a finished, unlinked frame in `from..sp` and what
+/// else it owns, then recycles its block onto `t.frame_pool` if no finalizer
+/// tracked it.
+pub fn frame_release(w: World, mut t: Thread, f: u64, from: u64, sp: u64)
+    needs { Sys } {
+    let i = from
     while i < sp {
         let v = ldv(w, i)
         if v.is_ptr() {

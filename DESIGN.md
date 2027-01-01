@@ -276,7 +276,14 @@ stack.
 Code objects store CPython 3.12 bytecode alongside a predecoded word array
 (`CODE_INSTR`) with `EXTENDED_ARG` folded in and trailing `OP_CACHE`
 padding, preserving CPython instruction offsets for jumps, exception
-tables, location tables, and `f_lasti`.
+tables, location tables, and `f_lasti`. After a few runs, `code_fuse`
+builds a second array with the same offsets (`CODE_FAST`), in which one
+word can stand for several instructions, such as a compare and its
+jump or a constant operand and its arithmetic. Only the register loop
+reads it. Every fused word checks its operands first, and a failed check
+runs only the first instruction. Fused opcodes never appear in
+`CODE_INSTR`: bytes in crafted code that fall in their range become
+`OP_BAD`.
 
 When single-threaded (`!world_shared(w)`), the VM populates versioned inline
 caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
@@ -286,15 +293,44 @@ caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
 monotonic `DICT_VERSION` and `TP_VERSION` tags; structural dict mutations
 bump `DICT_VERSION`, type/MRO changes invalidate `TP_VERSION` across
 subclasses (`type_modified`), and types with custom metaclass `mro()`
-overrides carry `TPF_NO_VERSION` so they never cache. Under multi-threading
+overrides carry `TPF_NO_VERSION` so they never cache. An instance dict slot
+cached for one instance also serves others of the same class, so the cache
+stores the dict size and compares it: the same word offset in a dict of
+another size can be inside an entry. Under multi-threading
 (`world_shared(w)`), inline caches are bypassed and all lookups take
 per-object locks.
 
 `eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
 native recursion by switching frames inside the loop. Simple positional
 calls move ownership of arguments directly into a recycled frame block from
-the thread's `frame_pool` (`frame_enter_fast` / `frame_finish`), avoiding
-heap churn and redundant `incref`/`decref` traffic. Cold hooks
+the thread's `frame_pool` (`frame_enter_fast` and `core_enter`, released by
+`core_leave` and `frame_release`), avoiding heap churn and redundant `incref`/`decref`
+traffic.
+
+There are two loops, and `run` picks one of them:
+
+- `run_core` (`src/vm/eval_core.blood`) runs when `core_ready` holds: one
+  thread, no tracing, no monitoring, and `core` not in `BPYTHON_OFF`. It
+  keeps the program counter, the stack pointer and the heap view in locals
+  (`Core`).
+- `run_hooked` (`src/vm/eval.blood`) runs in all other cases.
+
+Both share the rare instructions in `src/vm/eval_cold.blood`. A loop hands
+over to the other one at `RESUME` or at a backward jump, so a tracer or a
+second thread that starts inside a warm loop takes effect there.
+
+`run_core` must call `core_out` before anything that can run Python code,
+raise, or look at the frame. This includes dropping the last reference to
+an object. `core_out` writes the locals back and sets `F_LASTI`, so
+tracebacks, `sys._getframe` and the collector always see the exact state.
+After the call the loop checks the mode again and reloads its locals.
+
+An integer inside an f-string can stay on the stack unformatted when
+`fuse_joins` proves that only the `BUILD_STRING` reads it.
+`str_build` (`src/pyo/strbuild.blood`) then measures all parts and writes
+the result with one allocation.
+
+Cold hooks
 (`sys.monitoring`, `sys.settrace`, `_tracemalloc`) and slow paths are
 outlined with `@cold` so the hot dispatch loop stays compact, with inline
 fast paths for immediate-int/float arithmetic, fused compare-jump,
@@ -322,7 +358,7 @@ final call place, so a later change stays inside its own file:
 |------|-------------|-----|
 | `src/vm/image.blood` | `interpreter` in `src/main.blood` | No image, normal start |
 | `src/vm/image_reset.blood` | `btest_worker.blood` will call it | `.Retire("unimplemented")` |
-| `src/vm/jit_call.blood` | `op_call`, before `frame_enter_fast` | `.Miss` |
+| `src/vm/jit_call.blood` | `op_call` and `core_call`, before they enter a frame | `.Miss` |
 | `src/vm/jit_host.blood` | `jit_call.blood` and `jit.blood` will call it | No executable memory |
 
 `interpreter` asks for an image before `runtime_init`. An image replaces
@@ -335,8 +371,8 @@ are members of `Sys`, so new system calls for them need no change elsewhere.
 
 `BPYTHON_OFF` takes a comma list of features to turn off: `image`, `reset`,
 `core`, `calls`, `loops`, `latch` and `stmt` (`src/core/switches.blood`).
-Today only `image` guards a call. The others are reserved for the feature
-they name. The list is read once, when the world is made, also under `-E`
+Today `image` guards a call and `core` selects the old loop. The others are
+reserved for the feature they name. The list is read once, when the world is made, also under `-E`
 and `-I`: turning a feature off is always safe, and child processes must
 obey it too. An unknown name prints one line to standard error. The bits
 live in `World.off` and not in `World.mem`, because an image or a reset
