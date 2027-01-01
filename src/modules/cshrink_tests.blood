@@ -36,17 +36,20 @@ const TCJK_VECTORS: [([u32; 4], str); 24] = [
 /// Encodes `text`, the first `cut` code points in a call of their own.
 /// `.None` when one of them has no code.
 fn tcjk_enc(cid: i32, text: [u32], cut: u64) -> Option<Vec<u8>> {
-    let st: [u64; 1] = [0]
+    let st: [u64; 1] = [cjk_init_state(cid, false)]
     let out = Vec.zeroed_u8(text.len() * 16 + 32)
-    let n: u64 = 0
-    for (from, to, last) in [(0u64, cut, false), (cut, text.len(), true)] {
-        let meta: [u64; 4] = [0; 4]
-        if cjk_encode_step(cid, mut st, text[from..to], last, mut out[n..], mut meta) != 0 {
-            return .None
-        }
-        assert meta[0] == to - from
-        n += meta[1]
+    let meta: [u64; 4] = [0; 4]
+    let rc = cjk_encode_step(cid, mut st, text[0..cut], false, mut out, mut meta)
+    if rc == CJK_ILLEGAL { return .None }
+    let (read, n) = (meta[0], meta[1])
+    // Only the first half of a pair waits.
+    assert read + (if rc == CJK_TOO_FEW { 1 } else { 0 }) == cut
+    if cjk_encode_step(cid, mut st, text[read..], true, mut out[n..], mut meta) != CJK_OK {
+        return .None
     }
+    assert read + meta[0] == text.len()
+    n += meta[1]
+    n += cjk_encode_reset(cid, mut st, mut out[n..])
     out.truncate(n)
     .Some(out)
 }
@@ -54,15 +57,15 @@ fn tcjk_enc(cid: i32, text: [u32], cut: u64) -> Option<Vec<u8>> {
 /// Decodes `b`, the first `cut` bytes in a call of their own. `.None` when
 /// they are wrong.
 fn tcjk_dec(cid: i32, b: [u8], cut: u64) -> Option<Vec<u32>> {
-    let st: [u64; 1] = [0]
+    let st: [u64; 1] = [cjk_init_state(cid, true)]
     let out: Vec<u32> = Vec.filled(b.len() * 2 + 8, 0u32)
     let meta: [u64; 4] = [0; 4]
-    if cjk_decode_step(cid, mut st, b[0..cut], false, mut out, mut meta) < 0 {
+    if cjk_decode_step(cid, mut st, b[0..cut], mut out, mut meta) < 0 {
         return .None
     }
     let (read, n) = (meta[0], meta[1])
     assert read <= cut
-    if cjk_decode_step(cid, mut st, b[read..], true, mut out[n..], mut meta) != 0 {
+    if cjk_decode_step(cid, mut st, b[read..], mut out[n..], mut meta) != CJK_OK {
         return .None
     }
     assert read + meta[0] == b.len()
@@ -80,9 +83,7 @@ test "cjk codecs agree with CPython on text in every codec" {
     for i in 0..24u64 {
         let (padded, hex) = TCJK_VECTORS[i]
         let text = padded[0..if padded[3] == 0 { 3u64 } else { 4u64 }]
-        let h = std.bytes.of_str(hex)
-        let want = [(ba_hex_nibble(h[k * 2]) * 16 + ba_hex_nibble(h[k * 2 + 1])).to_u8()
-            for k in 0..h.len() / 2]
+        let want = tcjk_bytes(hex)
         let cid = i.to_i32()
         if !tcjk_gives(tcjk_enc(cid, text, 0), want.view_of())
             || !tcjk_gives(tcjk_dec(cid, want.view_of(), 0), text) {
@@ -145,16 +146,18 @@ fn tcjk_reads_all(cid: i32, xs: Vec<u64>) -> bool {
     let special: [u8; 16] = [0x1B, 0x24, 0x28, 0x42, 0x4A, 0x7E, 0x7B, 0x7D, 0x0E, 0x0F,
         0x8E, 0x8F, 0x81, 0x30, 0xA1, 0xFE]
     let b = [if x >= 256 { special[x % 16] } else { x.to_u8() } for x in xs]
-    let st: [u64; 1] = [0]
+    let st: [u64; 1] = [cjk_init_state(cid, true)]
     let out: [u32; 16] = [0; 16]
     let at: u64 = 0
     while at < b.len() {
         let meta: [u64; 4] = [0; 4]
-        let rc = cjk_decode_step(cid, mut st, b[at..], true, mut out, mut meta)
+        let rc = cjk_decode_step(cid, mut st, b[at..], mut out, mut meta)
         let (read, bad) = (meta[0], meta[2])
-        if rc == 1 || (rc == 0 && bad != 0) || (rc < 0 && bad == 0) { return false }
-        if read + bad == 0 || at + read + bad > b.len() { return false }
-        for i in 0..meta[1] { if out[i] == 0 && b[at..].len() == 0 { return false } }
+        if at + read + bad > b.len() || (rc == CJK_ILLEGAL) != (bad != 0) { return false }
+        if rc == CJK_INTERNAL { return false }
+        // A sequence that the input cuts short goes on for 15 bytes at most.
+        if rc == CJK_TOO_FEW { return b.len() - at - read < 16 }
+        if read + bad == 0 { return false }
         at += read + bad
     }
     true
@@ -165,6 +168,220 @@ test "cjk decoders read any bytes to the end" {
         assert_prop(prop_check("any bytes in ${CJK_NAMES[cid.to_u64()]}", 37, 150,
             { mut r => prop_list(mut r, 24, 512) }, prop_shrink_list,
             { xs => tcjk_reads_all(cid, xs) }))
+    }
+}
+
+fn tcjk_bytes(hex: str) -> Vec<u8> {
+    let h = std.bytes.of_str(hex)
+    [(ba_hex_nibble(h[k * 2]) * 16 + ba_hex_nibble(h[k * 2 + 1])).to_u8()
+        for k in 0..h.len() / 2]
+}
+
+/// `b` decoded as with `errors="replace"`.
+fn tcjk_replace(cid: i32, b: [u8]) -> Vec<u32> {
+    let st: [u64; 1] = [cjk_init_state(cid, true)]
+    let out: [u32; 64] = [0; 64]
+    let text: Vec<u32> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let meta: [u64; 4] = [0; 4]
+        let rc = cjk_decode_step(cid, mut st, b[at..], mut out, mut meta)
+        for i in 0..meta[1] { text.push(out[i]) }
+        at += meta[0] + meta[2]
+        if rc == CJK_TOO_FEW { at = b.len() }
+        if rc != CJK_OK { text.push(0xFFFD) }
+    }
+    text
+}
+
+/// Wrong bytes, and what CPython 3.12 makes of them with `replace`. Zeros
+/// follow the text.
+const TCJK_WRONG: [(i32, str, [u32; 5]); 24] = [
+    (CJK_ID_CP949, "8130", [0xFFFD, 0x30, 0, 0, 0]),
+    (CJK_ID_CP950, "8130", [0xFFFD, 0x30, 0, 0, 0]),
+    (CJK_ID_BIG5HKSCS, "8130", [0xFFFD, 0x30, 0, 0, 0]),
+    (CJK_ID_CP932, "eb7879", [0xFFFD, 0x78, 0x79, 0, 0]),
+    (CJK_ID_JOHAB, "d8616263", [0xFFFD, 0x61, 0x62, 0x63, 0]),
+    (CJK_ID_GB18030, "84398439c1c4", [0xFFFD, 0x39, 0xFFFD, 0x39, 0x804A]),
+    (CJK_ID_SHIFT_JIS, "eafc", [0xFFFD, 0xFFFD, 0, 0, 0]),
+    (CJK_ID_HZ, "7e7b797941447e7d", [0xFFFD, 0xFFFD, 0x804A, 0, 0]),
+    (CJK_ID_EUC_KR, "a4d4a4b6a4d0a4d5", [0xFFFD, 0x6E21, 0xB544, 0x572D, 0xFFFD]),
+    // The one case of two wrong bytes outside ISO-2022.
+    (CJK_ID_EUC_JISX0213, "aea1", [0xFFFD, 0, 0, 0, 0]),
+    // A set that the codec lacks, as a whole escape sequence.
+    (CJK_ID_ISO2022_KR, "1b24422422", [0xFFFD, 0x24, 0x22, 0, 0]),
+    (CJK_ID_ISO2022_JP, "1b2478", [0xFFFD, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_JP, "1b242841303b", [0xFFFD, 0x30, 0x3B, 0, 0]),
+    (CJK_ID_ISO2022_JP_2004, "1b284a5c", [0xFFFD, 0x5C, 0, 0, 0]),
+    (23, "1b2849317e", [0xFF71, 0xFFFD, 0, 0, 0]),
+    // Sequences that are right, but rare.
+    (CJK_ID_ISO2022_JP, "1b5b316d41", [0x1B, 0x5B, 0x31, 0x6D, 0x41]),
+    (CJK_ID_ISO2022_JP, "1b26401b24422422", [0x3042, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_KR, "1b2429430e2454", [0x3164, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_JP_2, "1b2e411b4e69", [0xE9, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_JP_2, "1b2e461b4e24", [0xFFFD, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_JP_2, "1b2e461b4e61", [0x3B1, 0, 0, 0, 0]),
+    (CJK_ID_EUC_JISX0213, "8ffdbb", [0x9B1D, 0, 0, 0, 0]),
+    (CJK_ID_ISO2022_JP_3, "1b2428507d3b", [0x9B1C, 0, 0, 0, 0]),
+    (CJK_ID_SHIFT_JIS_2004, "5c7e815f81b0", [0xA5, 0x203E, 0x5C, 0x7E, 0]),
+]
+
+test "cjk decoders go on after the wrong bytes alone" {
+    for (cid, hex, padded) in TCJK_WRONG {
+        let n: u64 = 0
+        while n < 5 && padded[n] != 0 { n += 1 }
+        assert tcjk_replace(cid, tcjk_bytes(hex).view_of()).view_of() == padded[..n]
+    }
+}
+
+/// One or two characters and their bytes in CPython 3.12, `""` for none. The
+/// flag is set where the bytes decode to the same text.
+const TCJK_RARE: [(i32, [u32; 2], str, bool); 33] = [
+    (CJK_ID_EUC_KR, [0xC4D4, 0], "a4d4a4b6a4d0a4d4", true),
+    (CJK_ID_BIG5HKSCS, [0xCA, 0x304], "8862", true),
+    (CJK_ID_BIG5HKSCS, [0xCA, 0x30C], "8864", true),
+    (CJK_ID_BIG5HKSCS, [0xEA, 0x304], "88a3", true),
+    (CJK_ID_BIG5HKSCS, [0xEA, 0x30C], "88a5", true),
+    (CJK_ID_BIG5HKSCS, [0xCA, 0], "8866", true),
+    (CJK_ID_CP932, [0x80, 0], "80", true),
+    (CJK_ID_CP932, [0xF8F0, 0], "a0", true),
+    (CJK_ID_CP932, [0xF8F1, 0], "fd", true),
+    (CJK_ID_CP932, [0xF8F3, 0], "ff", true),
+    (CJK_ID_EUC_JP, [0xA5, 0], "5c", false),
+    (CJK_ID_EUC_JP, [0x203E, 0], "7e", false),
+    (CJK_ID_EUC_JP, [0xFF3C, 0], "a1c0", true),
+    (CJK_ID_ISO2022_JP, [0xA5, 0], "1b284a5c1b2842", true),
+    (CJK_ID_ISO2022_JP, [0x203E, 0], "1b284a7e1b2842", true),
+    (CJK_ID_ISO2022_JP_2, [0x6C49, 0], "1b2428413a3a1b2842", true),
+    (CJK_ID_ISO2022_JP_2, [0xFF, 0], "1b2428442b731b2842", true),
+    (CJK_ID_SHIFT_JIS_2004, [0x5C, 0], "815f", true),
+    (CJK_ID_SHIFT_JIS_2004, [0x7E, 0], "81b0", true),
+    (CJK_ID_SHIFT_JISX0213, [0x5C, 0], "815f", true),
+    (CJK_ID_SHIFT_JIS_2004, [0xFF3C, 0], "", false),
+    (CJK_ID_SHIFT_JIS_2004, [0x3400, 0], "", false),
+    (CJK_ID_EUC_JIS_2004, [0xFF5E, 0], "a2b2", true),
+    (CJK_ID_EUC_JISX0213, [0x9B1D, 0], "8ffdbb", true),
+    (CJK_ID_EUC_JISX0213, [0x9B1C, 0], "", false),
+    (CJK_ID_EUC_JISX0213, [0x4FF1, 0], "", false),
+    (CJK_ID_ISO2022_KR, [0xC4D4, 0], "", false),
+    (CJK_ID_ISO2022_JP, [0xFF71, 0], "", false),
+    (CJK_ID_ISO2022_JP_3, [0x9B1D, 0], "1b2428507d3b1b2842", false),
+    // CPython cuts the second character to 16 bits.
+    (CJK_ID_EUC_JIS_2004, [0x304B, 0x1_309A], "a4f7", false),
+    (CJK_ID_BIG5HKSCS, [0xCA, 0x1_0304], "8862", false),
+    (CJK_ID_EUC_JIS_2004, [0xE6, 0x300], "abc4", true),
+    (CJK_ID_EUC_JIS_2004, [0xE6, 0], "a9dc", true),
+]
+
+test "cjk characters that the codecs treat one by one" {
+    for (cid, padded, hex, same) in TCJK_RARE {
+        let text = padded[..if padded[1] == 0 { 1u64 } else { 2u64 }]
+        for cut in 0..text.len() + 1 {
+            let got = tcjk_enc(cid, text, cut)
+            if hex.len() == 0 {
+                assert got is .None
+                continue
+            }
+            assert tcjk_gives(got, tcjk_bytes(hex).view_of())
+        }
+        if same { assert tcjk_gives(tcjk_dec(cid, tcjk_bytes(hex).view_of(), 0), text) }
+    }
+    // A pair with U+0000 loses it, as in CPython.
+    assert tcjk_gives(tcjk_enc(CJK_ID_ISO2022_JP_2004, [0x304B, 0], 0),
+        tcjk_bytes("1b242851242b1b2842").view_of())
+}
+
+test "iso2022 codecs take the sets of their own alone" {
+    // By codec from `iso2022_kr`: which of these the decoder accepts.
+    let escapes = ["1b2842", "1b284a", "1b2849", "1b2440", "1b2442", "1b2441", "1b242843",
+        "1b242844", "1b24284f", "1b242850", "1b242851", "1b242943", "1b2e41", "1b2e46"]
+    let accepts = ["10000010000100", "11011000000000", "11011001000000", "11011111000111",
+        "10001000011000", "10001000110000", "11111001000000"]
+    for i in 0..7u64 {
+        for j in 0..escapes.len() {
+            let b = tcjk_bytes(escapes[j])
+            let meta: [u64; 4] = [0; 4]
+            let out: [u32; 8] = [0; 8]
+            let cid = CJK_ID_ISO2022_KR + i.to_i32()
+            let st: [u64; 1] = [cjk_init_state(cid, true)]
+            let rc = cjk_decode_step(cid, mut st, b.view_of(), mut out, mut meta)
+            assert (rc == CJK_OK) == (accepts[i].byte(j) == '1')
+            // The whole sequence is wrong, and the set stays as it was.
+            if rc != CJK_OK {
+                assert meta[2] == b.len()
+                assert st[0] == cjk_init_state(cid, true)
+            }
+        }
+    }
+}
+
+test "cjk incremental objects and streams keep the state of CPython" {
+    provide { Sys } {
+        let ok = perf_eval_int("import _multibytecodec as m, _codecs_jp, _codecs_hk, _codecs_iso2022
+def make(base, codec):
+    return type('T', (base,), {'codec': codec})
+def error(f, *a):
+    try:
+        f(*a)
+    except Exception as e:
+        return type(e).__name__ + ': ' + str(e)
+    return 'none'
+class Stream:
+    def __init__(self, *parts):
+        self.parts = list(parts)
+        self.sizes = []
+    def read(self, size=-1):
+        self.sizes.append(size)
+        return self.parts.pop(0) if self.parts else b''
+    def write(self, b):
+        self.parts.append(b)
+jis = _codecs_jp.getcodec('euc_jis_2004')
+enc = make(m.MultibyteIncrementalEncoder, jis)()
+iso = make(m.MultibyteIncrementalEncoder, _codecs_iso2022.getcodec('iso2022_kr'))()
+dec = make(m.MultibyteIncrementalDecoder, _codecs_jp.getcodec('euc_jp'))()
+isodec = make(m.MultibyteIncrementalDecoder, _codecs_iso2022.getcodec('iso2022_jp'))()
+got = [
+    enc.encode('\\xe6'), enc.getstate(), enc.encode('\\u0300'), enc.getstate(),
+    enc.setstate(10928898), enc.encode('', True), enc.getstate(),
+    error(enc.setstate, 9), error(enc.setstate, 0xff01), error(enc.setstate, -1),
+    error(enc.setstate, 1 << 136), error(enc.setstate, 'x'),
+    iso.encode('\\uac00'), iso.getstate() >> 8, iso.reset(), iso.getstate() >> 8, iso.encode('\\uac00', True),
+    dec.decode(b'a\\x8f\\xb0'), dec.getstate(), dec.decode(b'\\xa1'), dec.getstate(),
+    error(dec.setstate, (b'123456789', 0)), error(dec.setstate, [b'', 0]), error(dec.setstate, ('', 0)),
+    isodec.decode(b'\\x1b$$B0'), isodec.getstate(), isodec.reset(), isodec.getstate(),
+    error(isodec.decode, b'\\x1b(123456789'),
+    error(m.MultibyteStreamReader, None),
+    error(make(m.MultibyteStreamReader, jis)(None).read),
+    error(make(m.MultibyteIncrementalEncoder, 3)),
+]
+want = [
+    b'', 10928898, b'\\xab\\xc4', 0,
+    None, b'\\xa9\\xdc', 0,
+    'UnicodeError: pending buffer too large',
+    \"UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte\",
+    \"OverflowError: can't convert negative int to unsigned\", 'OverflowError: int too big to convert',
+    'TypeError: setstate() argument must be int, not str',
+    b'\\x1b$$)C\\x0e0!', 0x10000c342, None, 0xc342, b'\\x0e0!\\x0f',
+    'a', (b'\\x8f\\xb0', 0), '\\u4e02', (b'', 0),
+    'UnicodeError: pending buffer too large', 'TypeError: setstate() argument must be tuple, not list',
+    'TypeError: setstate(): illegal state argument',
+    '', (b'0', 0x4242c2), None, (b'', 0x424242),
+    'UnicodeError: pending buffer overflow',
+    \"AttributeError: type object '_multibytecodec.MultibyteStreamReader' has no attribute 'codec'\",
+    \"AttributeError: 'NoneType' object has no attribute 'read'\",
+    'TypeError: codec is unexpected type',
+]
+s = Stream(b'\\xa4', b'\\xf7')
+got += [make(m.MultibyteStreamReader, jis)(s).read(4), s.sizes]
+want += ['\\u304b\\u309a', [4, 1]]
+s = Stream()
+w = make(m.MultibyteStreamWriter, _codecs_hk.getcodec('big5hkscs'))(s)
+got += [w.write('a\\xca'), w.reset(), w.write('\\xca'), w.write('\\u0304'), w.reset(), s.parts]
+want += [None, None, None, None, None, [b'a', b'\\x88\\x66', b'', b'\\x88\\x62']]
+bad = [i for i in range(len(want)) if got[i] != want[i]]
+ok = 0 if len(got) == len(want) and not bad else 1 + sum(1 << i for i in bad[:1])
+", "ok")?
+        assert ok == 0
     }
 }
 

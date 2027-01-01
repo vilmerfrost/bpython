@@ -45,24 +45,44 @@ def extract_2byte_codec(name, b1_range, b2_ranges):
     return sorted(dec.items()), sorted(enc.items())
 
 
-def extract_euc_plane(name, prefix_bytes):
-    """Extract 94x94 plane (0xA1..0xFE x 0xA1..0xFE) keyed by 7-bit ku/ten
-    `(b1 & 0x7F) << 8 | (b2 & 0x7F)`. Returns (dec1, dec2_pairs, enc1)."""
-    dec1 = {}
-    dec2 = []
+def extract_plane(name, prefix, mask=0x80):
+    """Decode a 94x94 plane of `name`: `prefix` and two bytes with the bits of
+    `mask` set. Return [(code, code point)] and the codes that stand for two
+    code points, [(code, first, second)]. Codes have both high bits set.
+    """
+    dec, pairs = [], []
     for b1 in range(0xA1, 0xFF):
         for b2 in range(0xA1, 0xFF):
-            raw = prefix_bytes + bytes([b1, b2])
+            raw = prefix + bytes([(b1 & 0x7F) | mask, (b2 & 0x7F) | mask])
             try:
                 s = raw.decode(name)
             except UnicodeDecodeError:
                 continue
-            key = ((b1 & 0x7F) << 8) | (b2 & 0x7F)
             if len(s) == 1:
-                dec1[key] = ord(s)
+                dec.append(((b1 << 8) | b2, ord(s)))
             elif len(s) == 2:
-                dec2.append((key, ord(s[0]), ord(s[1])))
-    return sorted(dec1.items()), sorted(dec2)
+                pairs.append(((b1 << 8) | b2, ord(s[0]), ord(s[1])))
+    return dec, pairs
+
+
+def extract_0213(name, mark):
+    """Return (dec1, enc1, pairs, dec2, enc2) of the two planes of JIS X 0213.
+
+    `name` is the ISO-2022 codec that calls plane 1 `mark`. ISO-2022 names
+    each set, so this leaves out JIS X 0212, which the EUC codecs add to plane
+    2, and the special cases of the EUC and Shift-JIS codecs.
+    """
+    dec1, pairs = extract_plane(name, b"\x1b$(" + mark, 0)
+    dec2, _ = extract_plane(name, b"\x1b$(P", 0)
+    enc1, enc2 = [], []
+    for u in range(0x80, 0x30000):
+        try:
+            head = chr(u).encode(name)[:-3]
+        except UnicodeEncodeError:
+            continue
+        code = (head[-2] << 8) | head[-1] | 0x8080
+        (enc2 if head[:-2] == b"\x1b$(P" else enc1).append((u, code))
+    return dec1, enc1, pairs, dec2, enc2
 
 
 def extract_gb18030_ranges():
@@ -129,13 +149,8 @@ def extract_enc(name, prefix, lead_skip=None):
     return out
 
 
-def high(pairs):
-    """Move 7-bit row and cell keys to 0x8080, where the EUC codecs have them."""
-    return [(key | 0x8080, value) for key, value in pairs]
-
-
 def collect():
-    """Return (tables, gb18030 ranges, JIS X 0213 pairs, ISO-8859-7 half)."""
+    """Return (tables, gb18030 ranges, JIS X 0213 pairs)."""
     tables = []
 
     def both(tag, dec, enc):
@@ -143,9 +158,7 @@ def collect():
         tables.append((tag + "_ENC", enc))
 
     def euc(tag, name, prefix=b"", lead_skip=None):
-        dec, pairs = extract_euc_plane(name, prefix)
-        both(tag, high(dec), extract_enc(name, prefix, lead_skip))
-        return pairs
+        both(tag, extract_plane(name, prefix)[0], extract_enc(name, prefix, lead_skip))
 
     low = (0x40, 0x7E)
     euc("GB2312", "gb2312")
@@ -158,11 +171,16 @@ def collect():
     euc("JIS0212", "euc_jp", b"\x8f")
     both("CP932", *extract_2byte_codec(
         "cp932", list(range(0x81, 0xA0)) + list(range(0xE0, 0xFD)), [low, (0x80, 0xFC)]))
-    pairs = euc("JIS2004_1", "euc_jis_2004", lead_skip=0x8E)
-    euc("JIS2004_2", "euc_jis_2004", b"\x8f")
-    euc("JIS2000_1", "euc_jisx0213", lead_skip=0x8E)
-    euc("JIS2000_2", "euc_jisx0213", b"\x8f")
-    euc("KSX1001", "euc_kr")
+    pairs = None
+    for tag, name, mark in (("2004", "iso2022_jp_2004", b"Q"), ("2000", "iso2022_jp_3", b"O")):
+        dec1, enc1, found, dec2, enc2 = extract_0213(name, mark)
+        assert pairs in (None, found)
+        pairs = found
+        both(f"JIS{tag}_1", dec1, enc1)
+        both(f"JIS{tag}_2", dec2, enc2)
+    # 0xA4D4 is a character here. EUC-KR takes it as the start of 8 bytes.
+    both("KSX1001", extract_plane("iso2022_kr", b"\x1b$)C\x0e", 0)[0],
+         extract_enc("euc_kr", b""))
     both("CP949", *extract_2byte_codec(
         "cp949", range(0x81, 0xFF), [(0x41, 0x5A), (0x61, 0x7A), (0x81, 0xFE)]))
     both("JOHAB", *extract_2byte_codec(
@@ -170,14 +188,7 @@ def collect():
     both("BIG5", *extract_2byte_codec("big5", range(0xA1, 0xFA), [low, (0xA1, 0xFE)]))
     both("CP950", *extract_2byte_codec("cp950", range(0x81, 0xFF), [low, (0xA1, 0xFE)]))
     both("HKSCS", *extract_2byte_codec("big5hkscs", range(0x81, 0xFF), [low, (0xA1, 0xFE)]))
-
-    greek = []
-    for b in range(0xA0, 0x100):
-        try:
-            greek.append(ord(bytes([b]).decode("iso8859_7")))
-        except UnicodeDecodeError:
-            greek.append(0)
-    return tables, extract_gb18030_ranges(), pairs, greek
+    return tables, extract_gb18030_ranges(), pairs
 
 
 def array(name, values):
@@ -188,7 +199,7 @@ def array(name, values):
 
 
 def build_pack():
-    tables, ranges, pairs, greek = collect()
+    tables, ranges, pairs = collect()
     trie = Trie()
     lines = [
         "// Generated by tools/gen_cjk.py from CPython 3.12. Do not edit.",
@@ -201,10 +212,7 @@ def build_pack():
     lines += ["", "/// GB18030 four-byte ranges: first and last code point, first linear code."]
     lines += array("CJK_GB18030_RANGES", [x for row in ranges for x in row])
     lines += ["/// JIS X 0213 codes that stand for two code points: code, first, second."]
-    lines += array("CJK_JIS0213_PAIRS",
-                   [x for k, u1, u2 in pairs for x in (k | 0x8080, u1, u2)])
-    lines += ["/// ISO-8859-7 from 0xA0, 0 where nothing is assigned."]
-    lines += array("CJK_ISO8859_7", greek)
+    lines += array("CJK_JIS0213_PAIRS", [x for row in pairs for x in row])
     lines += ["/// The trie nodes, 97 bytes each with the line end."]
     lines += ['pub const CJK_TRIE: str = r#"' + trie.text() + '"#', ""]
     return "\n".join(lines)
