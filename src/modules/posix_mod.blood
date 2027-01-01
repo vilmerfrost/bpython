@@ -1933,7 +1933,6 @@ fn posix_have_functions(w: World, mut t: Thread) -> Val needs { Sys } {
         "HAVE_FCHOWN",
         "HAVE_FCHOWNAT",
         "HAVE_FDOPENDIR",
-        "HAVE_FEXECVE",
         "HAVE_FPATHCONF",
         "HAVE_FSTATAT",
         "HAVE_FSTATVFS",
@@ -1952,6 +1951,8 @@ fn posix_have_functions(w: World, mut t: Thread) -> Val needs { Sys } {
         "HAVE_UNLINKAT",
         "HAVE_UTIMENSAT",
     ]
+    // For this name `os` puts `execve` in `supports_fd`.
+    if FcntlHost.is_darwin() == 0 { items.push("HAVE_FEXECVE") }
     for s in items {
         let v = str_new(w, mut t, s)
         list_push(w, mut t, l.bits, v)
@@ -2949,6 +2950,17 @@ pub fn posix_sched_getparam(w: World, mut t: Thread, slf: Val, pid_v: Val)
     ptr(a)
 }
 
+/// Functions that CPython does not have on macOS, where the system calls
+/// behind them are missing. Programs ask with `hasattr` before they call one.
+const POSIX_LINUX_ONLY: [str; 28] = [
+    "sched_getaffinity", "sched_setaffinity", "sched_getparam", "sched_setparam",
+    "sched_getscheduler", "sched_setscheduler", "getresuid", "getresgid",
+    "setresuid", "setresgid", "posix_fallocate", "posix_fadvise", "memfd_create",
+    "pidfd_open", "splice", "copy_file_range", "getxattr", "setxattr",
+    "listxattr", "removexattr", "getrandom", "eventfd", "eventfd_read",
+    "eventfd_write", "unshare", "setns", "fdatasync", "pipe2",
+]
+
 fn posix_build_all(w: World, mut t: Thread, d: u64) -> Val needs { Sys } {
     let l = list_new(w, mut t)
     let pos: u64 = 0
@@ -2983,9 +2995,10 @@ pub fn posix_modinit(w: World, mut t: Thread, d: u64)
     let wi_tp = posix_waitid_type(w, mut t)
     dict_put_text(w, mut t, d, "waitid_result", newref(w, t, wi_tp))
     let csn = dict_new(w, mut t)
-    dict_put_text(w, mut t, csn.bits, "CS_PATH", imm(0))
-    dict_put_text(w, mut t, csn.bits, "CS_GNU_LIBC_VERSION", imm(2))
-    dict_put_text(w, mut t, csn.bits, "CS_GNU_LIBPTHREAD_VERSION", imm(3))
+    for name in ["CS_PATH", "CS_GNU_LIBC_VERSION", "CS_GNU_LIBPTHREAD_VERSION"] {
+        let id = posix_confstr_lookup(name, FcntlHost.is_darwin() != 0)
+        if id >= 0i32 { dict_put_text(w, mut t, csn.bits, name, imm(id.to_i64())) }
+    }
     dict_put_text(w, mut t, d, "confstr_names", csn)
     let scn = dict_new(w, mut t)
     let sc_cnt = PosixExtHost.sysconf_count()
@@ -3023,11 +3036,7 @@ pub fn posix_modinit(w: World, mut t: Thread, d: u64)
     dict_put_text(w, mut t, d, "pathconf_names", pcn)
     posix_add_consts(w, mut t, d)
     if FcntlHost.is_darwin() != 0 {
-        let drop_names: [str; 4] = [
-            "sched_getaffinity", "sched_setaffinity",
-            "sched_getparam", "sched_setparam",
-        ]
-        for dn in drop_names {
+        for dn in POSIX_LINUX_ONLY {
             let dk = str_new(w, mut t, dn)
             let _ = dict_del_str(w, mut t, d, dk)
             decref(w, mut t, dk)

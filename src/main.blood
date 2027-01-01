@@ -1112,10 +1112,11 @@ pub fn finalize_modules_shutdown(w: World, mut t: Thread) needs { Sys } {
 }
 
 /// Parses `PYTHONHASHSEED` (or draws 8 OS random bytes when unset/"random").
+/// `-R` (`fresh`) wins over the variable, which is then not even checked.
 /// Returns `(seed, randomized, ok)`.
-fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool) -> (u64, bool, bool)
-    needs { Sys } {
-    let raw = if ignore_env { "" } else { env.get("PYTHONHASHSEED") ?? "" }
+priv fn resolve_hash_seed(env: std.sys.EnvMap, ignore_env: bool, fresh: bool)
+    -> (u64, bool, bool) needs { Sys } {
+    let raw = if ignore_env || fresh { "" } else { env.get("PYTHONHASHSEED") ?? "" }
     if raw.len() == 0 || raw == "random" {
         let rb: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
             std.os.Errno { .. } => [],
@@ -1659,7 +1660,8 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
             return 1
         }
     }
-    let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env, opts.ignore_env)
+    let (hash_seed, hash_rand, seed_ok) = resolve_hash_seed(env, opts.ignore_env,
+        opts.fresh_seed)
     if !seed_ok {
         std.sys.Stdio.eprintln(
             "Fatal Python error: init_fs_encoding: PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]")

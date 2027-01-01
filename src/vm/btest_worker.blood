@@ -1522,6 +1522,10 @@ def _save_state(pre_modules):
 
 def _restore_state(saved, mod_name, seq, filepath, cap_out, cap_err):
     """Undoes a run in a heap that stays: with `BPYTHON_OFF=reset`."""
+    # First what the end of a process would do: see `_end_run`. The loop took
+    # the exit functions of the worker itself out of the list.
+    _restore_mod_dict(_b_builtins.__dict__, _boot_mod_dicts["builtins"], _boot_mod_items["builtins"])
+    _run_exitfuncs()
     _restore_process(saved["process"])
     _cleanup_modules(mod_name, saved["modules"], saved["mod_dicts"])
     _b_sys.stdout = cap_out
@@ -2061,12 +2065,22 @@ const WORKER_QUIT: i64 = 3
 const WORKER_RESUME: str = "--resume="
 /// A reply nests as deep as a runner makes it. Deeper ones are refused.
 const WORKER_JSON_DEPTH: u64 = 100
+/// How much of what a run wrote to descriptor 1 goes into its reply.
+const WORKER_RAW_MAX: u64 = 16 << 20
 
-/// The ends of the protocol and what was read but not yet handled.
+/// The ends of the protocol and what was read but not yet handled. All
+/// descriptors here are private: they have high numbers and no child gets
+/// them. They are open before the first heap is saved, so the audit knows
+/// them and does not take them for leaks.
 struct WorkerIo {
     input: i32
     output: i32
     errors: i32
+    /// Where descriptor 1 leads while tests run: an open file without a name,
+    /// or `/dev/null`.
+    sink: i32
+    /// Whether `sink` is the file. Then its text goes into the replies.
+    keeps_raw: bool
     buf: Vec<u8>
     from: u64
     eof: bool
@@ -2097,22 +2111,90 @@ fn worker_dup(fd: i32) -> i32 needs { Sys } {
     if copy < 0i32 { copy } else { fd_move_high(copy) }
 }
 
-/// Moves the protocol to private descriptors. Tests get `/dev/null` as stdin,
-/// and as stdout when the parent asks for it with `BTEST_WORKER_DEDICATED_FD`.
+/// Moves the protocol to private descriptors. Tests get `/dev/null` as stdin.
+/// Descriptor 1 never leads to the parent: `os.write(1, ..)` and programs that
+/// a test starts write to a file, and `worker_raw_add` puts that text into the
+/// reply. With `BTEST_WORKER_DEDICATED_FD=1` the parent wants it dropped.
 fn worker_open(w: World) -> WorkerIo needs { Sys } {
     let io = WorkerIo {
         input: worker_dup(0i32), output: worker_dup(1i32), errors: worker_dup(2i32),
-        buf: [], from: 0, eof: false,
+        sink: -1i32, keeps_raw: false, buf: [], from: 0, eof: false,
     }
     let null = PosixExtHost.openat(-100i32, std.bytes.of_str("/dev/null").view_of(),
         2i32, 0u32) ?? -1i32
-    if null < 0i32 { return io }
-    let _ = FcntlHost.dup2_inh(null, 0i32, 1i32) ?? 0i32
-    if world_env_get(w, "BTEST_WORKER_DEDICATED_FD") == "1" {
-        let _ = FcntlHost.dup2_inh(null, 1i32, 1i32) ?? 0i32
-    }
-    ImageHost.close(null)
+    if null >= 0i32 { let _ = FcntlHost.dup2_inh(null, 0i32, 1i32) ?? 0i32 }
+    if world_env_get(w, "BTEST_WORKER_DEDICATED_FD") != "1" { io.sink = worker_raw_file(w) }
+    io.keeps_raw = io.sink >= 0i32
+    if io.keeps_raw { if null >= 0i32 { ImageHost.close(null) } }
+    else if null >= 0i32 { io.sink = fd_move_high(null) }
+    worker_raw_connect(io)
     io
+}
+
+/// The file for what tests write to descriptor 1, or -1. It starts empty and
+/// every write goes to its end.
+fn worker_raw_file(w: World) -> i32 needs { Sys } {
+    for dir in [world_env_get(w, "TMPDIR"), "/tmp"] {
+        if dir.len() == 0 { continue }
+        let raw = try { probe_fd_in(dir, std.sys.Clock.now())? } catch {
+            std.sys.IoError { .. } => continue,
+            std.os.Errno { .. } => continue,
+        }
+        let fd = fd_move_high(raw)
+        let flags = FcntlHost.fcntl_int(fd, 3i32, 0) ?? 2i32   // F_GETFL
+        let _ = FcntlHost.fcntl_int(fd, 4i32,
+            (flags | std.os.O_APPEND).to_i64()) ?? 0i32   // F_SETFL
+        return fd
+    }
+    -1i32
+}
+
+/// Puts descriptor 1 on the sink. Without one it gets closed: a failed write
+/// is better than one into the protocol.
+fn worker_raw_connect(io: WorkerIo) needs { Sys } {
+    if io.sink < 0i32 { ImageHost.close(1i32); return }
+    let _ = FcntlHost.dup2_inh(io.sink, 1i32, 1i32) ?? 0i32
+}
+
+/// Takes what was written to descriptor 1 since the last call.
+fn worker_raw_take(io: WorkerIo) -> Vec<u8> needs { Sys } {
+    if !io.keeps_raw { return [] }
+    let st: [i64; 13] = [0i64; 13]
+    let _ = PosixExtHost.fstat(io.sink, mut st) ?? 0i32
+    let size = std.num.max(st[6], 0).to_u64()
+    if size == 0 { return [] }
+    let out: Vec<u8> = Vec.zeroed_u8(std.num.min(size, WORKER_RAW_MAX))
+    let at: u64 = 0
+    while at < out.len() {
+        let n = PosixExtHost.preadv_buf(io.sink, mut out[at..], 1i32, at.to_i64(), 0i32) ?? 0i64
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    out.truncate(at)
+    if size > WORKER_RAW_MAX {
+        let note = "\n[${size - WORKER_RAW_MAX} more bytes on descriptor 1]\n"
+        for b in std.bytes.of_str(note) { out.push(b) }
+    }
+    let _ = posix_fd_truncate(io.sink, 0)
+    out
+}
+
+/// Appends `raw` to the text under "stdout" in a reply. Runs no Python code.
+/// A reply of a runner that has something else there stays as it is.
+fn worker_raw_add(w: World, mut t: Thread, reply: Val, raw: [u8]) needs { Sys } {
+    if raw.len() == 0 || !has_flag(w, reply, TPF_DICT) { return }
+    let key = intern_new(w, mut t, "stdout")
+    defer decref(w, mut t, key)
+    let old = dict_get_str(w, t, reply.bits, key)
+    defer decref(w, mut t, old)
+    if old.bits != 0 && !is_str(w, old) { return }
+    let text = str_new(w, mut t, std.text.from_utf8_lossy(raw))
+    defer decref(w, mut t, text)
+    let both = if old.bits == 0 { newref(w, t, text) } else {
+        str_concat(w, mut t, old.bits, text.bits)
+    }
+    dict_set_str(w, mut t, reply.bits, key, both)
+    decref(w, mut t, both)
 }
 
 /// Waits until `fd` can be read or written. For a descriptor that does not
@@ -2488,18 +2570,44 @@ fn worker_load(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo, raw
     true
 }
 
+/// Calls `_worker_step`. In a heap that stays (`keeps_heap`), the exit
+/// functions of the worker and its runner are out of the list meanwhile, so
+/// that the end of a run calls those of the run alone.
+fn worker_step(w: World, mut t: Thread, step: Val, raw: [u8], counts: (i64, i64, i64),
+    keeps_heap: bool) -> Val needs { Sys } fails { PyErr } {
+    let line = bytes_new(w, mut t, raw)
+    defer decref(w, mut t, line)
+    let parked: Vec<Val> = []
+    if keeps_heap {
+        let list = ld(w, G_ATEXIT_LIST)
+        if list != 0 {
+            for i in 0..list_len(w, list) { parked.push(newref(w, t, list_get(w, list, i))) }
+            list_truncate(w, mut t, list, 0)
+        }
+    }
+    let (got, failed) = try {
+        (call4(w, mut t, step, line, imm(counts.0), imm(counts.1), imm(counts.2))?, false)
+    } catch { PyErr { .. } => (NULL, true) }
+    if parked.len() > 0 {
+        let list = atexit_ensure_list(w, mut t)
+        list_splice(w, mut t, list, 0, 0, parked)
+    }
+    if failed { fail PyErr {} }
+    got
+}
+
 /// Handles one request line. False when the worker has to stop.
 fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
     raw: [u8]) -> bool needs { Sys } fails { PyErr } {
+    // What a process of an earlier run wrote belongs to nobody.
+    let _ = worker_raw_take(io)
     loop {
-        let line = bytes_new(w, mut t, raw)
+        let counts = (l.seq, l.runs, l.reset_ns)
         let (got, failed) = try {
-            (call4(w, mut t, l.step, line, imm(l.seq), imm(l.runs),
-                imm(l.reset_ns))?, false)
+            (worker_step(w, mut t, l.step, raw, counts, l.reset.len() == 0)?, false)
         } catch { PyErr { .. } => (NULL, true) }
         // A child that a test forked came back. Its parent sends the reply.
         if std.sys.Process.pid() != l.pid { PosixExtHost.exit_raw(0i32) }
-        decref(w, mut t, line)
         // A run can break even the code around it. Only a signal ends the
         // worker.
         if failed && !err_is(w, t, T_EXCEPTION) { fail PyErr {} }
@@ -2525,6 +2633,11 @@ fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
                 if !worker_load(w, mut t, mut l, mut io, raw, key)? { return true }
                 continue
             }
+            if kind == WORKER_RAN {
+                // `sys.__stdout__` may still hold text for descriptor 1.
+                let _ = flush_stream(w, mut t, "__stdout__")
+                worker_raw_add(w, mut t, value, worker_raw_take(io))
+            }
             out = worker_reply_line(w, mut t, value, id)
         }
         decref(w, mut t, id)
@@ -2538,6 +2651,9 @@ fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
                 let start = std.sys.Clock.now()
                 worker_reset(w, mut t, mut l, mut io, at, [])?
                 l.reset_ns = (std.sys.Clock.now() - start).to_i64()
+            } else {
+                // No audit here notices a run that closed or moved it.
+                worker_raw_connect(io)
             }
         }
         return true

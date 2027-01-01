@@ -1,0 +1,75 @@
+/// Tests for the differences between macOS and Linux in `posix`. What they
+/// expect comes from CPython 3.12 on both systems.
+namespace bpython
+
+/// Runs `src`, whose checks are its own, with the built-in modules alone.
+/// Returns the message of the exception that it ended with, or "".
+priv fn posix_test_run(src: str) -> str needs { Sys } {
+    let w = test_world()
+    let t = test_thread(w)
+    defer Thread.release(move t)
+    builtins_init(w, mut t)
+    sys_init_opts(w, mut t, [], [], "\x01", path_abs("bpython"))
+    try {
+        let co = compile_str(w, mut t, src, "<posix-test>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let r = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, r)
+        ""
+    } catch { PyErr { .. } => test_error(w, mut t) }
+}
+
+test "posix.confstr: CS_PATH has the number of this system" {
+    provide { Sys } {
+        assert posix_confstr_lookup("CS_PATH", true) == 1i32
+        assert posix_confstr_lookup("CS_PATH", false) == 0i32
+        assert posix_confstr_lookup("CS_GNU_LIBC_VERSION", true) == -1i32
+        assert posix_confstr_lookup("CS_GNU_LIBC_VERSION", false) == 2i32
+        let got = posix_test_run("import posix\npath = posix.confstr('CS_PATH')\nassert '/usr/bin' in path.split(':'), path\nassert posix.confstr(posix.confstr_names['CS_PATH']) == path, 'by number'")
+        if got != "" { std.test.fail_msg(got) }
+    }
+}
+
+const POSIX_SPAWN_TEST: str = r#"
+import posix, _signal
+spawned = []
+for fn in (posix.posix_spawn, posix.posix_spawnp):
+    for key in ('setsigmask', 'setsigdef'):
+        for sig in (0, -1, _signal.NSIG, _signal.NSIG + 1, 2 ** 31, 2 ** 70):
+            try:
+                spawned.append(fn('/usr/bin/true', ['true'], {}, **{key: [_signal.SIGUSR1, sig]}))
+            except ValueError as e:
+                want = f'signal number {sig if sig < 2 ** 63 else -1} out of range [1; {_signal.NSIG - 1}]'
+                assert str(e) == want, f'{e} for {sig}'
+        for sig in (1, _signal.SIGUSR1, _signal.NSIG - 1):
+            pid = fn('/usr/bin/true', ['true'], {}, **{key: [sig]})
+            assert posix.waitpid(pid, 0)[1] == 0, f'status for {sig}'
+assert not spawned, 'a signal number was not checked'
+"#
+
+test "posix.posix_spawn: signal numbers must be below NSIG" {
+    provide { Sys } {
+        assert posix_test_run(POSIX_SPAWN_TEST) == ""
+    }
+}
+
+const POSIX_LINUX_TEST: str = r#"
+import posix, sys
+linux = ['getresuid', 'getresgid', 'setresuid', 'setresgid', 'posix_fallocate',
+         'posix_fadvise', 'sched_getaffinity', 'sched_getparam', 'memfd_create', 'splice',
+         'getxattr', 'pipe2']
+here = sys.platform == 'linux'
+for name in linux:
+    assert hasattr(posix, name) == here, name
+    assert (name in posix.__all__) == here, name + ' in __all__'
+assert ('HAVE_FEXECVE' in posix._have_functions) == here, 'HAVE_FEXECVE'
+assert 'getuid' in posix.__all__ and 'HAVE_FCHDIR' in posix._have_functions, 'common'
+"#
+
+test "posix: functions that only Linux has are not offered elsewhere" {
+    provide { Sys } {
+        assert posix_test_run(POSIX_LINUX_TEST) == ""
+    }
+}

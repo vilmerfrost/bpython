@@ -440,7 +440,10 @@ priv fn rt_io(bytes: [u8]) -> WorkerIo needs { Sys } fails { std.sys.IoError, st
     let at: u64 = 0
     while at < bytes.len() { at += FcntlHost.write(fd, bytes[at..])?.to_u64() }
     let _ = FcntlHost.lseek(fd, 0, 0i32)?
-    WorkerIo { input: fd, output: -1i32, errors: -1i32, buf: [], from: 0, eof: false }
+    WorkerIo {
+        input: fd, output: -1i32, errors: -1i32, sink: -1i32, keeps_raw: false,
+        buf: [], from: 0, eof: false,
+    }
 }
 
 test "worker request law: lines of any length come whole and in order" {
@@ -511,8 +514,8 @@ priv fn rt_worker(off: str, requests: [str]) -> Vec<str> needs { Sys } fails { P
     if resets.len() > 0 { assert reset_save(w, mut t, mut resets[0], "") }
     let out: Vec<str> = []
     for i in 0..requests.len() {
-        let raw = bytes_new(w, mut t, std.bytes.of_str(requests[i]).view_of())
-        let got = call4(w, mut t, step, raw, imm(i.to_i64() + 1), imm(0), imm(0))?
+        let got = worker_step(w, mut t, step, std.bytes.of_str(requests[i]).view_of(),
+            (i.to_i64() + 1, 0, 0), resets.len() == 0)?
         assert tuple_get(w, got.bits, 0).int() == WORKER_RAN
         let line = worker_reply_line(w, mut t, tuple_get(w, got.bits, 1), NULL)
         out.push(line.to_str() ?? "")
@@ -606,6 +609,109 @@ test "worker: xunit hooks on TestCase and yield tests, like pytest 9" {
             assert got[2].contains("yield tests were removed in pytest 4.0")
             assert rt_counts(got[3]) == (0, 0, 1, 0)
         }
+    }
+}
+
+test "worker: exit functions run inside their own run, with and without reset" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyreset")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("test_exit.py")?
+        // The last function is called first, and one that fails stops nobody.
+        std.sys.Fs.write(file, std.bytes.of_str(
+            "import atexit, builtins, unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        atexit.register(print, 'EXIT')\n        atexit.register(lambda: 1 / 0)\n        atexit.register(print, 'FIRST')\n        builtins.print = None\n"))?
+        let plain = temp.join("test_plain.py")?
+        std.sys.Fs.write(plain, std.bytes.of_str("def test_a(): print('plain')\n"))?
+        for off in ["", "reset"] {
+            let got = rt_worker(off, [
+                "{\"file\": \"$file\"}", "{\"file\": \"$plain\", \"mode\": \"pytest\"}",
+                "{\"file\": \"$file\"}",
+            ])?
+            for i in [0u64, 2] {
+                if rt_counts(got[i]) != (1, 0, 0, 0)
+                    || !got[i].contains("\"stdout\": \"FIRST\\nEXIT\\n\"")
+                    || !got[i].contains("ZeroDivisionError") { std.test.fail_msg(got[i]) }
+            }
+            assert got[1].contains("\"stdout\": \"plain\\n\"")
+        }
+    }
+}
+
+test "worker: the exit functions of the worker itself outlive a run" {
+    provide { Sys } {
+        let w = rt_world("reset")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        assert rt_exec(w, mut t, "import atexit, sys; sys.calls = []; atexit.register(sys.calls.append, 'own')") == ""
+        let g = dict_new(w, mut t)
+        defer decref(w, mut t, g)
+        let src = "def step(raw, *counts):\n    import atexit, sys\n    atexit.register(sys.calls.append, raw)\n    atexit._run_exitfuncs()\n    atexit.register(sys.calls.append, 'late')\n    if raw == b'bad': raise KeyError\n"
+        let co = compile_str(w, mut t, src, "<step>", PARSE_EXEC, 0, 0)?
+        defer decref(w, mut t, co)
+        let ran = eval_code(w, mut t, co, g, g)?
+        decref(w, mut t, ran)
+        let step = worker_global(w, mut t, g.bits, "step")
+        defer decref(w, mut t, step)
+        for raw in ["a", "bad"] {
+            let ok = try {
+                let got = worker_step(w, mut t, step, std.bytes.of_str(raw).view_of(),
+                    (1, 0, 0), true)?
+                decref(w, mut t, got)
+                true
+            } catch { PyErr { .. } => { err_clear(w, mut t); false } }
+            assert ok == (raw == "a")
+        }
+        assert rt_exec(w, mut t, "import atexit, sys\nassert sys.calls == [b'a', b'bad'], sys.calls\natexit._run_exitfuncs()\nassert sys.calls[2:] == ['late', 'late', 'own'], sys.calls") == ""
+    }
+}
+
+test "worker: text on descriptor 1 goes into the reply, never into the protocol" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = rt_thread(w)
+        defer Thread.release(move t)
+        assert rt_exec(w, mut t, "import os") == ""
+        let io = rt_io([])?
+        defer ImageHost.close(io.input)
+        io.sink = worker_raw_file(w)
+        io.keeps_raw = true
+        defer ImageHost.close(io.sink)
+        // Its own descriptors have high numbers, and no child inherits them.
+        assert io.sink >= 200i32
+        assert FcntlHost.fcntl_int(io.sink, 1i32, 0)? == 1i32
+        // They are open when the heap is saved: the audit finds no leak.
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        assert r.snaps[0].os.fds.len() > 0
+        for i in 0..3u64 {
+            let src = "import os\nassert os.write(${io.sink}, b'raw$i \\xff') == 6\nos.lseek(${io.sink}, 0, 0)\nos.write(${io.sink}, b'end')"
+            assert rt_exec(w, mut t, src) == ""
+            let raw = worker_raw_take(io)
+            assert raw[0..5].to_vec() == std.bytes.of_str("raw$i ") && raw.len() == 9
+            assert worker_raw_take(io).len() == 0
+            let reply = dict_new(w, mut t)
+            let text = str_new(w, mut t, "print\n")
+            dict_put_text(w, mut t, reply.bits, "stdout", text)
+            worker_raw_add(w, mut t, reply, raw)
+            worker_raw_add(w, mut t, reply, [])
+            let line = worker_reply_line(w, mut t, reply, NULL)
+            decref(w, mut t, reply)
+            assert (line.to_str() ?? "") == "{\"stdout\": \"print\\nraw$i \\ufffdend\"}"
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+        }
+        // A runner's reply without text gets one, another value stays.
+        let reply = dict_new(w, mut t)
+        defer decref(w, mut t, reply)
+        worker_raw_add(w, mut t, reply, std.bytes.of_str("x").view_of())
+        assert (worker_reply_line(w, mut t, reply, NULL).to_str() ?? "") == "{\"stdout\": \"x\"}"
+        dict_put_text(w, mut t, reply.bits, "stdout", NONE)
+        worker_raw_add(w, mut t, reply, std.bytes.of_str("x").view_of())
+        assert (worker_reply_line(w, mut t, reply, NULL).to_str() ?? "") == "{\"stdout\": null}"
+        worker_raw_add(w, mut t, NONE, std.bytes.of_str("x").view_of())
+        // Without the file there is nothing to take.
+        io.keeps_raw = false
+        assert rt_exec(w, mut t, "import os; os.write(${io.sink}, b'x')") == ""
+        assert worker_raw_take(io).len() == 0
     }
 }
 
