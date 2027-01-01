@@ -1531,6 +1531,33 @@ def _restore_process(saved):
         sock.setdefaulttimeout(None)
 
 
+# The type of decimal contexts and the three that `_decimal` makes. They live as
+# long as the interpreter, also when a run brought the module and it is gone.
+# Only set in a heap that stays.
+_b_dec_context = None
+_b_dec_predefined = ()
+
+
+def _find_decimal():
+    global _b_dec_context, _b_dec_predefined
+    import _decimal
+    _b_dec_context = _decimal.Context
+    _b_dec_predefined = (_decimal.DefaultContext, _decimal.BasicContext, _decimal.ExtendedContext)
+
+
+def _save_decimal():
+    """Copies of these contexts, and of one that a runner made current: the
+    run has its own context variables, but the object in them is the same."""
+    current = [v for v in contextvars.copy_context().values() if _b_isinstance(v, _b_dec_context)]
+    return [(c, _b_dec_context.copy(c)) for c in (*_b_dec_predefined, *current)]
+
+
+def _restore_decimal(saved):
+    for ctx, old in saved:
+        for name in ("prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps"):
+            _b_setattr(ctx, name, _b_getattr(old, name))
+
+
 def _safe_format_exc():
     try:
         return _format_exc()
@@ -1574,6 +1601,7 @@ def _save_state(pre_modules):
         "mod_dicts": extra_mod_dicts,
         "funcs": extra_func_snaps,
         "process": _save_process(),
+        "decimal": _save_decimal(),
     }
 
 
@@ -1612,6 +1640,8 @@ def _restore_state(saved, mod_name, seq, filepath, cap_out, cap_err):
     _restore_boot_objects()
     if saved["funcs"]:
         _restore_func_snaps(saved["funcs"])
+    # After the last finalizer that could still change one.
+    _restore_decimal(saved["decimal"])
     if filepath:
         _safe_linecache_pop(filepath)
 
@@ -1655,7 +1685,8 @@ def _leave_dir(start, run):
 def _handle_request(req, seq, real_args=None):
     if _fresh:
         return _handle_request_inner(req, seq, real_args)
-    # Context variables, and with them the decimal context, end with the run.
+    # Context variables, and with them the current decimal context, end with the
+    # run. `_restore_decimal` takes care of the contexts it is copied from.
     return contextvars.copy_context().run(_handle_request_inner, req, seq, real_args)
 
 
@@ -1986,6 +2017,7 @@ def _worker_boot(fresh):
         _boot_mod_dicts["builtins"] = snap
         _boot_mod_items["builtins"] = _b_tuple(snap.items())
     else:
+        _find_decimal()
         # What came with a runner belongs to the runner, which may change it.
         _init_boot_snapshot([n for n in _b_sys_modules if _boot_names and n not in _boot_names])
     _boot_names.update(_b_sys_modules)

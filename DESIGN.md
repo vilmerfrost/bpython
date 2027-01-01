@@ -605,8 +605,10 @@ leaves it out, for a parent such as `btest` whose runner makes complete replies.
 
 With `BPYTHON_OFF=reset`, or on a host that cannot map the heap, the heap
 stays and `_restore_state` puts back what it knows: modules, classes and
-functions of the worker, `logging`, `csv`, the decimal context, signal
-handlers, the umask and more. The same audit runs after each reply
+functions of the worker, `logging`, `csv`, the decimal contexts, signal
+handlers, the umask and more. `DefaultContext`, `BasicContext` and
+`ExtendedContext` outlive the `decimal` module of a run, so
+`_restore_decimal` sets their fields back. The same audit runs after each reply
 (`watch_check`) and replaces the process for the same reasons. A file in an
 object that waits for the collector is no leak, so the audit collects and
 looks again before it decides. A runner with a `shutdown` function gets no

@@ -59,6 +59,7 @@ priv fn rt_why(v: ResetVerdict) -> str {
 const RT_LEAK: str = r#"
 import builtins, collections, csv, decimal, json, logging, string, sys
 decimal.getcontext().prec = 3
+decimal.DefaultContext.prec = decimal.BasicContext.prec = decimal.ExtendedContext.prec = 4
 logging.getLogger().setLevel(1)
 logging.getLogger().addHandler(logging.NullHandler())
 logging.getLogger('leak')
@@ -76,6 +77,8 @@ string.keep = ['x' * 500 for _ in range(50)]
 const RT_CHECK: str = r#"
 import builtins, collections, csv, decimal, json, logging, string, sys
 assert decimal.getcontext().prec == 28, 'decimal'
+assert decimal.DefaultContext.prec == 28, 'DefaultContext'
+assert decimal.BasicContext.prec == decimal.ExtendedContext.prec == 9, 'BasicContext'
 root = logging.getLogger()
 assert root.level == 30 and not root.handlers, 'logging'
 assert 'leak' not in root.manager.loggerDict, 'logger'
@@ -667,6 +670,69 @@ test "worker: exit functions run inside their own run, with and without reset" {
                     || !got[i].contains("ZeroDivisionError") { std.test.fail_msg(got[i]) }
             }
             assert got[1].contains("\"stdout\": \"plain\\n\"")
+        }
+    }
+}
+
+/// Changes all that the predefined decimal contexts hold. They live as long as
+/// the interpreter, also when nobody has the module any more.
+const RT_DEC_LEAK: str = r#"
+import decimal, sys, unittest
+class T(unittest.TestCase):
+    def test_a(self):
+        for c in (decimal.DefaultContext, decimal.BasicContext, decimal.ExtendedContext):
+            c.prec, c.rounding, c.Emin, c.Emax = 4, decimal.ROUND_UP, -9, 9
+            c.capitals, c.clamp = 0, 1
+            for s in c.flags: c.flags[s], c.traps[s] = True, s is decimal.Subnormal
+        assert str(decimal.Decimal(1) / decimal.Decimal(7)) == '0.1429'
+        decimal.setcontext(decimal.BasicContext)
+        del sys.modules['decimal'], sys.modules['_decimal']
+if __name__ == '__main__': T('test_a').debug()
+"#
+
+const RT_DEC_CHECK: str = r#"
+import decimal, unittest
+class T(unittest.TestCase):
+    def test_a(self):
+        print(decimal.getcontext().prec, decimal.Decimal(1) / decimal.Decimal(7))
+        for c in (decimal.DefaultContext, decimal.BasicContext, decimal.ExtendedContext): print(c)
+if __name__ == '__main__': T('test_a').debug()
+"#
+
+/// What CPython 3.12 prints for `RT_DEC_CHECK`.
+const RT_DEC_WANT: str = r#"28 0.1428571428571428571428571429
+Context(prec=28, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999, capitals=1, clamp=0, flags=[], traps=[InvalidOperation, DivisionByZero, Overflow])
+Context(prec=9, rounding=ROUND_HALF_UP, Emin=-999999, Emax=999999, capitals=1, clamp=0, flags=[], traps=[Clamped, InvalidOperation, DivisionByZero, Overflow, Underflow])
+Context(prec=9, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999, capitals=1, clamp=0, flags=[], traps=[])
+"#
+
+test "worker: the predefined decimal contexts end with a run, with and without reset" {
+    provide { Sys } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "bpyreset")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let leak = temp.join("test_leak.py")?
+        std.sys.Fs.write(leak, std.bytes.of_str(RT_DEC_LEAK))?
+        let check = temp.join("test_check.py")?
+        std.sys.Fs.write(check, std.bytes.of_str(RT_DEC_CHECK))?
+        // The first file that imports the module is one that changes it.
+        let requests: Vec<str> = []
+        for mode in ["exec", "unittest", "pytest"] {
+            requests.push("{\"mode\": \"$mode\", \"file\": \"$leak\"}")
+            requests.push("{\"mode\": \"$mode\", \"file\": \"$check\"}")
+        }
+        for off in ["", "reset"] {
+            let got = rt_worker(off, requests)?
+            for i in 0..got.len() {
+                let .Ok(doc) = (try std.json.Doc.parse_bytes(std.bytes.of_str(got[i]).view_of())) else {
+                    std.test.fail_msg(got[i])
+                    return
+                }
+                let out = match doc.root().get("stdout") { .Some(s) => s.as_str() ?? "-", .None => "-" }
+                if rt_counts(got[i]) != (1, 0, 0, 0)
+                    || out != (if i % 2 == 0 { "" } else { RT_DEC_WANT }) {
+                    std.test.fail_msg("BPYTHON_OFF=$off, request $i: ${got[i]}")
+                }
+            }
         }
     }
 }
