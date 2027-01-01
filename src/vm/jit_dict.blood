@@ -259,7 +259,7 @@ priv fn jit_run_dict_range_store(w: World, mut t: Thread, mut ev: Eval,
                         let ver_before = dict_ensure_version(w, d)
                         incref(w, t, d_val)
                         decref(w, mut t, old_v)
-                        let mutated = ld_acq(w, G_THREADED) != 0
+                        let mutated = world_shared_acq(w)
                             || ld(w, d + DICT_KEYS) != keys
                             || ld(w, d + DICT_VERSION) != ver_before
                             || t.tracing != 0
@@ -499,7 +499,7 @@ priv fn jit_run_dict_range_lookup_sum(w: World, mut t: Thread, mut ev: Eval,
 /// patterns and runs them at direct-memory speed.
 pub fn jit_try_run_dict_range_loop(w: World, mut t: Thread, mut ev: Eval,
     for_arg: u64) -> bool needs { Sys } fails { PyErr } {
-    if ld_acq(w, G_THREADED) != 0 { return false }
+    if world_shared_acq(w) { return false }
     let loop_pc = ev.ipc
     if for_arg < 5 || for_arg > 16 {
         let _ = mem_or(w, ev.instr + loop_pc + 1, FOR_CACHE_NO_DICT_RANGE)
@@ -771,7 +771,7 @@ priv fn jit_run_dict_list_store(w: World, mut t: Thread, mut ev: Eval,
                         incref(w, t, d_val)
                         incref(w, t, ptr(seq))
                         decref(w, mut t, old_v)
-                        let mutated = ld_acq(w, G_THREADED) != 0
+                        let mutated = world_shared_acq(w)
                             || ld(w, d + DICT_KEYS) != keys
                             || ld(w, d + DICT_VERSION) != ver_before
                             || ld(w, seq + LIST_BUF) != lbuf
@@ -1062,7 +1062,7 @@ priv fn jit_run_dict_list_lookup_sum(w: World, mut t: Thread, mut ev: Eval,
 /// lookup-sum patterns and runs them in batched direct-memory mode.
 pub fn jit_try_run_dict_list_loop(w: World, mut t: Thread, mut ev: Eval,
     for_arg: u64) -> bool needs { Sys } fails { PyErr } {
-    if ld_acq(w, G_THREADED) != 0 { return false }
+    if world_shared_acq(w) { return false }
     let loop_pc = ev.ipc
     if for_arg != 7 && for_arg != 10 && for_arg != 14 {
         let _ = mem_or(w, ev.instr + loop_pc + 1, FOR_CACHE_NO_DICT_LIST)

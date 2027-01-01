@@ -711,7 +711,7 @@ fn json_scan_object(w: World, mut t: Thread, sc: u64, doc: Val, pos0: u64,
     let oh = ldv(w, sc + JS_OBJECT_HOOK)
     let use_pairs = oph.bits != 0 && oph.bits != NONE.bits
     let fast_dict = !use_pairs && (oh.bits == 0 || oh.bits == NONE.bits)
-        && kind == 1 && ld(w, G_THREADED) == 0
+        && kind == 1 && !world_shared(w)
     let pairs = if use_pairs { list_new(w, mut t) } else { NULL }
     errdefer decref(w, mut t, pairs)
     let dct = if !use_pairs { dict_new(w, mut t) } else { NULL }
@@ -1298,7 +1298,7 @@ priv fn json_tape_build(w: World, mut t: Thread, words: [u64], base_off: u64,
 /// JSON without custom hooks. Returns `(val, next_pos)` or `(NULL, 0)` on fallback.
 fn json_try_simd_scan(w: World, mut t: Thread, sc: u64, doc: Val, pos: u64)
     -> (Val, u64) needs { Sys } {
-    if ld(w, G_THREADED) != 0 || ld(w, sc + JS_STRICT) == 0 { return (NULL, 0) }
+    if world_shared(w) || ld(w, sc + JS_STRICT) == 0 { return (NULL, 0) }
     if !is_exact(w, doc, T_STR) || !str_is_ascii(w, doc.bits) { return (NULL, 0) }
     let n = str_len(w, doc.bits)
     if pos >= n || n - pos < 16 { return (NULL, 0) }
@@ -1371,7 +1371,7 @@ pub fn json_scanner_call(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     let pf = ldv(w, slf.bits + JS_PARSE_FLOAT)
     let pi = ldv(w, slf.bits + JS_PARSE_INT)
     let pc = ldv(w, slf.bits + JS_PARSE_CONSTANT)
-    let default_hooks = ld(w, G_THREADED) == 0
+    let default_hooks = !world_shared(w)
         && (oh.bits == 0 || oh.bits == NONE.bits)
         && (oph.bits == 0 || oph.bits == NONE.bits)
         && (pf.bits == 0 || pf.bits == NONE.bits || pf.bits == T_FLOAT)
@@ -1981,7 +1981,7 @@ priv fn json_buf_encode_val(w: World, mut t: Thread, enc: u64, v: Val,
         defer active.truncate(saved_act)
         let item_sep = ldv(w, enc + JE_ITEM_SEP)
         buf.push_byte('[')
-        if ld(w, G_THREADED) == 0 {
+        if !world_shared(w) {
             let base = if is_lst { list_buf(w, v.bits) } else { v.bits + TUPLE_ITEMS }
             for i in 0..n {
                 if i > 0 {
@@ -2038,7 +2038,7 @@ priv fn json_buf_encode_val(w: World, mut t: Thread, enc: u64, v: Val,
         let key_sep = ldv(w, enc + JE_KEY_SEP)
         buf.push_byte('{')
         let emitted: u64 = 0
-        if ld(w, G_THREADED) == 0 {
+        if !world_shared(w) {
             let keys = ld(w, v.bits + DICT_KEYS)
             if keys != 0 {
                 let nent = ld(w, keys + DK_NENTRIES)

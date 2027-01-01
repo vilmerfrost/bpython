@@ -14,6 +14,14 @@ string and dict ownership, text iteration, codecs, cache pruning, swaps,
 venvs, import errors, help, build identity and worker test selection.
 Keep `tests` relative to the unittest module. Reject unknown worker modes
 before loading the file. Preserve the invoked symlink when finding a venv.
+For speed work, show `python3.12 tools/moonshot_bench.py --compare
+tools/moonshot_baseline.json` before and after. Keep its cold, in-process
+and worker numbers apart. Gate CPython suites with
+`tools/run_cpython_tests.py --baseline FILE`, which exits 1 on any loss.
+Ask for the thread mode only with `world_shared(w)` or `world_shared_acq(w)`.
+Give each new speed feature its `BPYTHON_OFF` switch and run the tests both
+ways. Write laws with `src/vm/prop_harness.blood`. See the seams in
+[DESIGN.md](DESIGN.md#seams-for-the-performance-waves).
 Refresh the generated build stamp after committing runtime changes.
 It identifies the last source commit and excludes the stamp itself.
 

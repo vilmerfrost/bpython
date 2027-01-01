@@ -10,7 +10,7 @@ namespace bpython
 
 pub const G_HEAP_TOP: u64 = 1        // next never-used word
 pub const G_HEAP_END: u64 = 2        // one past the last usable word
-pub const G_THREADED: u64 = 3        // nonzero once a second thread exists
+pub const G_THREADED: u64 = 3        // thread mode, read with world_shared
 pub const G_EVAL_BREAKER: u64 = 4    // pending-work bits, see EB_*
 pub const G_NEXT_TID: u64 = 5
 pub const G_NAMES: u64 = 8           // block of static name strings
@@ -241,7 +241,7 @@ pub const STATIC_BASE: u64 = 256
 // ---- object header -----------------------------------------------------
 
 /// Reference count (`>= IMMORTAL_REF` marks an immortal object). Non-atomic
-/// when `G_THREADED == 0`; atomic `fetch_add` when worker threads exist.
+/// when `!world_shared(w)`; atomic `fetch_add` when worker threads exist.
 pub const OB_REF: u64 = 0
 /// Per-object lock bit (`OBF_LOCKED`) and object flags (`OBF_*`), updated
 /// atomically.

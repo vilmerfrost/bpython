@@ -1870,7 +1870,7 @@ pub fn textio_readline(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 // buffers, pending output and lines crossing a chunk use readline.
 fn tio_buffered_line(w: World, mut t: Thread, a: u64) -> Val needs { Sys } {
     let dec = ld(w, a + TIO_DECODED)
-    if dec == 0 || ld(w, G_THREADED) != 0 { return NULL }
+    if dec == 0 || world_shared(w) { return NULL }
     let buf = ldv(w, a + TIO_BUF)
     let flags = ld(w, a + TIO_FLAGS)
     if (flags & TIO_F_OK) == 0 || !is_exact(w, buf, T_BUFFERED_READER)

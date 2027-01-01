@@ -14,6 +14,8 @@ string and dict ownership, text iteration, codecs, cache pruning, swaps,
 venvs, import errors, help, build identity and worker test selection.
 Keep `tests` relative to the unittest module. Reject unknown worker modes
 before loading the file. Preserve the invoked symlink when finding a venv.
+For speed work, follow the benchmark, baseline gate, `world_shared` and
+`BPYTHON_OFF` rules in [AGENTS.md](AGENTS.md).
 Refresh the generated build stamp after committing runtime changes.
 It identifies the last source commit and excludes the stamp itself.
 

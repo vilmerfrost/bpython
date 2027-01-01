@@ -1442,6 +1442,133 @@ fn fast_site_init(w: World, mut t: Thread, opts: CliOpts, invoked: str,
     true
 }
 
+/// Packs the options that `sys.flags` shows into the `G_CLI_FLAGS` word.
+priv fn cli_flag_word(opts: CliOpts, hash_rand: bool, fs_ascii: bool) -> u64 {
+    let cli_flags: u64 = 0
+    if opts.no_site { cli_flags |= CLIF_NO_SITE }
+    if opts.no_user_site { cli_flags |= CLIF_NO_USER_SITE }
+    if opts.ignore_env { cli_flags |= CLIF_IGNORE_ENV }
+    if opts.isolated { cli_flags |= CLIF_ISOLATED }
+    if opts.safe_path { cli_flags |= CLIF_SAFE_PATH }
+    if opts.quiet { cli_flags |= CLIF_QUIET }
+    if opts.inspect || opts.env_inspect { cli_flags |= CLIF_INSPECT }
+    if hash_rand { cli_flags |= CLIF_HASH_RAND }
+    if opts.dev_mode { cli_flags |= CLIF_DEV_MODE }
+    if opts.utf8_mode == 1 { cli_flags |= CLIF_UTF8_MODE }
+    if opts.warn_default_encoding { cli_flags |= CLIF_WARN_DEF_ENC }
+    if opts.no_debug_ranges { cli_flags |= CLIF_NO_DEBUG_RANGES }
+    if opts.import_time { cli_flags |= CLIF_IMPORT_TIME }
+    if fs_ascii { cli_flags |= CLIF_FS_ASCII }
+    cli_flags |= (opts.bytes_warning & 0xF) << CLIF_BYTES_WARN_SHIFT
+    cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
+    cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
+    cli_flags
+}
+
+/// All warning filters in order: dev mode, `PYTHONWARNINGS`, `-W`, `-b`.
+priv fn effective_warnopts(w: World, opts: CliOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    if opts.dev_mode { out.push("default") }
+    if !opts.ignore_env {
+        let pw = world_env_get(w, "PYTHONWARNINGS")
+        for part in pw.split(",") {
+            if part.len() > 0 { out.push("$part") }
+        }
+    }
+    for wo in opts.warnopts { out.push(wo.clone()) }
+    if opts.bytes_warning == 1 {
+        out.push("default::BytesWarning")
+    } else if opts.bytes_warning >= 2 {
+        out.push("error::BytesWarning")
+    }
+    out
+}
+
+/// The entry that the run mode puts in front of `sys.path`.
+priv fn sys_path0(opts: CliOpts) -> str needs { Sys } {
+    if opts.mode == CLI_CMD || opts.mode == CLI_STDIN
+        || opts.mode == CLI_BTEST_WORKER {
+        ""
+    } else if opts.mode == CLI_MOD {
+        path_abs(".")
+    } else {
+        path_dirname(path_abs(opts.target))
+    }
+}
+
+/// Whether a heap image may serve this start. Options that change the boot
+/// and are in no `ImageKey` field need a normal start.
+priv fn image_fits(w: World, opts: CliOpts) -> bool {
+    opts.warnopts.len() == 0 && opts.xoptions.len() == 0 && !opts.dev_mode
+        && !opts.inspect && !opts.env_inspect && !opts.import_time
+        && !opts.faulthandler && opts.tracemalloc_nframe == 0
+        && opts.bytes_warning == 0 && opts.verbose == 0
+        && opts.check_hash_pycs == 0
+        && (opts.ignore_env || (world_env_get(w, "PYTHONWARNINGS").len() == 0
+            && world_env_get(w, "BPYTHON_NO_FROZEN") != "1"))
+}
+
+/// Sets `sys.orig_argv`, and decodes `sys.argv` again from the raw bytes
+/// when they match the parsed arguments one to one (`has_raw`).
+priv fn sys_set_raw_argv(w: World, mut t: Thread, opts: CliOpts,
+    raw_argv: [Vec<u8>], has_raw: bool, fs_ascii: bool) needs { Sys } {
+    if raw_argv.len() > 0 {
+        let orig = list_new(w, mut t)
+        for arg in raw_argv {
+            let sv = try { posix_decode_fs(w, mut t, arg)? } catch {
+                PyErr { .. } => { err_clear(w, mut t); str_new(w, mut t, std.text.from_utf8_lossy(arg)) }
+            }
+            list_push(w, mut t, orig.bits, sv)
+        }
+        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "orig_argv", orig)
+    }
+    if opts.py_argv_raw_start == 0 || !has_raw { return }
+    let argv_v = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_ARGV))
+    if argv_v.bits == 0 || !has_flag(w, argv_v, TPF_LIST) { return }
+    let cid = if fs_ascii { CODEC_ASCII } else { CODEC_UTF8 }
+    let n_py = list_len(w, argv_v.bits)
+    let k = opts.py_argv_raw_py0
+    while k < n_py {
+        let ri = opts.py_argv_raw_start + (k - opts.py_argv_raw_py0)
+        if ri < raw_argv.len() {
+            let dec = try {
+                codec_decode_id(w, mut t, cid, raw_argv[ri],
+                    nm(w, S_SURROGATEESCAPE))?
+            } catch {
+                PyErr { .. } => { err_clear(w, mut t); NULL }
+            }
+            if dec.bits != 0 {
+                set_slot(w, mut t, ld(w, argv_v.bits + LIST_BUF) + k, dec)
+            }
+        }
+        k += 1
+    }
+    decref(w, mut t, argv_v)
+}
+
+/// Runs `site` unless `-S` was given. Returns the exit status, 0 to go on.
+priv fn site_start(w: World, mut t: Thread, opts: CliOpts, invoked: str,
+    first_path: str, has_pth: bool) -> u8 needs { Sys } {
+    if opts.no_site
+        || fast_site_init(w, mut t, opts, invoked, first_path, has_pth) {
+        return 0
+    }
+    try {
+        let sm = import_module(w, mut t, "site")?
+        decref(w, mut t, sm)
+        0
+    } catch {
+        PyErr { .. } => {
+            if is_instance_plain(w, t.exc, T_MODULE_NOT_FOUND_ERROR) {
+                err_clear(w, mut t)
+                return 0
+            }
+            let exc = err_take(mut t)
+            exit_status(w, mut t, exc)
+        }
+    }
+}
+
 fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs { Sys, std.sys.Env } {
     let (opts, ok) = parse_cli(args)
     if !ok {
@@ -1588,123 +1715,74 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
             "ValueError: the number of frames must be in range [1; 65535]")
         return 1
     }
+    for name in switches_parse(env.get("BPYTHON_OFF") ?? "").1 {
+        std.sys.Stdio.eprintln("bpython: BPYTHON_OFF has no switch \"$name\"")
+    }
     let owner = WorldOwner.new_with_env(HEAP_WORDS, move env)
     defer WorldOwner.release(move owner)
     let exit_code: u8 = std.sync.Shared.with(owner.inner, { w =>
         let t = Thread.new_with_owner(1, WorldOwner.share(owner))
         defer Thread.release(move t)
-        runtime_init(w, mut t, HEAP_WORDS, hash_seed)
         // No sys dictionary, import hooks, codec registry, site or bytecode cache.
         if opts.mode == CLI_DIAGNOSE || opts.mode == CLI_CAPABILITIES {
+            runtime_init(w, mut t, HEAP_WORDS, hash_seed)
             return run_report(w, mut t, opts, invoked, has_pth, pth_entries)
         }
-        bpyc_init_from_world(w, mut t)
-    let cli_flags: u64 = 0
-    if opts.no_site { cli_flags |= CLIF_NO_SITE }
-    if opts.no_user_site { cli_flags |= CLIF_NO_USER_SITE }
-    if opts.ignore_env { cli_flags |= CLIF_IGNORE_ENV }
-    if opts.isolated { cli_flags |= CLIF_ISOLATED }
-    if opts.safe_path { cli_flags |= CLIF_SAFE_PATH }
-    if opts.quiet { cli_flags |= CLIF_QUIET }
-    if opts.inspect || opts.env_inspect { cli_flags |= CLIF_INSPECT }
-    if hash_rand { cli_flags |= CLIF_HASH_RAND }
-    if opts.dev_mode { cli_flags |= CLIF_DEV_MODE }
-    if opts.utf8_mode == 1 { cli_flags |= CLIF_UTF8_MODE }
-    if opts.warn_default_encoding { cli_flags |= CLIF_WARN_DEF_ENC }
-    if opts.no_debug_ranges { cli_flags |= CLIF_NO_DEBUG_RANGES }
-    if opts.import_time { cli_flags |= CLIF_IMPORT_TIME }
-    if fs_ascii { cli_flags |= CLIF_FS_ASCII }
-    cli_flags |= (opts.bytes_warning & 0xF) << CLIF_BYTES_WARN_SHIFT
-    cli_flags |= (opts.verbose & 0xF) << CLIF_VERBOSE_SHIFT
-    cli_flags |= (opts.debug & 0xF) << CLIF_DEBUG_SHIFT
-    st(w, G_OPTIMIZE, eff_opt)
-    st(w, G_CLI_FLAGS, cli_flags)
-    st(w, G_CHECK_HASH_PYCS, opts.check_hash_pycs)
-    builtins_init(w, mut t)
-    if eff_opt > 0 {
-        dict_put_text(w, mut t, ld(w, G_BUILTINS), "__debug__", FALSE)
-    }
-    let eff_warnopts: Vec<str> = []
-    if opts.dev_mode { eff_warnopts.push("default") }
-    if !opts.ignore_env {
-        let pw = world_env_get(w, "PYTHONWARNINGS")
-        for part in pw.split(",") {
-            if part.len() > 0 { eff_warnopts.push("$part") }
-        }
-    }
-    for wo in opts.warnopts { eff_warnopts.push(wo.clone()) }
-    if opts.bytes_warning == 1 {
-        eff_warnopts.push("default::BytesWarning")
-    } else if opts.bytes_warning >= 2 {
-        eff_warnopts.push("error::BytesWarning")
-    }
-    let first_path = if opts.mode == CLI_CMD || opts.mode == CLI_STDIN
-        || opts.mode == CLI_BTEST_WORKER {
-        ""
-    } else if opts.mode == CLI_MOD {
-        path_abs(".")
-    } else {
-        path_dirname(path_abs(opts.target))
-    }
-    sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02", invoked)
-    if raw_argv.len() > 0 {
-        let orig = list_new(w, mut t)
-        for arg in raw_argv {
-            let sv = try { posix_decode_fs(w, mut t, arg)? } catch {
-                PyErr { .. } => { err_clear(w, mut t); str_new(w, mut t, std.text.from_utf8_lossy(arg)) }
-            }
-            list_push(w, mut t, orig.bits, sv)
-        }
-        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "orig_argv", orig)
-    }
-    if opts.mode == CLI_FILE && opts.py_argv_raw_start > 0
-        && raw_argv.len() == args.len() + 1
+    let first_path = sys_path0(opts)
+    let cli_flags = cli_flag_word(opts, hash_rand, fs_ascii)
+    let use_image = !switched_off(w, OFF_IMAGE) && !has_pth && !eff_unbuf
+        && probe.warm == 0 && image_fits(w, opts)
+    let key = image_key(w, cli_flags, eff_opt, invoked, first_path)
+    let from_image = use_image && image_try_boot(w, mut t, key)
+    if !from_image { runtime_init(w, mut t, HEAP_WORDS, hash_seed) }
+    bpyc_init_from_world(w, mut t)
+    let has_raw = raw_argv.len() == args.len() + 1
+    if opts.mode == CLI_FILE && opts.py_argv_raw_start > 0 && has_raw
         && opts.py_argv_raw_start < raw_argv.len() {
         for b in raw_argv[opts.py_argv_raw_start] { opts.raw_target.push(b) }
     }
-    if opts.py_argv_raw_start > 0 && raw_argv.len() == args.len() + 1 {
-        let argv_v = dict_get_str(w, t, ld(w, G_SYS_DICT), nm(w, S_ARGV))
-        if argv_v.bits != 0 && has_flag(w, argv_v, TPF_LIST) {
-            let cid = if fs_ascii { CODEC_ASCII } else { CODEC_UTF8 }
-            let n_py = list_len(w, argv_v.bits)
-            let k = opts.py_argv_raw_py0
-            while k < n_py {
-                let ri = opts.py_argv_raw_start + (k - opts.py_argv_raw_py0)
-                if ri < raw_argv.len() {
-                    let dec = try {
-                        codec_decode_id(w, mut t, cid, raw_argv[ri],
-                            nm(w, S_SURROGATEESCAPE))?
-                    } catch {
-                        PyErr { .. } => { err_clear(w, mut t); NULL }
-                    }
-                    if dec.bits != 0 {
-                        set_slot(w, mut t, ld(w, argv_v.bits + LIST_BUF) + k,
-                            dec)
-                    }
-                }
-                k += 1
+    let code: u8 = 0
+    let eff_warnopts: Vec<str> = []
+    if from_image {
+        try {
+            image_refresh(w, mut t, opts.py_argv)?
+            sys_set_raw_argv(w, mut t, opts, raw_argv, has_raw, fs_ascii)
+        } catch {
+            PyErr { .. } => {
+                let exc = err_take(mut t)
+                code = exit_status(w, mut t, exc)
             }
-            decref(w, mut t, argv_v)
         }
-    }
-    if has_pth {
-        let pth_list = list_new(w, mut t)
-        for pe in pth_entries {
-            let sv = str_new(w, mut t, pe)
-            list_push(w, mut t, pth_list.bits, sv)
+    } else {
+        eff_warnopts = effective_warnopts(w, opts)
+        st(w, G_OPTIMIZE, eff_opt)
+        st(w, G_CLI_FLAGS, cli_flags)
+        st(w, G_CHECK_HASH_PYCS, opts.check_hash_pycs)
+        builtins_init(w, mut t)
+        if eff_opt > 0 {
+            dict_put_text(w, mut t, ld(w, G_BUILTINS), "__debug__", FALSE)
         }
-        dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
+        sys_init_opts(w, mut t, opts.py_argv, eff_warnopts, "\x02", invoked)
+        sys_set_raw_argv(w, mut t, opts, raw_argv, has_raw, fs_ascii)
+        if has_pth {
+            let pth_list = list_new(w, mut t)
+            for pe in pth_entries {
+                let sv = str_new(w, mut t, pe)
+                list_push(w, mut t, pth_list.bits, sv)
+            }
+            dict_put_text(w, mut t, ld(w, G_SYS_DICT), "path", pth_list)
+        }
+        sys_set_xoptions(w, mut t, opts.xoptions)
+        let frozen_off = !opts.ignore_env && world_env_get(w, "BPYTHON_NO_FROZEN") == "1"
+        for xo in opts.xoptions {
+            if xo == "frozen_modules=off" { frozen_off = true }
+        }
+        st(w, G_FROZEN_OFF, if frozen_off { 1 } else { 0 })
+        sys_init_stdio(w, mut t, eff_unbuf)
+        // Reset finalizer flag after core bootstrap/stdio; stdout & stderr are
+        // flushed explicitly on exit.
+        st(w, G_FINALIZE_NEEDED, 0)
     }
-    sys_set_xoptions(w, mut t, opts.xoptions)
-    let frozen_off = !opts.ignore_env && world_env_get(w, "BPYTHON_NO_FROZEN") == "1"
-    for xo in opts.xoptions {
-        if xo == "frozen_modules=off" { frozen_off = true }
-    }
-    st(w, G_FROZEN_OFF, if frozen_off { 1 } else { 0 })
-    sys_init_stdio(w, mut t, eff_unbuf)
-    // Reset finalizer flag after core bootstrap/stdio; stdout & stderr are
-    // flushed explicitly on exit.
-    st(w, G_FINALIZE_NEEDED, 0)
     // Fork before the signal pump starts or site can execute project code.
     if probe.warm > 0 {
         let request = ""
@@ -1712,41 +1790,31 @@ fn interpreter(args: [str], raw_argv: [Vec<u8>], probe: ProbePlan) -> u8 needs {
         if probe.command == "worker" { opts.target = move request }
     }
     FcntlHost.signal_init_main()
-    let code: u8 = 0
-    if eff_warnopts.len() > 0 {
-        let _ = try {
-            let wm = import_module(w, mut t, "warnings")?
-            decref(w, mut t, wm)
-            true
-        } catch {
-            PyErr { .. } => { err_clear(w, mut t); false }
-        }
-    }
-    let before_site = sys_get(w, mut t, S_PATH)
-    if !opts.no_site && !fast_site_init(w, mut t, opts, invoked, first_path, has_pth) {
-        let _ = try {
-            let sm = import_module(w, mut t, "site")?
-            decref(w, mut t, sm)
-            true
-        } catch {
-            PyErr { .. } => {
-                if is_instance_plain(w, t.exc, T_MODULE_NOT_FOUND_ERROR) {
-                    err_clear(w, mut t)
-                } else {
-                    let exc = err_take(mut t)
-                    code = exit_status(w, mut t, exc)
-                }
-                false
+    let before_site = NULL
+    if !from_image {
+        if eff_warnopts.len() > 0 {
+            let _ = try {
+                let wm = import_module(w, mut t, "warnings")?
+                decref(w, mut t, wm)
+                true
+            } catch {
+                PyErr { .. } => { err_clear(w, mut t); false }
             }
         }
+        before_site = sys_get(w, mut t, S_PATH)
+        code = site_start(w, mut t, opts, invoked, first_path, has_pth)
     }
     if code == 0 && !has_pth && !opts.isolated {
         let sp = sys_get(w, mut t, S_PATH)
+        // `site` may have put another list in place of sys.path. An image
+        // is saved only when it did not.
+        let same_path = from_image || sp.bits == before_site.bits
+        if use_image && !from_image && same_path { let _ = image_save(w, mut t, key) }
         if is_exact(w, sp, T_LIST) {
             if !opts.safe_path {
                 // A replacement path supplied by sitecustomize has no
                 // interpreter-owned PYTHONPATH prefix. Prepend path0.
-                let at = if opts.mode == CLI_MOD || sp.bits != before_site.bits { 0 } else {
+                let at = if opts.mode == CLI_MOD || !same_path { 0 } else {
                     script_path_index(w, mut t, sp, opts.ignore_env)
                 }
                 let fp = str_new(w, mut t, first_path)

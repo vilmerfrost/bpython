@@ -5,10 +5,17 @@ Usage:
     python3.12 tools/run_cpython_tests.py               # default curated suite
     python3.12 tools/run_cpython_tests.py test_bz2 test_lzma
     python3.12 tools/run_cpython_tests.py --timeout 60 --markdown
+    python3.12 tools/run_cpython_tests.py --write-baseline FILE
+    python3.12 tools/run_cpython_tests.py --baseline FILE   # exit 1 on a loss
+
+Without `--baseline` the exit status is 0 whatever the tests do. With it, the
+status is 1 for any lost pass, new failure, error, timeout or crash, and 2
+when the baseline cannot be used. Write it on the same host and platform.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -340,6 +347,10 @@ RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s", re.MULTILINE)
 FAIL_RE = re.compile(r"failures=(\d+)")
 ERR_RE = re.compile(r"errors=(\d+)")
 SKIP_RE = re.compile(r"skipped=(\d+)")
+# `FAIL: test_a (test.test_x.T.test_a) [sub]`, without the subtest part.
+BAD_TEST_RE = re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.]+\))", re.MULTILINE)
+
+COUNTS = ("ran", "passed", "skipped", "failures", "errors")
 
 
 def normalize_name(name: str) -> str:
@@ -400,6 +411,7 @@ def run_one(bpython: Path, mod: str, timeout: int) -> dict:
             "failures": fails,
             "errors": errs,
             "elapsed": elapsed,
+            "bad_tests": sorted(set(BAD_TEST_RE.findall(out))),
             "note": "",
         }
     except subprocess.TimeoutExpired:
@@ -416,6 +428,52 @@ def run_one(bpython: Path, mod: str, timeout: int) -> dict:
         }
 
 
+def load_baseline(path: Path) -> dict:
+    """The suites of a baseline file. Raises ValueError when it is not one."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    suites = data.get("suites") if isinstance(data, dict) else None
+    if not isinstance(suites, dict) or not suites or data.get("version") != 1:
+        raise ValueError("not a version 1 baseline with suites")
+    for mod, old in suites.items():
+        if not all(isinstance(old.get(key), int) for key in COUNTS):
+            raise ValueError(f"{mod} has no complete counts")
+    return suites
+
+
+def save_baseline(path: Path, results: list[dict]) -> None:
+    keep = ("status", *COUNTS, "bad_tests")
+    suites = {r["mod"]: {k: r.get(k, []) for k in keep} for r in results}
+    text = json.dumps({"version": 1, "suites": suites}, indent=1, sort_keys=True)
+    path.write_text(text + "\n", encoding="utf-8")
+
+
+def find_losses(results: list[dict], base: dict, whole_run: bool) -> list[str]:
+    """Every way in which `results` are worse than the baseline `base`."""
+    losses = []
+    for new in results:
+        mod = new["mod"]
+        old = base.get(mod)
+        if old is None:
+            losses.append(f"{mod}: not in the baseline, so nothing guards it")
+            continue
+        status = new["status"]
+        if status not in ("OK", old["status"]):
+            losses.append(f"{mod}: {old['status']} -> {status} {new['note']}".rstrip())
+        if new["passed"] < old["passed"]:
+            losses.append(f"{mod}: passed {old['passed']} -> {new['passed']}")
+        for key in ("failures", "errors"):
+            if new[key] > old[key]:
+                losses.append(f"{mod}: {key} {old[key]} -> {new[key]}")
+        # Equal counts can hide one repaired and one newly broken test.
+        for test in new.get("bad_tests", []):
+            if test not in old.get("bad_tests", []):
+                losses.append(f"{mod}: newly broken: {test}")
+    if whole_run:
+        ran = {r["mod"] for r in results}
+        losses += [f"{mod}: in the baseline but not run" for mod in base if mod not in ran]
+    return losses
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("modules", nargs="*", help="CPython test modules (default: curated Milestone 5 suite)")
@@ -423,7 +481,20 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
+    gate = ap.add_mutually_exclusive_group()
+    gate.add_argument("--baseline", type=Path, metavar="FILE",
+                      help="exit 1 when any suite is worse than in FILE")
+    gate.add_argument("--write-baseline", type=Path, metavar="FILE",
+                      help="store the results of this run in FILE")
     args = ap.parse_args()
+    if not args.bpython.exists():
+        ap.error(f"missing {args.bpython}; run `blood build --release -o bpython`")
+    base = None
+    if args.baseline:
+        try:
+            base = load_baseline(args.baseline)
+        except (OSError, ValueError, AttributeError) as err:
+            ap.error(f"cannot use baseline {args.baseline}: {err}")
 
     suites = [normalize_name(m) for m in args.modules] if args.modules else DEFAULT_SUITES
     results: dict[str, dict] = {}
@@ -468,6 +539,15 @@ def main() -> int:
             f"{'TOTAL':<24} {'':<10} {tot_pass:>6} {tot_skip:>6} "
             f"{tot_fail:>6} {tot_err:>6} ({tot_ran} ran)"
         )
+    if args.write_baseline:
+        save_baseline(args.write_baseline, ordered)
+        print(f"baseline: wrote {len(ordered)} suites to {args.write_baseline}")
+    if base is not None:
+        losses = find_losses(ordered, base, whole_run=not args.modules)
+        for loss in losses:
+            print(f"LOST {loss}")
+        print(f"baseline: {len(losses)} losses in {len(ordered)} suites")
+        return 1 if losses else 0
     return 0
 
 

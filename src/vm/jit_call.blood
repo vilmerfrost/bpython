@@ -1,0 +1,27 @@
+/// Native code for pure Python functions.
+///
+/// C0 stub. The signature is fixed and `op_call` calls it before it enters
+/// a frame. The result is always `.Miss`, so the call compiles to nothing.
+namespace bpython
+
+/// How a native call ended.
+@derive(Copy)
+pub enum NativeCall {
+    /// There is no native code for this function.
+    Miss
+    /// The result, as a new reference. The arguments are still owned by the
+    /// caller.
+    Done(Val)
+    /// A guard failed. Nothing has changed, so the interpreter runs the
+    /// whole call again.
+    Replay
+}
+
+/// Runs `func` natively on `n` arguments that start at word `args`. The
+/// argument count fits the code object and there are no keywords. The owner
+/// checks generators, tracing, `world_shared` and `OFF_CALLS` here.
+@inline
+pub fn jit_try_call(w: World, mut t: Thread, func: u64, args: u64, n: u64)
+    -> NativeCall needs { Sys } {
+    .Miss
+}

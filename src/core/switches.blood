@@ -1,0 +1,52 @@
+/// Kill switches: `BPYTHON_OFF=image,calls` turns single features off.
+///
+/// The list is read once, when the world is made. The bits stay outside
+/// `World.mem`, because loading or resetting a heap image replaces that
+/// memory and must not bring a switch back to what it was at save time.
+namespace bpython
+
+pub const OFF_IMAGE: u64 = 1 << 0    // start from a saved heap image
+pub const OFF_RESET: u64 = 1 << 1    // reset the heap between worker runs
+pub const OFF_CORE: u64 = 1 << 2     // interpreter core in registers
+pub const OFF_CALLS: u64 = 1 << 3    // native pure calls
+pub const OFF_LOOPS: u64 = 1 << 4    // attributes and calls in the loop JIT
+pub const OFF_LATCH: u64 = 1 << 5    // idle threads leave the world unshared
+pub const OFF_STMT: u64 = 1 << 6     // sqlite3 statement cache
+
+/// The bit for one name in the list, or 0 when there is no such switch.
+fn switch_bit(name: str) -> u64 {
+    match name {
+        "image" => OFF_IMAGE,
+        "reset" => OFF_RESET,
+        "core" => OFF_CORE,
+        "calls" => OFF_CALLS,
+        "loops" => OFF_LOOPS,
+        "latch" => OFF_LATCH,
+        "stmt" => OFF_STMT,
+        _ => 0,
+    }
+}
+
+/// Parses a `BPYTHON_OFF` list. Returns the bits and the names that are not
+/// switches. Spaces around a name and empty items do not count.
+pub fn switches_parse(text: str) -> (u64, Vec<str>) {
+    let bits: u64 = 0
+    let unknown: Vec<str> = []
+    for part in text.split(",") {
+        let name = part.trim()
+        if name.len() == 0 { continue }
+        let bit = switch_bit(name)
+        if bit == 0 { unknown.push("$name") }
+        bits |= bit
+    }
+    (bits, unknown)
+}
+
+/// Whether `BPYTHON_OFF` turned a feature off. One relaxed load.
+@inline(always)
+pub fn switched_off(w: World, bit: u64) -> bool {
+    (w.off.load(.Relaxed) & bit) != 0
+}
+
+/// Replaces all switches, so that one test can run a feature both ways.
+priv fn switches_set(w: World, bits: u64) { w.off.store(bits, .Relaxed) }

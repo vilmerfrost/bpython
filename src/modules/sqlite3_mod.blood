@@ -2004,7 +2004,7 @@ pub fn sql_cur_executemany(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             base_adapted = cur_ba
             has_native_ad = sql_has_native_adapters(w, mut t, ad)
         }
-        let threaded = ld_acq(w, G_THREADED) != 0
+        let threaded = world_shared_acq(w)
         // Ultra-fast 1-integer-param path: single C FFI call for bind+step+changes+reset.
         if !has_cols && nparam == 1 && !has_native_ad && !threaded {
             let fast_v = NULL

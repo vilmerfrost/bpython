@@ -366,7 +366,7 @@ fn frame_finish_slow(w: World, mut t: Thread, f: u64) needs { Sys } {
 /// stays valid. Otherwise the frame block is recycled onto the thread pool.
 pub fn frame_finish(w: World, mut t: Thread, f: u64, sp: u64) needs { Sys } {
     st(w, f + F_STATE, FS_DONE)
-    if ld(w, G_THREADED) != 0 || ld(w, f + OB_REF) > 1 {
+    if world_shared(w) || ld(w, f + OB_REF) > 1 {
         st(w, f + F_SP, sp)
         frame_finish_slow(w, mut t, f)
         return

@@ -26,7 +26,7 @@ const TUPLE_FL_LIMIT: u64 = 2000
 /// shared empty tuple.
 pub fn tuple_alloc(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
     if n == 0 { return ld(w, G_EMPTY_TUPLE) }
-    if n <= TUPLE_FL_MAXSIZE && ld(w, G_THREADED) == 0 {
+    if n <= TUPLE_FL_MAXSIZE && !world_shared(w) {
         let fl = ld(w, G_TUPLE_FREELIST)
         if fl != 0 {
             let head = ld(w, fl + n)
@@ -54,7 +54,7 @@ pub fn tuple_alloc(w: World, mut t: Thread, n: u64) -> u64 needs { Sys } {
 pub fn tuple_alloc_untracked(w: World, mut t: Thread, n: u64) -> u64
     needs { Sys } {
     if n == 0 { return ld(w, G_EMPTY_TUPLE) }
-    if n <= TUPLE_FL_MAXSIZE && ld(w, G_THREADED) == 0 {
+    if n <= TUPLE_FL_MAXSIZE && !world_shared(w) {
         let fl = ld(w, G_TUPLE_FREELIST)
         if fl != 0 {
             let head = ld(w, fl + n)
@@ -88,7 +88,7 @@ pub fn tuple_init(w: World, mut t: Thread) needs { Sys } {
 
 /// Frees every cached tuple in the small-tuple free list (called on full GC).
 pub fn tuple_freelist_clear(w: World, mut t: Thread) needs { Sys } {
-    if ld(w, G_THREADED) != 0 { return }
+    if world_shared(w) { return }
     let fl = ld(w, G_TUPLE_FREELIST)
     if fl == 0 { return }
     for n in 1..(TUPLE_FL_MAXSIZE + 1) {
@@ -138,7 +138,7 @@ pub fn tuple_from_words(w: World, mut t: Thread, base: u64, n: u64) -> Val
 pub fn tuple_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
     let n = tuple_len(w, a)
     let fl = if n >= 1 && n <= TUPLE_FL_MAXSIZE
-        && obj_type(w, a) == T_TUPLE && ld(w, G_THREADED) == 0 {
+        && obj_type(w, a) == T_TUPLE && !world_shared(w) {
         ld(w, G_TUPLE_FREELIST)
     } else { 0 }
     let can_cache = fl != 0
@@ -153,7 +153,7 @@ pub fn tuple_dealloc(w: World, mut t: Thread, a: u64) needs { Sys } {
         stv(w, a + TUPLE_ITEMS + i, NULL)
         decref(w, mut t, item)
     }
-    if can_cache && ld(w, G_THREADED) == 0
+    if can_cache && !world_shared(w)
         && ld(w, fl + (TUPLE_FL_MAXSIZE + 1) + n) < TUPLE_FL_LIMIT {
         st(w, a + TUPLE_ITEMS, ld(w, fl + n))
         st(w, fl + n, a)

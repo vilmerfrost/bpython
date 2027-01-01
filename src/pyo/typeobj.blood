@@ -482,7 +482,7 @@ pub fn dict_slot(w: World, v: Val) -> u64 {
 /// `obj_lock_leaf(obj)` once any `obj.__dict__ = ...` or `del obj.__dict__`
 /// runs under multi-threading.
 pub fn dict_slot_get_owned(w: World, t: Thread, obj: u64, slot: u64) -> Val {
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         let d = ldv(w, slot)
         return if d.bits == 0 { NULL } else { newref(w, t, d) }
     }
@@ -509,7 +509,7 @@ pub fn dict_slot_ensure_owned(w: World, mut t: Thread, obj: u64, slot: u64)
         let _ = mem_or(w, fresh.bits + OB_SHARED, OBF_PRIVATE_DICT)
         gc_untrack(w, fresh.bits)
     }
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         st(w, slot, fresh.bits)
         return newref(w, t, fresh)
     }
@@ -541,7 +541,7 @@ pub fn dict_slot_ensure_owned(w: World, mut t: Thread, obj: u64, slot: u64)
 /// `v`) and decrefs the previous dict outside `obj_lock_leaf(obj)`.
 pub fn dict_slot_set(w: World, mut t: Thread, obj: u64, slot: u64, v: Val)
     needs { Sys } {
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         set_slot(w, mut t, slot, v)
         return
     }

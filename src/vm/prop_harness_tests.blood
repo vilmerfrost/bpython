@@ -1,0 +1,119 @@
+/// Tests for the property harness, and the first laws of the C0 contract.
+namespace bpython
+
+test "prop rng matches the SplitMix64 reference" {
+    let r = prop_rng(0)
+    assert prop_next(mut r) == 0xE220_A839_7B1D_CDAF
+    assert prop_next(mut r) == 0x6E78_9E6A_A1B9_65F4
+    assert prop_next(mut r) == 0x06C4_5D18_8009_454F
+    assert prop_below(mut r, 0) == 0
+}
+
+test "prop check shrinks a number to the exact limit" {
+    let r = prop_check("n <= 42", 1, 50, { mut r => prop_edgy(mut r) },
+        prop_shrink_u64, { n => n <= 42 })
+    if r is .Some(f) {
+        assert f.minimal == 43
+        assert f.original > 42
+        assert f.tries < PROP_MAX_TRIES
+        assert prop_message(f).contains("minimal:  43 ")
+    } else { assert false }
+}
+
+fn tprop_few_big(xs: Vec<u64>) -> bool {
+    let big: u64 = 0
+    for x in xs { if x > 9 { big += 1 } }
+    big < 3
+}
+
+test "prop check shrinks a list and repeats exactly" {
+    for seed in 0..8u64 {
+        let a = prop_check("no three over 9", seed, 200,
+            { mut r => prop_list(mut r, 30, 1000) }, prop_shrink_list, tprop_few_big)
+        let b = prop_check("no three over 9", seed, 200,
+            { mut r => prop_list(mut r, 30, 1000) }, prop_shrink_list, tprop_few_big)
+        if a is .Some(f) {
+            assert f.minimal == [10, 10, 10]
+            if b is .Some(g) {
+                assert f.run == g.run
+                assert f.original == g.original
+                assert f.tries == g.tries
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "prop check passes a true law and stops without smaller values" {
+    assert_prop(prop_check("below stays below", 3, 500,
+        { mut r => prop_edgy(mut r) }, prop_shrink_u64,
+        { n => let r = prop_rng(n); prop_below(mut r, n) <= n }))
+    let r = prop_check("never", 3, 9, { mut r => prop_next(mut r) },
+        prop_shrink_none, { _ => false })
+    if r is .Some(f) {
+        assert f.minimal == f.original
+        assert f.run == 0
+        assert f.tries == 0
+    } else { assert false }
+}
+
+test "prop law over the heap: a list keeps its numbers" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        assert_prop(prop_check("list keeps its numbers", 11, 60,
+            { mut r => prop_list(mut r, 40, 1 << 49) }, prop_shrink_list, { xs =>
+                let l = list_new(w, mut t)
+                for x in xs { list_push(w, mut t, l.bits, imm(x.to_i64())) }
+                let same = list_len(w, l.bits) == xs.len()
+                for i in 0..xs.len() {
+                    if list_get(w, l.bits, i).bits != imm(xs[i].to_i64()).bits {
+                        same = false
+                    }
+                }
+                decref(w, mut t, l)
+                same
+            }))
+    }
+}
+
+test "prop law: BPYTHON_OFF is a set, in any order and with repeats" {
+    let names = ["image", "reset", "core", "calls", "loops", "latch", "stmt"]
+    assert_prop(prop_check("switch list is a set", 5, 300,
+        { mut r => prop_list(mut r, 12, 7) }, prop_shrink_list, { picks =>
+            let text: str = ""
+            let want: u64 = 0
+            for p in picks {
+                text.push(names[p])
+                text.push(",")
+                want |= 1u64 << p
+            }
+            let (bits, unknown) = switches_parse(text)
+            bits == want && unknown.len() == 0
+        }))
+}
+
+test "C0 stubs report not handled" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let key = image_key(w, 5, 0, "bpython", "")
+        assert key.flags == 5
+        assert !image_try_boot(w, mut t, key)
+        assert image_save(w, mut t, key) == 0
+        assert image_reset(w, mut t) is .Retire(_)
+        assert jit_try_call(w, mut t, 0, 0, 0) is .Miss
+        assert jit_code_publish([0xC0, 0x03, 0x5F, 0xD6]) == 0
+        jit_code_retire(0, 0)
+    }
+}
+
+test "world_shared follows the thread mode word" {
+    let w = test_world()
+    assert !world_shared(w)
+    assert !world_shared_acq(w)
+    st_rel(w, G_THREADED, 1)
+    assert world_shared(w)
+    assert world_shared_acq(w)
+}

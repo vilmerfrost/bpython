@@ -212,7 +212,7 @@ pub fn int_binop_wide2_fast(w: World, mut t: Thread, a: Val, b: Val, op: u64)
 /// `STORE_FAST`), avoiding all allocation & GC/allocator traffic.
 pub fn int_try_inplace_wide2(w: World, t: Thread, ev: Eval, a: Val, b: Val,
     op: u64) -> bool {
-    if ld(w, G_THREADED) != 0 || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0 {
+    if world_shared(w) || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0 {
         return false
     }
     let is_add = op == BNB_ADD || op == BNB_INPLACE_ADD

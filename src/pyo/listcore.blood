@@ -144,7 +144,7 @@ pub fn list_with_cap_untracked(w: World, mut t: Thread, cap: u64) -> Val
 
 /// Appends an owned reference.
 pub fn list_push(w: World, mut t: Thread, l: u64, v: Val) needs { Sys } {
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         let n = list_len(w, l)
         if n == ld(w, l + LIST_CAP) { list_reserve(w, mut t, l, n + 1) }
         stv(w, ld(w, l + LIST_BUF) + n, v)
@@ -269,7 +269,7 @@ pub fn list_clear(w: World, mut t: Thread, l: u64) needs { Sys } {
         return
     }
     obj_unlock(w, mut t, l, lk)
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         let m: [std.sync.Atomic<u64>] = w.mem.view_of()
         for i in 0..n {
             let b = m[buf + i].load(.Relaxed)

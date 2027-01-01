@@ -1,0 +1,32 @@
+/// Unit tests for the `BPYTHON_OFF` list.
+namespace bpython
+
+test "BPYTHON_OFF names every switch once" {
+    let (bits, unknown) =
+        switches_parse("image,reset,core,calls,loops,latch,stmt")
+    assert bits == 0x7F
+    assert unknown.len() == 0
+    assert switches_parse("reset").0 == OFF_RESET
+    assert switches_parse("stmt,image,stmt").0 == OFF_STMT | OFF_IMAGE
+}
+
+test "BPYTHON_OFF ignores blanks and reports unknown names" {
+    assert switches_parse("").0 == 0
+    assert switches_parse(" , ,").1.len() == 0
+    let (bits, unknown) = switches_parse(" calls ,Image,jit,latch")
+    assert bits == OFF_CALLS | OFF_LATCH
+    assert unknown.len() == 2
+    assert unknown[0] == "Image"
+    assert unknown[1] == "jit"
+}
+
+test "a world starts with all features on and switches flip" {
+    let w = test_world()
+    assert !switched_off(w, 0x7F)
+    switches_set(w, OFF_RESET | OFF_LOOPS)
+    assert switched_off(w, OFF_RESET)
+    assert switched_off(w, OFF_LOOPS)
+    assert !switched_off(w, OFF_IMAGE | OFF_CORE | OFF_CALLS)
+    switches_set(w, 0)
+    assert !switched_off(w, 0x7F)
+}

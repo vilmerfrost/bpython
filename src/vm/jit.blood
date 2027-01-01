@@ -880,7 +880,7 @@ fn jit_resolve_dict_slot(w: World, ev: Eval, kind: u8, name_idx: u64)
 
 priv fn jit_check_builtin_range(w: World, mut t: Thread, ev: Eval) -> bool
     needs { Sys } {
-    if ld(w, G_THREADED) != 0 { return false }
+    if world_shared(w) { return false }
     let g = ldv(w, ev.f + F_GLOBALS)
     if g.bits == 0 || !is_exact(w, g, T_DICT) { return false }
     let rk = ldv(w, T_RANGE + TP_NAME)
@@ -1063,7 +1063,7 @@ pub fn jit_try_run_range_loop(w: World, mut t: Thread, mut ev: Eval,
         t.jit_cache[idx].skip_rem -= 1u32
         return false
     }
-    if t.jit_cache[idx].has_globals && ld(w, G_THREADED) != 0 { return false }
+    if t.jit_cache[idx].has_globals && world_shared(w) { return false }
     if t.jit_cache[idx].needs_builtin_range
         && !jit_check_builtin_range(w, mut t, ev) {
         return false
@@ -1220,7 +1220,7 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
         t.jit_cache[idx].skip_rem -= 1u32
         return false
     }
-    if t.jit_cache[idx].has_globals && ld(w, G_THREADED) != 0 { return false }
+    if t.jit_cache[idx].has_globals && world_shared(w) { return false }
     if t.jit_cache[idx].needs_builtin_range
         && !jit_check_builtin_range(w, mut t, ev) {
         return false
@@ -1305,7 +1305,7 @@ pub fn jit_try_run_while_loop(w: World, mut t: Thread, mut ev: Eval,
 /// or `for x, y in zip(list1, list2)` loop via native ARM64/x86_64 JIT.
 pub fn jit_try_run_seq_loop(w: World, mut t: Thread, mut ev: Eval,
     for_arg: u64, loop_kind: u8) -> bool needs { Sys } fails { PyErr } {
-    if ld(w, G_THREADED) != 0 { return false }
+    if world_shared(w) { return false }
     let loop_pc = ev.ipc
     if for_arg < 2 || for_arg > 260 {
         let _ = mem_or(w, ev.instr + loop_pc + 1, FOR_CACHE_NO_JIT)

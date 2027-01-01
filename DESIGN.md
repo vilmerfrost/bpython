@@ -98,12 +98,15 @@ the managed `__dict__` slot (`PRE_GC_DICT`). The allocation header sits at
 ## Reference counting and unlatching
 
 Reference counting uses a single count word in `OB_REF`, switched on the
-global `G_THREADED` flag:
+thread mode. Code asks for the mode with `world_shared(w)`, or with
+`world_shared_acq(w)` when it goes on to read what the thread that changed
+the mode wrote. Only `src/core/sync.blood` touches the `G_THREADED` word
+behind them, so the rule can change in one place:
 
-- **Single-threaded (`G_THREADED == 0`):** `incref` and `decref` use plain
+- **Single-threaded (`!world_shared(w)`):** `incref` and `decref` use plain
   relaxed loads and stores, and `obj_lock`/`obj_lock_leaf` return
   immediately without atomics.
-- **Multi-threaded (`G_THREADED != 0`):** `incref` and `decref` use atomic
+- **Multi-threaded (`world_shared(w)`):** `incref` and `decref` use atomic
   `fetch_add` (`AcqRel`), and mutable containers synchronize via
   per-object spin-and-park locks in `OB_SHARED`.
 
@@ -275,7 +278,7 @@ Code objects store CPython 3.12 bytecode alongside a predecoded word array
 padding, preserving CPython instruction offsets for jumps, exception
 tables, location tables, and `f_lasti`.
 
-When single-threaded (`G_THREADED == 0`), the VM populates versioned inline
+When single-threaded (`!world_shared(w)`), the VM populates versioned inline
 caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
 `LOAD_GLOBAL`, `LOAD_ATTR` (instance dict slots and bound methods), and
 `STORE_ATTR`, plus a lazy per-`Code` `CODE_NAME_CACHE` for module-level
@@ -284,7 +287,7 @@ monotonic `DICT_VERSION` and `TP_VERSION` tags; structural dict mutations
 bump `DICT_VERSION`, type/MRO changes invalidate `TP_VERSION` across
 subclasses (`type_modified`), and types with custom metaclass `mro()`
 overrides carry `TPF_NO_VERSION` so they never cache. Under multi-threading
-(`G_THREADED != 0`), inline caches are bypassed and all lookups take
+(`world_shared(w)`), inline caches are bypassed and all lookups take
 per-object locks.
 
 `eval_frame` (`src/vm/eval.blood`) executes Python-to-Python calls without
@@ -309,6 +312,36 @@ allocation hooks.
 
 Generators, coroutines, and async generators own a suspended heap frame
 and swap `Thread.handled` across resume/suspend boundaries.
+
+## Seams for the performance waves
+
+These files hold fixed signatures that do nothing yet. Each one has a
+final call place, so a later change stays inside its own file:
+
+| File | Called from | Now |
+|------|-------------|-----|
+| `src/vm/image.blood` | `interpreter` in `src/main.blood` | No image, normal start |
+| `src/vm/image_reset.blood` | `btest_worker.blood` will call it | `.Retire("unimplemented")` |
+| `src/vm/jit_call.blood` | `op_call`, before `frame_enter_fast` | `.Miss` |
+| `src/vm/jit_host.blood` | `jit_call.blood` and `jit.blood` will call it | No executable memory |
+
+`interpreter` asks for an image before `runtime_init`. An image replaces
+`runtime_init`, the core boot, the `warnings` import and `site`. Both kinds
+of start then decode the raw arguments, start the signal pump, insert
+`sys.path[0]` and add the project packages. `image_save` runs between
+`site` and `sys.path[0]`, so no image holds the path of one script. `image_fits`
+lists the options that always need a normal start. `ImageHost` and `JitHost`
+are members of `Sys`, so new system calls for them need no change elsewhere.
+
+`BPYTHON_OFF` takes a comma list of features to turn off: `image`, `reset`,
+`core`, `calls`, `loops`, `latch` and `stmt` (`src/core/switches.blood`).
+Today only `image` guards a call. The others are reserved for the feature
+they name. The list is read once, when the world is made, also under `-E`
+and `-I`: turning a feature off is always safe, and child processes must
+obey it too. An unknown name prints one line to standard error. The bits
+live in `World.off` and not in `World.mem`, because an image or a reset
+replaces that memory. Test a feature with `switched_off(w, OFF_X)`, which
+is one relaxed load.
 
 ## Imports and strings
 

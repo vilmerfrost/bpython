@@ -84,6 +84,26 @@ python3.12 tools/run_cpython_tests.py     # unmodified CPython Lib/test suites
 python3.12 tools/bench.py --rounds 5      # A/B release benchmarks vs CPython
 ```
 
+`tools/run_cpython_tests.py` exits 0 whatever the tests do, unless it has a
+baseline. Store one from a good build and compare later builds with it on
+the same host. Any lost pass, new failure, error, timeout or crash, and any
+test that breaks while another is repaired, makes the exit status 1:
+
+```sh
+python3.12 tools/run_cpython_tests.py --write-baseline /tmp/suites.json
+python3.12 tools/run_cpython_tests.py --baseline /tmp/suites.json
+```
+
+`tools/moonshot_bench.py` keeps three scoreboards apart: cold processes, the
+same work inside a running interpreter, and the resident worker. It also
+measures one idle thread, state leaks between worker runs, peak memory and
+lines of C. `tools/moonshot_baseline.json` is the state before the speed
+work, on one macOS `arm64` host. Measure your own host for other numbers:
+
+```sh
+python3.12 tools/moonshot_bench.py --compare tools/moonshot_baseline.json
+```
+
 `tests/passing.txt` lists the tests that must pass. Any listed test that
 fails is a regression and fails the run. Never modify `stdlib/` to work
 around an interpreter bug; fix the interpreter instead.
@@ -196,7 +216,9 @@ with `check_args`, `no_kwargs`, and `unpack_args` from `src/pyo/args.blood`.
 Unit tests are Blood `test` blocks in `*_tests.blood` files beside the
 code they test. Prefix test helpers per file (`tdict_`, `tset_`), and keep
 any test-bound `@native` helpers in `src/pyo/testsupport.blood` (not in
-`*_tests.blood`, which non-test builds omit). Prefer differential tests in
+`*_tests.blood`, which non-test builds omit). For a rule that must hold for
+all values, use `prop_check` from `src/vm/prop_harness.blood`: it draws
+values from a seed and shrinks the first failure. Prefer differential tests in
 `tests/` for Python-observable behavior.
 
 ## Commits

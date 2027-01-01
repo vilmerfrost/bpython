@@ -558,7 +558,7 @@ pub fn hash_words(w: World, at: u64, n: u64, len: u64) -> i64 {
 }
 
 pub fn str_hash(w: World, a: u64) -> i64 {
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     let info = if mt { ld_acq(w, a + STR_INFO) } else { ld(w, a + STR_INFO) }
     if (info & STR_HASHED) != 0 { return ldi(w, a + STR_HASH) }
     let n = str_len(w, a)
@@ -609,7 +609,7 @@ fn intern_grow(w: World, mut t: Thread) needs { Sys } {
 pub fn intern(w: World, mut t: Thread, v: Val) -> Val needs { Sys } {
     let a = v.bits
     if (ld_acq(w, a + STR_INFO) & STR_INTERNED) != 0 { return v }
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_INTERN_LOCK) }
     if (ld(w, a + STR_INFO) & STR_INTERNED) != 0 {
         if mt { spin_unlock(w, G_INTERN_LOCK) }

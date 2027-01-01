@@ -1,0 +1,60 @@
+/// Heap image: save the heap after start-up and map it at the next start.
+///
+/// C0 stub. The signatures are fixed and `interpreter` in `src/main.blood`
+/// calls them from their final places. Every start is a normal start until
+/// `image_try_boot` returns true. `BPYTHON_OFF=image` skips all of them.
+namespace bpython
+
+/// System calls for image files. Add members here. `Sys` has the layer.
+pub shareable service ImageHost default ImageHost.Live {
+    /// Whether this host can map an image over the heap.
+    fn available() -> bool
+}
+
+pub layer ImageHost.Live : ImageHost {
+    fn available() -> bool { false }
+}
+
+/// Everything that must be equal for an image to fit this start.
+@derive(Copy, Eq)
+pub struct ImageKey {
+    build: u64
+    stdlib: u64
+    flags: u64
+    sites: u64
+    uid: u64
+    layer: u64
+}
+
+/// The key for this start. `flags` is the `G_CLI_FLAGS` word, `invoked` the
+/// executable as it was called and `first_path` the coming `sys.path[0]`.
+/// The heap is still empty here, so read settings from `w.env`.
+pub fn image_key(w: World, flags: u64, optimize: u64, invoked: str,
+    first_path: str) -> ImageKey needs { Sys } {
+    ImageKey { build: 0, stdlib: 0, flags, sites: 0, uid: 0, layer: 0 }
+}
+
+/// Maps the image for `key` over the empty heap and restores the registers
+/// of `t`. Returns false, with `w` and `t` unchanged, when there is none.
+/// On true the caller skips `runtime_init`, the core boot and `site`.
+pub fn image_try_boot(w: World, mut t: Thread, key: ImageKey) -> bool
+    needs { Sys, ImageHost } {
+    ImageHost.available()
+}
+
+/// Replaces the saved process state after a boot from an image: `argv`, the
+/// environment, standard streams, random state, clocks and thread identity.
+/// The caller then decodes the raw arguments and adds `sys.path[0]`.
+pub fn image_refresh(w: World, mut t: Thread, argv: [str])
+    needs { Sys } fails { PyErr } {
+    fail runtime_error(w, mut t, "a heap image cannot be refreshed yet")
+}
+
+/// Saves the heap for later starts with the same key. Returns its size in
+/// words, or 0 when nothing was saved. Called after `site`, before
+/// `sys.path[0]` and before any user code. A failure must stay silent.
+pub fn image_save(w: World, mut t: Thread, key: ImageKey) -> i64
+    needs { Sys, ImageHost } {
+    if !ImageHost.available() { return 0 }
+    0
+}

@@ -99,7 +99,9 @@ pub fn imm_binop(a: Val, b: Val, op: u64) -> Val {
     NULL
 }
 
-@inline
+// `always`: with a plain hint, unrelated edits make LLVM call it out of line,
+// which costs about 20 instructions for each float operation.
+@inline(always)
 pub fn float_binop_fast(a: Val, b: Val, op: u64) -> Val {
     let fa = if a.is_float() { a.f64() } else { a.int().to_f64() }
     let fb = if b.is_float() { b.f64() } else { b.int().to_f64() }
@@ -121,7 +123,7 @@ pub fn float_binop_fast(a: Val, b: Val, op: u64) -> Val {
 // The stack and the destination local must be the only two owners.
 // Leave the local intact until STORE_FAST so a failed growth is atomic.
 fn try_append_local(w: World, t: Thread, ev: Eval, a: Val, b: Val) -> bool {
-    if ld(w, G_THREADED) != 0 || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0
+    if world_shared(w) || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0
         || !is_exact(w, a, T_STR) || !is_exact(w, b, T_STR)
         || refcount(w, a.bits) != 2 { return false }
     let next = ld(w, ev.instr + ev.pc)
@@ -274,7 +276,7 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     }
     let it = peek(w, ev, 1)
     // Zero-alloc fused `FOR_ITER + UNPACK_SEQUENCE` for `enumerate`, `zip`, and tuple lists.
-    if ld(w, G_THREADED) == 0 && t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
+    if !world_shared(w) && t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0
         && it.is_ptr() {
         let nxt = ld(w, ev.instr + ev.pc + 1)
         if (nxt & 0xFF) == OP_UNPACK_SEQUENCE {
@@ -423,7 +425,7 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                 }
             }
             rangeiter_next(w, mut t, it)
-        } else if tp == T_LIST_ITER && ld(w, G_THREADED) == 0 {
+        } else if tp == T_LIST_ITER && !world_shared(w) {
             if t.tracing == 0 && ld(w, G_MON_ACTIVE) == 0 {
                 let fc = ld(w, ev.instr + ev.ipc + 1)
                 if (fc & FOR_CACHE_NO_JIT) == 0
@@ -437,7 +439,7 @@ pub fn op_for_iter(w: World, mut t: Thread, mut ev: Eval, arg: u64)
                 }
             }
             listiter_next(w, mut t, it)
-        } else if ld(w, G_THREADED) == 0 {
+        } else if !world_shared(w) {
             if tp == T_TUPLE_ITER { tupleiter_next(w, mut t, it) }
             else if tp == T_DICT_KEYITER { dictiter_next_key(w, mut t, it)? }
             else if tp == T_DICT_VALUEITER { dictiter_next_value(w, mut t, it)? }
@@ -476,7 +478,7 @@ pub fn op_subscr(w: World, mut t: Thread, mut ev: Eval)
     let key = pop(w, mut ev)
     let container = pop(w, mut ev)
     if key.is_int() && is_exact(w, container, T_DICT) {
-        let v = if ld(w, G_THREADED) == 0 {
+        let v = if !world_shared(w) {
             let fv = dict_get_imm_int(w, t, container.bits, key)
             if fv.bits != 0 { fv } else { dict_get(w, mut t, container.bits, key)? }
         } else {
@@ -496,7 +498,7 @@ pub fn op_store_subscr(w: World, mut t: Thread, mut ev: Eval)
     let key = pop(w, mut ev)
     let container = pop(w, mut ev)
     let value = pop(w, mut ev)
-    if ld(w, G_THREADED) == 0 && is_exact(w, container, T_DICT) {
+    if !world_shared(w) && is_exact(w, container, T_DICT) {
         if key.is_int() {
             if dict_set_imm_int_steal(w, mut t, container.bits, key, value) {
                 decref(w, mut t, container)
@@ -644,7 +646,7 @@ fn op_load_global_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64,
     gv: Val) needs { Sys } fails { PyErr } {
     let bv = ldv(w, ev.f + F_BUILTINS)
     let c = ev.instr + ev.ipc + 1
-    if ld(w, G_THREADED) == 0 && is_exact(w, gv, T_DICT) {
+    if !world_shared(w) && is_exact(w, gv, T_DICT) {
         let name = name_at(w, ev, arg >> 1)
         if is_exact(w, name, T_STR) {
             let hash = str_hash(w, name.bits)
@@ -698,7 +700,7 @@ fn op_load_global_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64,
 pub fn op_load_global(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let gv = ldv(w, ev.f + F_GLOBALS)
-    if ld(w, G_THREADED) == 0 && is_exact(w, gv, T_DICT) {
+    if !world_shared(w) && is_exact(w, gv, T_DICT) {
         let c = ev.instr + ev.ipc + 1
         let kind = ld(w, c)
         if kind == 1 {
@@ -761,7 +763,7 @@ fn op_load_name_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let ns = frame_locals(w, mut t, ev, "")?
     let name = name_at(w, ev, arg)
-    if ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT)
+    if !world_shared(w) && is_exact(w, ns, T_DICT)
         && is_exact(w, name, T_STR) {
         let keys = ld(w, ns.bits + DICT_KEYS)
         let dv = dict_ensure_version(w, ns.bits)
@@ -792,7 +794,7 @@ fn op_load_name_slow(w: World, mut t: Thread, mut ev: Eval, arg: u64)
 pub fn op_load_name(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let ns = ldv(w, ev.f + F_LOCALS)
-    if ns.bits != 0 && ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT) {
+    if ns.bits != 0 && !world_shared(w) && is_exact(w, ns, T_DICT) {
         let nc = ld(w, ld(w, ev.f + F_CODE) + CODE_NAME_CACHE)
         let dv = ld(w, ns.bits + DICT_VERSION)
         if nc != 0 && dv != 0 && dv == ld(w, nc + arg * 2) {
@@ -809,7 +811,7 @@ pub fn op_load_name(w: World, mut t: Thread, mut ev: Eval, arg: u64)
 fn op_store_name_slow(w: World, mut t: Thread, ev: Eval, arg: u64, ns: Val,
     v: Val) needs { Sys } fails { PyErr } {
     let name = name_at(w, ev, arg)
-    if ns.bits != 0 && ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT)
+    if ns.bits != 0 && !world_shared(w) && is_exact(w, ns, T_DICT)
         && is_exact(w, name, T_STR) {
         let keys = ld(w, ns.bits + DICT_KEYS)
         let dv = dict_ensure_version(w, ns.bits)
@@ -852,7 +854,7 @@ pub fn op_store_name(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let v = pop(w, mut ev)
     let ns = ldv(w, ev.f + F_LOCALS)
-    if ns.bits != 0 && ld(w, G_THREADED) == 0 && is_exact(w, ns, T_DICT) {
+    if ns.bits != 0 && !world_shared(w) && is_exact(w, ns, T_DICT) {
         let nc = ld(w, ld(w, ev.f + F_CODE) + CODE_NAME_CACHE)
         let dv = ld(w, ns.bits + DICT_VERSION)
         if nc != 0 && dv != 0 && dv == ld(w, nc + arg * 2) {
@@ -997,7 +999,7 @@ pub fn obj_get_method(w: World, mut t: Thread, obj: Val, name: Val)
 @cold
 fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
     name: Val, arg: u64) needs { Sys } fails { PyErr } {
-    if ld(w, G_THREADED) == 0 && is_exact(w, name, T_STR) {
+    if !world_shared(w) && is_exact(w, name, T_STR) {
         let tp = type_of(w, owner)
         let c = ev.instr + ev.ipc + 1
         if (arg & 1) == 0 {
@@ -1159,7 +1161,7 @@ fn op_load_attr_miss(w: World, mut t: Thread, mut ev: Eval, owner: Val,
 pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let owner = pop(w, mut ev)
-    if ld(w, G_THREADED) == 0 && owner.is_ptr() {
+    if !world_shared(w) && owner.is_ptr() {
         let tp = obj_type(w, owner.bits)
         let c = ev.instr + ev.ipc + 1
         let kind = ld(w, c)
@@ -1250,7 +1252,7 @@ pub fn op_load_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
 @cold
 fn op_store_attr_miss(w: World, mut t: Thread, ev: Eval, owner: Val, name: Val,
     v: Val) needs { Sys } fails { PyErr } {
-    if ld(w, G_THREADED) == 0 && is_exact(w, name, T_STR) {
+    if !world_shared(w) && is_exact(w, name, T_STR) {
         let tp = type_of(w, owner)
         let c = ev.instr + ev.ipc + 1
         let cver = ld(w, c)
@@ -1339,7 +1341,7 @@ pub fn op_store_attr(w: World, mut t: Thread, mut ev: Eval, arg: u64)
     needs { Sys } fails { PyErr } {
     let owner = pop(w, mut ev)
     let v = pop(w, mut ev)
-    if ld(w, G_THREADED) == 0 && owner.is_ptr() {
+    if !world_shared(w) && owner.is_ptr() {
         let tp = obj_type(w, owner.bits)
         let c = ev.instr + ev.ipc + 1
         let cver = ld(w, c)
@@ -1569,7 +1571,7 @@ pub fn op_build_const_key_map(w: World, mut t: Thread, mut ev: Eval, n: u64)
             "bad BUILD_CONST_KEY_MAP keys argument")
     }
     let base = ev.sp - 1 - n
-    if n > 0 && n <= 16 && ld(w, G_THREADED) == 0 {
+    if n > 0 && n <= 16 && !world_shared(w) {
         let fast = dict_from_const_str_keys(w, mut t, keys.bits, base, n)
         if fast.bits != 0 {
             // Ownership of values transferred into dict; drop keys tuple only.

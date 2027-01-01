@@ -186,6 +186,12 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
                     & (CO_VARARGS | CO_VARKEYWORDS | CO_OPTIMIZED))
                     == CO_OPTIMIZED {
                 let base = if is_meth { slot + 1 } else { slot + 2 }
+                if jit_try_call(w, mut t, callable.bits, base, total) is .Done(r) {
+                    drop_n(w, mut t, mut ev, argc + 2)
+                    push(w, mut ev, r)
+                    eval_breaker(w, mut t)?
+                    return
+                }
                 frame_enter_fast(w, mut t, mut ev, callable, code, slot, base,
                     total)?
                 return
@@ -195,7 +201,7 @@ pub fn op_call(w: World, mut t: Thread, mut ev: Eval, argc: u64)
             let owner_tp = ld(w, callable.bits + MD_TYPE)
             if slf.is_ptr() && obj_type(w, slf.bits) == owner_tp {
                 let nat = ld(w, callable.bits + MD_NATIVE)
-                if nat == N_LIST_APPEND_METHOD && argc == 1 && ld(w, G_THREADED) == 0 {
+                if nat == N_LIST_APPEND_METHOD && argc == 1 && !world_shared(w) {
                     let l = slf.bits
                     let n = list_len(w, l)
                     let a0 = ldv(w, slot + 2)

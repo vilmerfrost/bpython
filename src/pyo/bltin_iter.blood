@@ -185,7 +185,7 @@ pub fn enumerate_next(w: World, mut t: Thread, it: Val) -> Val
     }
     let next_idx = int_from_i64(w, mut t, idx)
     sti(w, a + ENUM_INDEX, idx + 1)
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         let cached = ld(w, a + ENUM_RESULT)
         if cached != 0 && refcount(w, cached) == 1 {
             // Bump refcount BEFORE decref of old items so a re-entrant __del__
@@ -335,7 +335,7 @@ pub fn zip_next(w: World, mut t: Thread, it: Val) -> Val
         }
         items.push(x)
     }
-    if ld(w, G_THREADED) == 0 {
+    if !world_shared(w) {
         let cached = ld(w, a + ZIP_RESULT)
         if cached != 0 && refcount(w, cached) == 1 && tuple_len(w, cached) == n {
             // Bump refcount BEFORE decref of old items to prevent re-entrant __del__

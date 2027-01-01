@@ -76,7 +76,7 @@ pub fn gc_init(w: World, mut t: Thread) needs { Sys } {
 /// Appends an object to the youngest generation and arms the eval
 /// breaker when the allocation threshold is exceeded.
 pub fn gc_track(w: World, a: u64) {
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_GC_LOCK) }
     if !gc_is_tracked(w, a) {
         gc_link_into(w, ld(w, G_GC_GEN0), a)
@@ -94,7 +94,7 @@ pub fn gc_track(w: World, a: u64) {
 }
 
 pub fn gc_untrack(w: World, a: u64) {
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_GC_LOCK) }
     let next = gc_next(w, a)
     if next != 0 {
@@ -114,7 +114,7 @@ pub fn gc_untrack(w: World, a: u64) {
 /// Links `a` into generation 0 without incrementing `G_GC_COUNT0` (used for
 /// free-listed containers reused without a fresh allocation).
 pub fn gc_track_uncounted(w: World, a: u64) {
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_GC_LOCK) }
     if !gc_is_tracked(w, a) {
         gc_link_into(w, ld(w, G_GC_GEN0), a)
@@ -125,7 +125,7 @@ pub fn gc_track_uncounted(w: World, a: u64) {
 /// Unlinks `a` from its generation ring without decrementing `G_GC_COUNT0`
 /// (used when placing a container onto a free list).
 pub fn gc_untrack_uncounted(w: World, a: u64) {
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_GC_LOCK) }
     let next = gc_next(w, a)
     if next != 0 {

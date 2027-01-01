@@ -129,7 +129,7 @@ fn dictiter_items(tp: u64) -> bool {
 fn dictiter_pair(w: World, mut t: Thread, it: u64, e: u64) -> Val needs { Sys } {
     let k = ldv(w, e + E_KEY)
     let v = ldv(w, e + E_VALUE)
-    if ld(w, G_THREADED) != 0 { return tuple2(w, mut t, k, v) }
+    if world_shared(w) { return tuple2(w, mut t, k, v) }
     let pair = ld(w, it + DI_RESULT)
     if pair == 0 {
         let first = tuple2(w, mut t, k, v)

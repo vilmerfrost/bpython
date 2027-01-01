@@ -205,7 +205,7 @@ pub fn code_new(w: World, mut t: Thread, init: CodeInit) -> Val
     let (handlers, nhandlers) = decode_handlers(w, mut t, init.exctable.bits)
     st(w, a + CODE_HANDLERS, handlers)
     st(w, a + CODE_NHANDLERS, nhandlers)
-    let cid = if ld(w, G_THREADED) == 0 {
+    let cid = if !world_shared(w) {
         let next = ld(w, G_CODE_ID) + 1
         st(w, G_CODE_ID, next)
         next

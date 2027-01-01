@@ -1,0 +1,29 @@
+/// Executable memory for native code.
+///
+/// C0 stub. The signatures are fixed. The loop JIT still uses `FcntlHost`
+/// and `src/ffi/jit_shim.c`. Make the functions `pub` with their first
+/// caller. `blood lint` refuses unused ones.
+namespace bpython
+
+/// System calls for executable pages. Add members here. `Sys` has the layer.
+pub shareable service JitHost default JitHost.Live {
+    /// Whether this host gives executable memory.
+    fn available() -> bool
+}
+
+pub layer JitHost.Live : JitHost {
+    fn available() -> bool { false }
+}
+
+/// Copies machine code to executable memory. Returns its address, or 0 when
+/// the host gives no such memory, which means: interpret.
+priv fn jit_code_publish(code: [u8]) -> u64 needs { JitHost } {
+    if code.len() == 0 || !JitHost.available() { return 0 }
+    0
+}
+
+/// Frees `len` bytes of code at `at`. No thread may still run them. An
+/// address of 0 does nothing.
+priv fn jit_code_retire(at: u64, len: u64) needs { JitHost } {
+    if at == 0 || len == 0 || !JitHost.available() { return }
+}

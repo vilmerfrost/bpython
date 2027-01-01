@@ -1,0 +1,157 @@
+/// Property tests inside `blood test`, after `bsafe.prop`: draw values from
+/// a seed, hold each against a law and shrink the first that breaks it.
+/// Everything follows from the seed, so a failure always comes back. The
+/// functions are `priv`, as only tests use them. Every file sees them.
+///
+///     assert_prop(prop_check("len after append", 7, 200,
+///         { mut r => prop_list(mut r, 20, 100) }, prop_shrink_list,
+///         { xs => list_of(xs).len() == xs.len() }))
+namespace bpython
+
+/// The most often one failure runs its law while it gets smaller.
+pub const PROP_MAX_TRIES: u64 = 2000
+
+/// SplitMix64. Equal seeds give equal values on every host.
+@derive(Copy)
+pub struct PropRng { priv state: u64 }
+
+priv fn prop_rng(seed: u64) -> PropRng { PropRng { state: seed } }
+
+@overflow(wrap)
+priv fn prop_next(mut r: PropRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// A number in `0..n`, and 0 when `n` is 0.
+priv fn prop_below(mut r: PropRng, n: u64) -> u64 {
+    if n == 0 { 0 } else { prop_next(mut r) % n }
+}
+
+/// A number that often sits on an edge: 0, 1, a power of two or one beside
+/// it, and the largest `u64`. Such values break range checks.
+priv fn prop_edgy(mut r: PropRng) -> u64 {
+    let p = 1u64 << prop_below(mut r, 64)
+    match prop_below(mut r, 8) {
+        0 => prop_below(mut r, 3),
+        1 => p,
+        2 => p - 1,
+        3 => p | 1,
+        4 => std.u64.MAX - prop_below(mut r, 3),
+        5 => prop_next(mut r),
+        _ => prop_next(mut r) % p,
+    }
+}
+
+/// Up to `max` numbers below `bound`.
+priv fn prop_list(mut r: PropRng, max: u64, bound: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..prop_below(mut r, max + 1) { out.push(prop_below(mut r, bound)) }
+    out
+}
+
+/// The first value that broke a law, and the smallest one found from it.
+pub struct PropFailure<T> {
+    name: str
+    seed: u64
+    run: u64
+    original: T
+    minimal: T
+    /// How many smaller values took the place of `original`.
+    steps: u64
+    /// How often the law ran for that. At `PROP_MAX_TRIES` a smaller value
+    /// may still exist.
+    tries: u64
+}
+
+/// The `k`th simpler number: 0, then closer to `n` by halves, each with the
+/// number below it. `.None` after the last.
+priv fn prop_shrink_u64(n: u64, k: u64) -> Option<u64> {
+    if n == 0 { return .None }
+    if k == 0 { return .Some(0) }
+    let halvings = (k + 1) / 2
+    if halvings > 63 || n >> halvings == 0 { return .None }
+    .Some(n - (n >> halvings) - (k + 1) % 2)
+}
+
+/// Leaves out runs of items, from all down to one, then shrinks each item.
+priv fn prop_shrink_list(xs: Vec<u64>, k: u64) -> Option<Vec<u64>> {
+    let n = xs.len()
+    let left = k
+    let size = n
+    while size > 0 {
+        let parts = (n + size - 1) / size
+        if left < parts {
+            let from = left * size
+            return .Some([xs[i] for i in 0..n if i < from || i >= from + size])
+        }
+        left -= parts
+        size /= 2
+    }
+    // An item without a step passes its turn on, so `.None` means that no
+    // item has one.
+    for turn in 0..n {
+        let at = (left + turn) % n
+        if prop_shrink_u64(xs[at], left / n) is .Some(small) {
+            return .Some([if i == at { small } else { xs[i] } for i in 0..n])
+        }
+    }
+    .None
+}
+
+/// For values that cannot get simpler.
+priv fn prop_shrink_none<T>(_: T, _: u64) -> Option<T> { .None }
+
+/// Holds `runs` values from `gen` against `law`. `shrink` gives the `k`th
+/// simpler value and `.None` after the last. Each value has to be simpler
+/// than the one it came from.
+priv fn prop_check<T: std.Clone + std.Storable>(name: str, seed: u64,
+    runs: u64, gen: |mut PropRng| -> T, shrink: |T, u64| -> Option<T>,
+    law: |T| -> bool) -> Option<PropFailure<T>> {
+    assert runs > 0
+    let seeds = prop_rng(seed)
+    for run in 0..runs {
+        // Each run has its own generator, so no run depends on how much
+        // the runs before it drew.
+        let r = prop_rng(prop_next(mut seeds))
+        let original = gen(mut r)
+        if law(original) { continue }
+        let minimal = original.clone()
+        let steps: u64 = 0
+        let tries: u64 = 0
+        let k: u64 = 0
+        while tries < PROP_MAX_TRIES {
+            let next = shrink(minimal, k)
+            if next is .None { break }
+            tries += 1
+            k += 1
+            if next is .Some(small) {
+                if !law(small) {
+                    minimal = small.clone()
+                    steps += 1
+                    k = 0
+                }
+            }
+        }
+        return .Some(PropFailure {
+            name: name.clone(), seed, run, original, minimal, steps, tries,
+        })
+    }
+    .None
+}
+
+/// What broke the law, with all that is needed to see it again.
+priv fn prop_message<T: std.Show>(f: PropFailure<T>) -> str {
+    let small = std.text.show(f.minimal)
+    let first = std.text.show(f.original)
+    "property \"${f.name}\" failed: seed=${f.seed} run=${f.run}\n  minimal:  $small (${f.steps} steps, ${f.tries} tries)\n  original: $first"
+}
+
+/// Fails the test when the law did not hold.
+priv fn assert_prop<T: std.Show>(r: Option<PropFailure<T>>)
+    needs { std.test.Asserts } {
+    if r is .Some(f) { std.test.fail_msg(prop_message(f)) }
+}

@@ -155,7 +155,7 @@ fn set_add_probe(w: World, mut t: Thread, s: u64, key: Val, h: u64,
                 if same { return (SET_PRESENT, lk) }
                 // Restart after releasing the lock so `free` and earlier
                 // slots cannot be stale if another thread mutated `s`.
-                if ld(w, G_THREADED) != 0
+                if world_shared(w)
                     || table != ld(w, s + SET_TABLE)
                     || ld(w, e + SE_KEY) != k
                     || (free != 0 && ld(w, free + SE_KEY) != SET_DUMMY) {

@@ -616,7 +616,7 @@ pub fn import_module(w: World, mut t: Thread, name: str) -> Val
         fail import_error(w, mut t, T_MODULE_NOT_FOUND_ERROR, ctypes_limit(name), key, NULL)
     }
     if ld_acq(w, G_IMPORTLIB_READY) == 0 && ld_acq(w, G_IMP_BOOT_OWNER) != t.tid
-        && (ld_acq(w, G_THREADED) != 0
+        && (world_shared_acq(w)
             || import_sys_hooks_modified(w, mut t)
             || name == "importlib"
             || name.starts_with("importlib.")

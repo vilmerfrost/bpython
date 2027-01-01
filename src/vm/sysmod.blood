@@ -980,7 +980,7 @@ pub fn sys_getunicodeinternedsize(w: World, mut t: Thread, slf: Val,
             }
         }
     }
-    let mt = ld(w, G_THREADED) != 0
+    let mt = world_shared(w)
     if mt { spin_lock(w, G_INTERN_LOCK) }
     let count: u64 = if !only_imm {
         ld(w, G_INTERN_USED)

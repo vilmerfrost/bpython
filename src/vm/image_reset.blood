@@ -1,0 +1,22 @@
+/// Heap reset: give a resident worker a new interpreter without a process.
+///
+/// C0 stub. The signature is fixed. `btest_worker.blood` has the same owner
+/// and will call it. `BPYTHON_OFF=reset` must keep today's worker.
+namespace bpython
+
+/// What the worker may do after a run.
+pub enum ResetVerdict {
+    /// The heap is new and the kernel state is as it was.
+    Clean
+    /// The reason why this process must not serve another run.
+    Retire(str)
+}
+
+/// Maps the boot image over the heap again and compares the kernel state
+/// with the state before the run. `t` belongs to the old heap afterwards.
+/// Make it `pub` with the first caller. `blood lint` refuses an unused one.
+priv fn image_reset(w: World, mut t: Thread) -> ResetVerdict
+    needs { Sys, ImageHost } {
+    if !ImageHost.available() { return .Retire("unimplemented") }
+    .Retire("no boot image")
+}

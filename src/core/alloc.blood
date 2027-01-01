@@ -366,7 +366,7 @@ pub fn free_words(w: World, mut t: Thread, a: u64) needs { Sys } {
     let limit = if wlen >= 512 { 16 }
         else if wlen >= 64 { 64 }
         else { THREAD_FREE_MAX }
-    if t.free[c].len() >= limit && ld(w, G_THREADED) != 0 {
+    if t.free[c].len() >= limit && world_shared(w) {
         spill_free_class(w, mut t, c)
     }
 }

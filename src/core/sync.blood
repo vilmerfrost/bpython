@@ -5,6 +5,19 @@ namespace bpython
 const SPIN_LIMIT: u64 = 64
 const SPIN_YIELD_NS: i64 = 50_000
 
+// ---- thread mode -------------------------------------------------------
+
+/// Whether another thread may touch the heap right now, so that shared
+/// state needs atomics and locks. This is the only way to ask: no caller
+/// reads `G_THREADED`, so the rule can change here alone.
+@inline(always)
+pub fn world_shared(w: World) -> bool { ld(w, G_THREADED) != 0 }
+
+/// `world_shared` with acquire ordering, for callers that go on to read
+/// what the thread that changed the mode wrote before it.
+@inline(always)
+pub fn world_shared_acq(w: World) -> bool { ld_acq(w, G_THREADED) != 0 }
+
 // ---- spinlocks ---------------------------------------------------------
 
 /// Acquires a word-memory spinlock at `slot` using TTAS with timed park
@@ -34,7 +47,7 @@ pub fn spin_unlock(w: World, slot: u64) {
 /// mode or on a reentrant acquisition by the same thread.
 @inline
 pub fn obj_lock(w: World, mut t: Thread, a: u64) -> bool {
-    if ld(w, G_THREADED) == 0 { return false }
+    if !world_shared(w) { return false }
     for held in t.locks {
         if held == a { return false }
     }
@@ -84,7 +97,7 @@ pub fn obj_unlock(w: World, mut t: Thread, a: u64, locked: bool) {
 /// Callers must never hold another lock on `a` or invoke Python code.
 @inline
 pub fn obj_lock_leaf(w: World, a: u64) -> bool {
-    if ld(w, G_THREADED) == 0 { return false }
+    if !world_shared(w) { return false }
     obj_lock_slow(w, a)
     true
 }
@@ -226,7 +239,7 @@ pub fn stw_poll(w: World, mut t: Thread) {
 /// Stops all other attached threads. Returns `true` when STW was entered
 /// (and must be matched with `stw_leave`), or `false` when single-threaded.
 pub fn stw_enter(w: World, mut t: Thread) -> bool {
-    if ld_acq(w, G_THREADED) == 0 { return false }
+    if !world_shared_acq(w) { return false }
     loop {
         spin_lock(w, G_STW_LOCK)
         if ld(w, G_STW_ACTIVE) == 0 {
