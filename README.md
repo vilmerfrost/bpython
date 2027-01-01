@@ -28,7 +28,7 @@ against Ubuntu CPython 3.12.3) and **1,264 / 1,337** on macOS `arm64`
 (**94.5%** against Homebrew CPython 3.12.15; `tests/passing.txt` floor is
 **1,320** entries, and exact differential counts vary slightly by host
 platform and CPython 3.12 patch level; **755 / 755** non-test stdlib `.py`
-modules compile under bpython's own compiler; **504 / 504** Blood unit tests
+modules compile under bpython's own compiler; **517 / 517** Blood unit tests
 pass with `0` lint findings; **22,670** passing cases across **313**
 unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
 with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
@@ -96,7 +96,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **504 / 504** passed on macOS `arm64` and Linux `x86_64` |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **517 / 517** passed on macOS `arm64` and Linux `x86_64` |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,337** usable on macOS `arm64` (94.5% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,320** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
