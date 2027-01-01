@@ -1,14 +1,26 @@
 /// Persistent JSONL worker mode (`bpython --btest-worker`).
 ///
-/// Keeps one warm `bpython` interpreter alive (stdlib bootstrapped once) and
-/// executes test modules streamed over stdin/stdout JSONL with isolated
-/// per-request module namespaces, stdout/stderr capture, and clean state
-/// restoration (`sys.path`, `os.environ`, `os.getcwd()`, `sys.modules`,
-/// `sys.argv`, `warnings.filters`).
+/// Keeps one warm interpreter alive and runs the test files that come as JSON
+/// lines on stdin. This file has three parts:
+///
+/// - `BTEST_WORKER_SRC` runs one request in Python: it loads the file, runs
+///   the tests in unittest or pytest mode and counts the results.
+/// - The loop below reads the requests and writes the replies in Blood, over
+///   private descriptors. No Python object is involved, so nothing that a
+///   test patches, closes or prints can damage the protocol.
+/// - Between two runs `image_reset` puts a saved heap back. When a run left
+///   something behind in the kernel, the worker sends the reply and then
+///   replaces itself by a new process with the same pipes (`worker_replace`).
+///
+/// With `BPYTHON_OFF=reset`, or when the host cannot map a heap, the heap
+/// stays and Python code restores what it knows about (`_restore_state`).
 namespace bpython
 
 const BTEST_WORKER_SRC: str = r#"
+import _signal
+import atexit
 import builtins
+import contextvars
 import copyreg
 import gc
 import io
@@ -23,21 +35,22 @@ import types
 import unittest
 import warnings
 
-_proto_in = sys.stdin
-_proto_out = sys.stdout
 _proto_err = sys.stderr
-# Finalizers may print during module cleanup, periodic GC or shutdown.
-# Only the protocol writer may use stdout outside a request.
+# Finalizers may print during module cleanup, periodic GC or shutdown. Only
+# the loop in Blood may write replies.
 _collect = gc.collect
+_run_exitfuncs = atexit._run_exitfuncs
 sys.stdout = _proto_err
-if os.environ.get("BTEST_WORKER_DEDICATED_FD") == "1":
-    _pfd = os.dup(1)
-    os.set_inheritable(_pfd, False)
-    _proto_out = os.fdopen(_pfd, "w", buffering=1, encoding="utf-8")
-    _dn_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(_dn_fd, 1)
-    os.close(_dn_fd)
-_runner_cache = {}
+# What runs requests with a "runner", by `_runner_key`.
+_runners = {}
+# Whether the loop puts a saved heap back after this run.
+_fresh = False
+_loaded_modules = {}
+_boot_names = {}
+_req_id = None
+# Set by the loop: how often and why this worker replaced its process.
+_replaced = 0
+_why = ""
 
 _b_dict = dict
 _b_list = list
@@ -52,6 +65,7 @@ _b_setattr = setattr
 _b_callable = callable
 _b_str = str
 _b_id = id
+_b_map = map
 _b_func_type = types.FunctionType
 _b_method_type = types.MethodType
 _b_coroutine_type = types.CoroutineType
@@ -67,6 +81,9 @@ _b_set_update = set.update
 _b_type_setattr = type.__setattr__
 _b_type_delattr = type.__delattr__
 _b_sys_modules = sys.modules
+_b_signal = _signal.signal
+_b_getsignal = _signal.getsignal
+_SIGNALS = sorted(_signal.valid_signals() - {_signal.SIGKILL, _signal.SIGSTOP})
 _b_builtins = builtins
 _b_copyreg = copyreg
 _b_re = re
@@ -75,7 +92,12 @@ _b_re_cache2 = _b_getattr(re, "_cache2", None)
 _b_re_compile_template = _b_getattr(re, "_compile_template", None)
 _b_re_compile_template_clear = _b_getattr(_b_re_compile_template, "cache_clear", None)
 _b_sys = sys
+_b_settrace = sys.settrace
+_b_setprofile = sys.setprofile
 _b_os = os
+_b_getcwd = os.getcwd
+_b_chdir = os.chdir
+_b_umask = os.umask
 _b_warnings = warnings
 _b_linecache = linecache
 _b_linecache_cache = linecache.cache
@@ -108,10 +130,9 @@ _b_OSError = OSError
 _b_SENTINEL = object()
 _perf_counter = time.perf_counter
 _format_exc = traceback.format_exc
-_proto_json_encoder = json.JSONEncoder()
+_exc_info = sys.exc_info
 _proto_json_decoder = json.JSONDecoder()
 _json_loads = _proto_json_decoder.decode
-_json_dumps = _proto_json_encoder.encode
 
 _stdlib_dir = os.path.dirname(os.path.abspath(os.__file__))
 _stdlib_prefix = _stdlib_dir + os.sep
@@ -258,15 +279,10 @@ def _safe_linecache_pop(key):
         _b_dict_pop(_b_linecache_cache, key, None)
 
 
-def _restore_class_attrs(cls, saved, saved_items):
+def _restore_class_attrs(cls, saved, saved_items, saved_ids):
     cur = cls.__dict__
-    changed = _b_len(cur) != _b_len(saved)
-    if not changed:
-        for k, v in saved_items:
-            if cur.get(k, _b_SENTINEL) is not v:
-                changed = True
-                break
-    if not changed:
+    # Identities, as the value of a test may claim to be equal to anything.
+    if _b_list(_b_map(_b_id, cur.values())) == saved_ids:
         return
     for k in _b_list(cur.keys()):
         if k not in saved:
@@ -365,8 +381,8 @@ def _restore_boot_containers():
 
 
 def _restore_boot_objects():
-    for cls, saved, saved_items in _boot_class_snaps:
-        _restore_class_attrs(cls, saved, saved_items)
+    for cls, saved, saved_items, saved_ids in _boot_class_snaps:
+        _restore_class_attrs(cls, saved, saved_items, saved_ids)
     _restore_func_snaps(_boot_func_snaps)
     _restore_boot_containers()
     for obj, orig_od, orig_od_items, orig_od_len in _boot_obj_dict_snaps:
@@ -629,10 +645,101 @@ def _check_unittest_suite(suite, res, mod_state, cls_state):
     return (_b_test_suite_cls(kept) if kept else None), True
 
 
+class _HookState:
+    def __init__(self):
+        self.left = 0
+        self.started = False
+        self.err = None
+
+
+class _HookedRun:
+    """`TestCase.run` with the xunit hooks that pytest calls around it."""
+
+    def __init__(self, test, state):
+        self.test = test
+        self.state = state
+
+    def __call__(self, result=None):
+        test = self.test
+        state = self.state
+        cls = _b_type(test)
+        try:
+            if not state.started:
+                state.started = True
+                hook = _b_getattr(cls, "setup_class", None)
+                if _b_callable(hook):
+                    try:
+                        _call_xunit_hook(hook, cls)
+                    except _b_BaseException:
+                        state.err = _exc_info()
+            if state.err is not None:
+                self._not_run(result, state.err)
+                return result
+            method = _b_getattr(test, test._testMethodName)
+            try:
+                self._call("setup_method", method)
+            except _b_BaseException:
+                self._not_run(result, _exc_info())
+                return result
+            cls.run(test, result)
+            try:
+                self._call("teardown_method", method)
+            except _b_BaseException:
+                result.addError(test, _exc_info())
+        finally:
+            state.left -= 1
+            if state.left == 0 and state.err is None:
+                hook = _b_getattr(cls, "teardown_class", None)
+                if _b_callable(hook):
+                    try:
+                        _call_xunit_hook(hook, cls)
+                    except _b_BaseException:
+                        result.addError(test, _exc_info())
+        return result
+
+    def _call(self, name, method):
+        hook = _b_getattr(self.test, name, None)
+        if not _b_callable(hook):
+            return
+        if _is_async_callable(hook):
+            raise _b_RuntimeError("async xunit hooks are not supported")
+        # Unlike on a plain class, pytest always passes the method here.
+        hook(method)
+
+    def _not_run(self, result, err):
+        result.startTest(self.test)
+        result.addError(self.test, err)
+        result.stopTest(self.test)
+
+
+def _attach_xunit_hooks(suite, states):
+    for item in suite:
+        if _b_isinstance(item, _b_base_test_suite_cls):
+            _attach_xunit_hooks(item, states)
+            continue
+        cls = _b_type(item)
+        if (not _b_isinstance(item, _b_test_case_cls)
+                or _b_getattr(cls, "__unittest_skip__", False)):
+            continue
+        state = states.get(_b_id(cls))
+        if state is None:
+            state = False
+            for name in ("setup_class", "teardown_class", "setup_method", "teardown_method"):
+                if _b_callable(_b_getattr(cls, name, None)):
+                    state = _HookState()
+                    break
+            states[_b_id(cls)] = state
+        if state:
+            state.left += 1
+            item.run = _HookedRun(item, state)
+
+
 def _run_unittest_suite(suite, res):
     checked, _ = _check_unittest_suite(suite, res, {}, {})
     if checked is None:
         return
+    if res._pytest_mode:
+        _attach_xunit_hooks(checked, {})
     orig_call_test = _b_test_case_cls._callTestMethod
     orig_call_setup = _b_test_case_cls._callSetUp
     orig_call_teardown = _b_test_case_cls._callTearDown
@@ -762,6 +869,27 @@ def _is_async_callable(fn):
     return False
 
 
+def _is_generator_callable(fn):
+    while _b_isinstance(fn, _b_method_type) or _b_type(fn).__name__ == "partial":
+        fn = fn.__func__ if _b_isinstance(fn, _b_method_type) else fn.func
+    return _b_isinstance(fn, _b_func_type) and (fn.__code__.co_flags & 0x20) != 0
+
+
+def _yield_tests(items):
+    """The tests for which pytest refuses a file while it collects, so that
+    none of its tests run: the first function, else the first of each class."""
+    for kind, name, obj, _ in items:
+        if kind == "func" and _is_generator_callable(obj):
+            return [("", name)]
+    found = []
+    for kind, cls_name, cls, names in items:
+        for name in (names if kind == "plain" else ()):
+            if _is_generator_callable(_b_getattr(cls, name, None)):
+                found.append((f".{cls_name}", name))
+                break
+    return found
+
+
 def _collect_plain_class_methods(cls):
     groups = []
     seen = _b_set()
@@ -878,6 +1006,16 @@ def _run_pytest_module(mod, mod_name):
         elif attr_name.startswith("test") and _b_callable(obj) and not _b_isinstance(obj, _b_type):
             if _b_getattr(obj, "__module__", None) == mod_name:
                 items.append(("func", attr_name, obj, None))
+
+    for where, name in _yield_tests(items):
+        errors += 1
+        failures.append({
+            "name": f"{mod_name}{where}.{name}",
+            "traceback": "Failed: 'yield' keyword is allowed in fixtures, but not in tests "
+                         f"({name}) (yield tests were removed in pytest 4.0)\n",
+        })
+    if errors:
+        return passed, failed, errors, skipped, failures
 
     setup_mod = _b_getattr(mod, "setup_module", None)
     teardown_mod = _b_getattr(mod, "teardown_module", None)
@@ -1120,16 +1258,22 @@ def _collect_func_snap(fn, seen_funcs, out_funcs):
         _collect_func_snap(wrapped, seen_funcs, out_funcs)
 
 
-def _collect_class_funcs(cls, seen_classes, seen_funcs, out_funcs):
+def _collect_class_funcs(cls, seen_classes, seen_funcs, out_funcs, out_classes=None):
     cid = _b_id(cls)
     if cid in seen_classes:
         return
     seen_classes.add(cid)
     try:
         cd = cls.__dict__
+        # Only a class from a `class` statement can change.
+        own = cls.__flags__ & 0x200
     except _b_Exception:
         return
-    for v in cd.values():
+    if out_classes is not None and own:
+        csnap = _b_dict(cd)
+        out_classes.append((cls, csnap, _b_tuple(csnap.items()),
+                            _b_list(_b_map(_b_id, csnap.values()))))
+    for v in _b_list(cd.values()):
         if _b_isinstance(v, _b_func_type):
             _collect_func_snap(v, seen_funcs, out_funcs)
         elif _b_isinstance(v, (_b_classmethod, _b_staticmethod)):
@@ -1139,21 +1283,22 @@ def _collect_class_funcs(cls, seen_classes, seen_funcs, out_funcs):
             _collect_func_snap(v.fset, seen_funcs, out_funcs)
             _collect_func_snap(v.fdel, seen_funcs, out_funcs)
         elif _b_isinstance(v, _b_type):
-            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs)
+            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs, out_classes)
         else:
             wrapped = _b_getattr(v, "__wrapped__", None)
             if _b_isinstance(wrapped, _b_func_type):
                 _collect_func_snap(wrapped, seen_funcs, out_funcs)
 
 
-def _collect_module_funcs(md, seen_classes, seen_funcs, out_funcs, out_obj_dicts=None, seen_objs=None):
+def _collect_module_funcs(md, seen_classes, seen_funcs, out_funcs, out_obj_dicts=None, seen_objs=None,
+                          out_classes=None):
     for v in md.values():
         if _b_isinstance(v, _b_func_type):
             _collect_func_snap(v, seen_funcs, out_funcs)
         elif _b_isinstance(v, _b_method_type):
             _collect_func_snap(v.__func__, seen_funcs, out_funcs)
         elif _b_isinstance(v, _b_type):
-            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs)
+            _collect_class_funcs(v, seen_classes, seen_funcs, out_funcs, out_classes)
         else:
             wrapped = _b_getattr(v, "__wrapped__", None)
             if _b_isinstance(wrapped, _b_func_type):
@@ -1168,7 +1313,34 @@ def _collect_module_funcs(md, seen_classes, seen_funcs, out_funcs, out_obj_dicts
                         out_obj_dicts.append((v, osnap, _b_tuple(osnap.items()), _b_len(osnap)))
 
 
-def _init_boot_snapshot():
+def _snap_containers(obj, skip):
+    """Notes the dicts, lists and sets that `obj` holds as attributes."""
+    for v in _b_list(obj.__dict__.values()):
+        if _b_id(v) in skip:
+            continue
+        vt = _b_type(v)
+        if vt is _b_dict:
+            _boot_mod_dict_vals.append((v, _b_dict(v)))
+        elif vt is _b_list:
+            _boot_mod_list_vals.append((v, _b_list(v)))
+        elif vt is _b_set:
+            _boot_mod_set_vals.append((v, _b_set(v)))
+        else:
+            continue
+        skip.add(_b_id(v))
+
+
+def _snap_logging(skip):
+    logging = _b_sys_modules.get("logging")
+    if logging is None:
+        return
+    for obj in (logging.root, logging.Logger.manager, logging.lastResort):
+        od = _b_dict(obj.__dict__)
+        _boot_obj_dict_snaps.append((obj, od, _b_tuple(od.items()), _b_len(od)))
+        _snap_containers(obj, skip)
+
+
+def _init_boot_snapshot(runner_modules=()):
     global _boot_linecache_items, _boot_json_enc_items, _boot_json_dec_items
     _boot_class_snaps.clear()
     _boot_func_snaps.clear()
@@ -1211,9 +1383,7 @@ def _init_boot_snapshot():
                 _b_test_suite_cls, _b_test_result_cls, _b_test_runner_cls,
                 _b_test_text_result_cls, _BtestResult,
                 _b_json_encoder_cls, _b_json_decoder_cls):
-        csnap = _b_dict(cls.__dict__)
-        _boot_class_snaps.append((cls, csnap, _b_tuple(csnap.items())))
-        _collect_class_funcs(cls, seen_classes, seen_funcs, _boot_func_snaps)
+        _collect_class_funcs(cls, seen_classes, seen_funcs, _boot_func_snaps, _boot_class_snaps)
     for tname in ("dispatch_table", "_extension_registry", "_inverted_registry", "_extension_cache"):
         tbl = _b_getattr(_b_copyreg, tname, None)
         if _b_isinstance(tbl, _b_dict):
@@ -1229,7 +1399,7 @@ def _init_boot_snapshot():
     _b_dict_clear(_boot_json_dec_snap)
     _b_dict_update(_boot_json_dec_snap, _b_json_default_decoder.__dict__)
     _boot_json_dec_items = _b_tuple(_boot_json_dec_snap.items())
-    mods = _b_dict(_b_sys_modules)
+    mods = {name: m for name, m in _b_sys_modules.items() if name not in runner_modules}
     _boot_modules.clear()
     _boot_modules.update(mods)
     _boot_mod_dicts.clear()
@@ -1245,7 +1415,7 @@ def _init_boot_snapshot():
             _boot_mod_items[name] = _b_tuple(snap.items())
             if name != "__main__":
                 _collect_module_funcs(snap, seen_classes, seen_funcs, _boot_func_snaps,
-                                      _boot_obj_dict_snaps, seen_objs)
+                                      _boot_obj_dict_snaps, seen_objs, _boot_class_snaps)
     for name, m in mods.items():
         if m is None or name == "__main__":
             continue
@@ -1268,6 +1438,40 @@ def _init_boot_snapshot():
             elif vt is _b_set:
                 skip_containers.add(vid)
                 _boot_mod_set_vals.append((v, _b_set(v)))
+    _snap_logging(skip_containers)
+    for cls, _, _, _ in _boot_class_snaps:
+        _snap_containers(cls, skip_containers)
+
+
+def _save_process():
+    """State outside Python objects that `_restore_process` puts back."""
+    mask = _b_umask(0o077)
+    _b_umask(mask)
+    handlers = [_b_getsignal(n) for n in _SIGNALS]
+    return mask, _b_sys.get_int_max_str_digits(), _b_sys.getswitchinterval(), handlers
+
+
+def _restore_process(saved):
+    mask, digits, interval, handlers = saved
+    for n, old in zip(_SIGNALS, handlers):
+        # None stands for a handler that Python did not install.
+        if old is not None and _b_getsignal(n) is not old:
+            _b_signal(n, old)
+    _b_umask(mask)
+    _b_settrace(None)
+    _b_setprofile(None)
+    _b_sys.set_int_max_str_digits(digits)
+    _b_sys.setswitchinterval(interval)
+    # These modules keep state in the interpreter, also without a module.
+    csv = _b_sys_modules.get("_csv")
+    if csv is not None:
+        for name in csv.list_dialects():
+            if name not in ("excel", "excel-tab", "unix"):
+                csv.unregister_dialect(name)
+        csv.field_size_limit(131072)
+    sock = _b_sys_modules.get("_socket")
+    if sock is not None:
+        sock.setdefaulttimeout(None)
 
 
 def _safe_format_exc():
@@ -1277,30 +1481,7 @@ def _safe_format_exc():
         return "BaseException\n"
 
 
-def _handle_request(req, seq):
-    req_id = req.get("id", seq)
-    mode = req.get("mode", "unittest")
-    tests = req.get("tests")
-    filepath = req.get("file", "")
-    repo = req.get("repo")
-    extra_paths = req.get("sys_path")
-    env_overrides = req.get("env")
-    req_cwd = req.get("cwd")
-
-    orig_path = _b_sys.path[:]
-    orig_meta_path = _b_sys.meta_path[:]
-    orig_path_hooks = _b_sys.path_hooks[:]
-    orig_pic = _b_dict(_b_sys.path_importer_cache)
-    orig_env = _b_dict(_b_os.environ)
-    orig_cwd = _b_os.getcwd()
-    orig_argv = _b_sys.argv[:]
-    orig_warnoptions = _b_sys.warnoptions[:]
-    orig_xoptions = _b_dict(_b_sys._xoptions)
-    orig_reclimit = _b_sys.getrecursionlimit()
-    orig_filters = _b_warnings.filters[:]
-    orig_oncereg = (_b_dict(_b_warnings_onceregistry)
-                    if _b_isinstance(_b_warnings_onceregistry, _b_dict) else None)
-    pre_modules = _b_dict(_b_sys_modules)
+def _save_state(pre_modules):
     extra_mod_dicts = {}
     extra_func_snaps = None
     for name, m in pre_modules.items():
@@ -1319,6 +1500,122 @@ def _handle_request(req, seq):
         for name, (snap, _items) in extra_mod_dicts.items():
             if name != "__main__":
                 _collect_module_funcs(snap, _ec, _ef, extra_func_snaps)
+    return {
+        "path": _b_sys.path[:],
+        "meta_path": _b_sys.meta_path[:],
+        "path_hooks": _b_sys.path_hooks[:],
+        "pic": _b_dict(_b_sys.path_importer_cache),
+        "env": _b_dict(_b_os.environ),
+        "argv": _b_sys.argv[:],
+        "warnoptions": _b_sys.warnoptions[:],
+        "xoptions": _b_dict(_b_sys._xoptions),
+        "reclimit": _b_sys.getrecursionlimit(),
+        "filters": _b_warnings.filters[:],
+        "oncereg": (_b_dict(_b_warnings_onceregistry)
+                    if _b_isinstance(_b_warnings_onceregistry, _b_dict) else None),
+        "modules": pre_modules,
+        "mod_dicts": extra_mod_dicts,
+        "funcs": extra_func_snaps,
+        "process": _save_process(),
+    }
+
+
+def _restore_state(saved, mod_name, seq, filepath, cap_out, cap_err):
+    """Undoes a run in a heap that stays: with `BPYTHON_OFF=reset`."""
+    _restore_process(saved["process"])
+    _cleanup_modules(mod_name, saved["modules"], saved["mod_dicts"])
+    _b_sys.stdout = cap_out
+    _b_sys.stderr = cap_err
+    _b_sys.path[:] = saved["path"]
+    _b_sys.meta_path[:] = saved["meta_path"]
+    _b_sys.path_hooks[:] = saved["path_hooks"]
+    _restore_importer_cache(saved["pic"])
+    _b_sys.argv[:] = saved["argv"]
+    _b_sys.warnoptions[:] = saved["warnoptions"]
+    xo = _b_sys._xoptions
+    if _b_isinstance(xo, _b_dict) and xo != saved["xoptions"]:
+        _b_dict_clear(xo)
+        _b_dict_update(xo, saved["xoptions"])
+    if _b_sys.getrecursionlimit() != saved["reclimit"]:
+        _b_sys.setrecursionlimit(saved["reclimit"])
+    _b_warnings.filters[:] = saved["filters"]
+    if (saved["oncereg"] is not None and _b_isinstance(_b_warnings_onceregistry, _b_dict)
+            and _b_warnings_onceregistry != saved["oncereg"]):
+        _b_dict_clear(_b_warnings_onceregistry)
+        _b_dict_update(_b_warnings_onceregistry, saved["oncereg"])
+    _restore_env(saved["env"])
+    if (seq & 7) == 0:
+        _collect()
+    _b_sys.stdout = cap_out
+    _b_sys.stderr = cap_err
+    _restore_boot_objects()
+    if saved["funcs"]:
+        _restore_func_snaps(saved["funcs"])
+    if filepath:
+        _safe_linecache_pop(filepath)
+
+
+def _end_run():
+    """Ends a run whose heap is about to go, as the end of a process would:
+    exit functions run, files get closed and finalizers print."""
+    _restore_mod_dict(_b_builtins.__dict__, _boot_mod_dicts["builtins"], _boot_mod_items["builtins"])
+    _run_exitfuncs()
+    mods = _b_sys_modules
+    for name in _b_list(mods):
+        if name not in _loaded_modules:
+            _b_dict_pop(mods, name, None)
+    for name, m in _loaded_modules.items():
+        if mods.get(name) is not m:
+            mods[name] = m
+    _collect()
+
+
+def _start_run():
+    """A saved heap has a saved random state. No two runs may share it."""
+    rnd = _b_sys_modules.get("random")
+    if rnd is not None:
+        rnd.seed()
+
+
+def _leave_dir(start, run):
+    """Undoes the `cwd` of a request. A directory that the test itself went
+    to stays when the loop is going to see it."""
+    try:
+        now = _b_getcwd()
+    except _b_OSError:
+        now = None
+    if now != start and (now == run or not _fresh):
+        try:
+            _b_chdir(start)
+        except _b_OSError:
+            pass
+
+
+def _handle_request(req, seq, real_args=None):
+    if _fresh:
+        return _handle_request_inner(req, seq, real_args)
+    # Context variables, and with them the decimal context, end with the run.
+    return contextvars.copy_context().run(_handle_request_inner, req, seq, real_args)
+
+
+def _handle_request_inner(req, seq, real_args):
+    req_id = req.get("id", seq)
+    mode = req.get("mode", "unittest") if real_args is None else "real_pytest"
+    tests = req.get("tests")
+    filepath = req.get("file", "")
+    repo = req.get("repo")
+    extra_paths = req.get("sys_path")
+    env_overrides = req.get("env")
+    req_cwd = req.get("cwd")
+    if mode == "real_pytest" and not req_cwd:
+        req_cwd = repo
+
+    start_cwd = run_cwd = _b_getcwd()
+    saved = None
+    if _fresh:
+        _start_run()
+    else:
+        saved = _save_state(_b_dict(_b_sys_modules))
 
     cap_out = io.StringIO()
     cap_err = io.StringIO()
@@ -1328,6 +1625,7 @@ def _handle_request(req, seq):
     errors = 0
     skipped = 0
     failures = []
+    more = {}
 
     if mode == "exec":
         mod_name = "__main__"
@@ -1342,13 +1640,14 @@ def _handle_request(req, seq):
             for p in extra_paths:
                 if _b_isinstance(p, _b_str) and p and p not in new_paths:
                     new_paths.append(p)
-        if _b_isinstance(repo, _b_str) and repo and repo not in new_paths:
+        # The real pytest decides itself what it adds.
+        if _b_isinstance(repo, _b_str) and repo and repo not in new_paths and real_args is None:
             new_paths.append(repo)
-        if filepath:
+        if filepath and real_args is None:
             fdir = os.path.dirname(os.path.abspath(filepath))
             if fdir and fdir not in new_paths:
                 new_paths.append(fdir)
-        for p in orig_path:
+        for p in _b_sys.path[:]:
             if p not in new_paths:
                 new_paths.append(p)
         _b_sys.path[:] = new_paths
@@ -1361,13 +1660,16 @@ def _handle_request(req, seq):
                     _b_os.environ[_b_str(k)] = _b_str(v)
 
         if _b_isinstance(req_cwd, _b_str) and req_cwd:
-            _b_os.chdir(req_cwd)
+            _b_chdir(req_cwd)
+            run_cwd = _b_getcwd()
 
         _b_sys.argv[:] = [filepath] if filepath else [""]
         _b_sys.stdout = cap_out
         _b_sys.stderr = cap_err
 
-        if mode not in ("unittest", "pytest", "exec"):
+        if mode == "real_pytest":
+            passed, failed, errors, skipped, failures, more = _run_real_pytest(real_args)
+        elif mode not in ("unittest", "pytest", "exec"):
             errors = 1
             failures.append({
                 "name": "<request>",
@@ -1441,49 +1743,17 @@ def _handle_request(req, seq):
         _b_sys.stderr = cap_err
         mod = None
         try:
-            _cleanup_modules(mod_name, pre_modules, extra_mod_dicts)
-            _b_sys.stdout = cap_out
-            _b_sys.stderr = cap_err
-            try:
-                if _b_os.getcwd() != orig_cwd:
-                    _b_os.chdir(orig_cwd)
-            except _b_OSError:
-                pass
-            _b_sys.path[:] = orig_path
-            _b_sys.meta_path[:] = orig_meta_path
-            _b_sys.path_hooks[:] = orig_path_hooks
-            _restore_importer_cache(orig_pic)
-            _b_sys.argv[:] = orig_argv
-            _b_sys.warnoptions[:] = orig_warnoptions
-            xo = _b_sys._xoptions
-            if _b_isinstance(xo, _b_dict) and (_b_len(xo) != _b_len(orig_xoptions) or (_b_len(orig_xoptions) and xo != orig_xoptions)):
-                _b_dict_clear(xo)
-                if orig_xoptions:
-                    _b_dict_update(xo, orig_xoptions)
-            if _b_sys.getrecursionlimit() != orig_reclimit:
-                _b_sys.setrecursionlimit(orig_reclimit)
-            _b_warnings.filters[:] = orig_filters
-            if orig_oncereg is not None and _b_isinstance(_b_warnings_onceregistry, _b_dict):
-                if _b_len(_b_warnings_onceregistry) != _b_len(orig_oncereg) or (_b_len(orig_oncereg) and _b_warnings_onceregistry != orig_oncereg):
-                    _b_dict_clear(_b_warnings_onceregistry)
-                    if orig_oncereg:
-                        _b_dict_update(_b_warnings_onceregistry, orig_oncereg)
-            _restore_env(orig_env)
-            if (seq & 7) == 0:
-                _collect()
-            _b_sys.stdout = cap_out
-            _b_sys.stderr = cap_err
-            _restore_boot_objects()
-            if extra_func_snaps:
-                _restore_func_snaps(extra_func_snaps)
-            if filepath:
-                _safe_linecache_pop(filepath)
+            if saved is None:
+                _end_run()
+            else:
+                _restore_state(saved, mod_name, seq, filepath, cap_out, cap_err)
+            _leave_dir(start_cwd, run_cwd)
         finally:
             _b_sys.stdout = _proto_err
             _b_sys.stderr = _proto_err
 
     duration_ms = round((_perf_counter() - t0) * 1000.0, 3)
-    ok = (failed == 0 and errors == 0)
+    ok = (failed == 0 and errors == 0 and more.get("exit_status", 0) == 0)
     return {
         "id": req_id,
         "ok": ok,
@@ -1495,7 +1765,90 @@ def _handle_request(req, seq):
         "stdout": cap_out.getvalue(),
         "stderr": cap_err.getvalue(),
         "failures": failures,
+        **more,
     }
+
+
+class _PytestCounts:
+    """A pytest plugin that counts like the last line of pytest's output."""
+
+    def __init__(self):
+        self.passed = self.failed = self.errors = self.skipped = 0
+        self.xfailed = self.xpassed = 0
+        self.failures = []
+
+    def _fail(self, report, name):
+        text = _b_getattr(report, "longreprtext", None) or _b_str(report.longrepr)
+        self.failures.append({"name": name, "traceback": text + "\n"})
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.errors += 1
+            self._fail(report, report.nodeid or "<collection>")
+        elif report.skipped:
+            self.skipped += 1
+
+    def pytest_runtest_logreport(self, report):
+        xfail = hasattr(report, "wasxfail")
+        if report.failed:
+            if report.when == "call":
+                self.failed += 1
+            else:
+                self.errors += 1
+            self._fail(report, report.nodeid)
+        elif report.skipped:
+            if xfail:
+                self.xfailed += 1
+            else:
+                self.skipped += 1
+        elif report.when == "call" and _b_type(report).__name__ != "SubtestReport":
+            if xfail:
+                self.xpassed += 1
+            else:
+                self.passed += 1
+
+
+def _run_real_pytest(args):
+    counts = _PytestCounts()
+    _b_sys.argv[:] = ["pytest"] + args
+    status = int(_b_sys_modules["pytest"].main(args, plugins=[counts]))
+    if status and not counts.failures:
+        counts.failures.append({
+            "name": "<pytest>",
+            "traceback": f"pytest ended with exit status {status}"
+                         + (" (no tests ran)" if status == 5 else "") + "\n",
+        })
+    more = {"exit_status": status, "xfailed": counts.xfailed, "xpassed": counts.xpassed}
+    return (counts.passed, counts.failed, counts.errors, counts.skipped, counts.failures, more)
+
+
+def _find_real_pytest(req):
+    """The first directory with a whole pytest, and not one that stands in
+    for it like the one of btest."""
+    dirs = [req.get("runner_path")]
+    dirs += req.get("sys_path") or []
+    dirs += _b_sys.path
+    for d in dirs:
+        if d and all(_b_os.path.isfile(_b_os.path.join(d, name, "__init__.py"))
+                     for name in ("pytest", "_pytest", "_pytest/config", "pluggy")):
+            return _b_os.path.abspath(d)
+    return None
+
+
+def _real_pytest_args(req):
+    """The command line for the request, or a text that says what is wrong."""
+    plain = {k: v for k, v in req.items() if k not in ("mode", "tests")}
+    err = _validate_request(plain)
+    if err is not None:
+        return err
+    for key in ("tests", "args"):
+        v = req.get(key)
+        if v is not None and (not _b_isinstance(v, _b_list)
+                              or not all(_b_isinstance(x, _b_str) and x for x in v)):
+            return f"ValueError: {key!r} must be a list of strings"
+    names = req.get("tests")
+    files = [f"{req['file']}::{n}" for n in names] if names else [req["file"]]
+    return files + (req.get("args") or [])
 
 
 def _error_response(req_id, name, msg):
@@ -1551,111 +1904,689 @@ def _validate_request(req):
     return None
 
 
-def _worker_main():
-    seq = 0
-    for raw_line in _proto_in:
-        line = raw_line.strip()
-        if not line:
-            continue
-        seq += 1
-        try:
-            req = _json_loads(line)
-        except _b_Exception:
-            resp = _error_response(None, "<protocol>", _safe_format_exc())
-            _proto_out.write(_json_dumps(resp) + "\n")
-            _proto_out.flush()
-            continue
+def _runner_key(req):
+    name = req["runner"]
+    if name == "real_pytest":
+        return "real_pytest\n" + (_find_real_pytest(req) or "")
+    return name + "\n" + (req.get("runner_path") or "")
 
-        if not _b_isinstance(req, _b_dict):
-            resp = _error_response(None, "<protocol>", "ValueError: request must be a JSON object")
-            _proto_out.write(_json_dumps(resp) + "\n")
-            _proto_out.flush()
-            continue
 
-        req_id = req.get("id", seq)
-        try:
-            if "cmd" in req and req["cmd"] is not None:
-                cmd = req["cmd"]
-                if not _b_isinstance(cmd, _b_str):
-                    resp = _error_response(req_id, "<request>", f"TypeError: 'cmd' must be a string, got {_b_type(cmd).__name__}")
-                    _proto_out.write(_json_dumps(resp) + "\n")
-                    _proto_out.flush()
-                    continue
-                if cmd == "quit":
-                    for _rmod in _b_list(_runner_cache.values()):
-                        _sd = _b_getattr(_rmod, "shutdown", None)
-                        if _b_callable(_sd):
-                            try:
-                                _sd()
-                            except _b_BaseException:
-                                pass
-                    break
-                if cmd == "ping":
-                    _proto_out.write(_json_dumps({"id": req_id, "ok": True, "pong": True, "runner_hook": True}) + "\n")
-                    _proto_out.flush()
-                    continue
-                resp = _error_response(req_id, "<request>", f"ValueError: unknown cmd {cmd!r}")
-                _proto_out.write(_json_dumps(resp) + "\n")
-                _proto_out.flush()
-                continue
+def _worker_boot(fresh):
+    """Called before the heap is saved, and again if it has to stay."""
+    global _fresh
+    _fresh = fresh
+    if fresh:
+        # All that `_end_run` needs.
+        snap = _b_dict(_b_builtins.__dict__)
+        _boot_mod_dicts["builtins"] = snap
+        _boot_mod_items["builtins"] = _b_tuple(snap.items())
+    else:
+        # What came with a runner belongs to the runner, which may change it.
+        _init_boot_snapshot([n for n in _b_sys_modules if _boot_names and n not in _boot_names])
+    _boot_names.update(_b_sys_modules)
+    _loaded_modules.update(_b_sys_modules)
+    _collect()
 
-            if "runner" in req and req["runner"] is not None:
-                runner_name = req["runner"]
-                if not _b_isinstance(runner_name, _b_str):
-                    resp = _error_response(req_id, "<request>", f"TypeError: 'runner' must be a string, got {_b_type(runner_name).__name__}")
-                    _proto_out.write(_json_dumps(resp) + "\n")
-                    _proto_out.flush()
-                    continue
-                if runner_name:
-                    rpath = req.get("runner_path")
-                    if rpath is not None and not _b_isinstance(rpath, _b_str):
-                        resp = _error_response(req_id, "<request>", f"TypeError: 'runner_path' must be a string, got {_b_type(rpath).__name__}")
-                        _proto_out.write(_json_dumps(resp) + "\n")
-                        _proto_out.flush()
-                        continue
-                    try:
-                        rmod = _runner_cache.get(runner_name)
-                        if rmod is None:
-                            if rpath and rpath not in _b_sys.path:
-                                _b_sys.path.insert(0, rpath)
-                            rmod = __import__(runner_name, fromlist=["handle_request"])
-                            _runner_cache[runner_name] = rmod
-                        resp = rmod.handle_request(req, seq)
-                    except _b_BaseException:
-                        resp = _error_response(req_id, "<runner>", _safe_format_exc())
-                    finally:
-                        _b_sys.stdout = _proto_err
-                        _b_sys.stderr = _proto_err
-                    _proto_out.write(_json_dumps(resp) + "\n")
-                    _proto_out.flush()
-                    continue
 
-            err_msg = _validate_request(req)
-            if err_msg is not None:
-                resp = _error_response(req_id, "<request>", err_msg)
+def _worker_load(raw, seq):
+    """Imports the runner that a request names. Returns an error reply or
+    None, and whether the runner has to keep its own state between runs."""
+    req = _json_loads(raw.decode("utf-8"))
+    key = _runner_key(req)
+    name, where = key.split("\n", 1)
+    try:
+        if name == "real_pytest":
+            if not where:
+                raise ModuleNotFoundError("No module named 'pytest'", name="pytest")
+            old = _b_sys.path[:]
+            _b_sys.path.insert(0, where)
+            from _pytest.config import default_plugins
+            import pytest
+            for plugin in default_plugins:
+                __import__("_pytest." + plugin)
+            _b_sys.path[:] = old if where in old else old + [where]
+            _runners[key] = None
+        else:
+            if where and where not in _b_sys.path:
+                _b_sys.path.insert(0, where)
+            _runners[key] = __import__(name, fromlist=["handle_request"])
+    except _b_BaseException:
+        return _error_response(req.get("id", seq), "<runner>", _safe_format_exc()), False
+    finally:
+        _b_sys.stdout = _proto_err
+        _b_sys.stderr = _proto_err
+    if name == "real_pytest" and not _fresh:
+        # Its modules now count as part of the worker.
+        _init_boot_snapshot()
+    _loaded_modules.update(_b_sys_modules)
+    _collect()
+    return None, _b_callable(_b_getattr(_runners[key], "shutdown", None))
+
+
+def _run_runner(req, seq, key):
+    if _runners[key] is None:
+        args = _real_pytest_args(req)
+        if _b_isinstance(args, _b_str):
+            return _error_response(req.get("id", seq), "<request>", args)
+        return _handle_request(req, seq, args)
+    start_cwd = _b_getcwd()
+    if _fresh:
+        _start_run()
+    try:
+        return _runners[key].handle_request(req, seq)
+    except _b_BaseException:
+        return _error_response(req.get("id", seq), "<runner>", _safe_format_exc())
+    finally:
+        _b_sys.stdout = _proto_err
+        _b_sys.stderr = _proto_err
+        if _fresh:
+            _end_run()
+
+
+def _shutdown_runners():
+    for rmod in _b_list(_runners.values()):
+        stop = _b_getattr(rmod, "shutdown", None)
+        if _b_callable(stop):
+            try:
+                stop()
+            except _b_BaseException:
+                pass
+
+
+# What the loop does next, see `WORKER_*` in Blood.
+_REPLY, _RAN, _LOAD, _QUIT = 0, 1, 2, 3
+
+
+def _worker_step(raw, seq, runs, reset_ns):
+    """Handles one request line. Returns what to do and the reply, or the
+    key of the runner that has to be loaded first."""
+    global _req_id
+    _req_id = None
+    try:
+        req = _json_loads(raw.decode("utf-8").strip())
+    except _b_Exception:
+        return _REPLY, _error_response(None, "<protocol>", _safe_format_exc())
+    if not _b_isinstance(req, _b_dict):
+        return _REPLY, _error_response(None, "<protocol>", "ValueError: request must be a JSON object")
+    _req_id = req_id = req.get("id", seq)
+    err = None
+    try:
+        cmd = req.get("cmd")
+        runner = req.get("runner")
+        if cmd is not None:
+            if not _b_isinstance(cmd, _b_str):
+                err = f"TypeError: 'cmd' must be a string, got {_b_type(cmd).__name__}"
+            elif cmd == "quit":
+                _shutdown_runners()
+                return _QUIT, None
+            elif cmd == "ping":
+                return _REPLY, {
+                    "id": req_id, "ok": True, "pong": True, "runner_hook": True,
+                    "reset": {"on": _fresh, "runs": runs, "last_us": reset_ns / 1000,
+                              "replaced": _replaced, "why": _why},
+                }
             else:
-                resp = _handle_request(req, seq)
-        except _b_Exception:
-            _b_sys.stdout = _proto_err
-            _b_sys.stderr = _proto_err
-            resp = _error_response(req_id, "<request>", _safe_format_exc())
-
-        _proto_out.write(_json_dumps(resp) + "\n")
-        _proto_out.flush()
-
-
-_init_boot_snapshot()
-_worker_main()
+                err = f"ValueError: unknown cmd {cmd!r}"
+        elif runner is not None and runner != "":
+            rpath = req.get("runner_path")
+            if not _b_isinstance(runner, _b_str):
+                err = f"TypeError: 'runner' must be a string, got {_b_type(runner).__name__}"
+            elif rpath is not None and not _b_isinstance(rpath, _b_str):
+                err = f"TypeError: 'runner_path' must be a string, got {_b_type(rpath).__name__}"
+            else:
+                key = _runner_key(req)
+                if key not in _runners:
+                    return _LOAD, key
+                return _RAN, _run_runner(req, seq, key)
+        else:
+            err = _validate_request(req)
+            if err is None:
+                if _fresh and _runners:
+                    return _LOAD, ""
+                return _RAN, _handle_request(req, seq)
+    except _b_Exception:
+        _b_sys.stdout = _proto_err
+        _b_sys.stderr = _proto_err
+        return _RAN, _error_response(req_id, "<request>", _safe_format_exc())
+    return _REPLY, _error_response(req_id, "<request>", err)
 "#
+
+// What `_worker_step` in Python asks the loop to do.
+const WORKER_REPLY: i64 = 0    // send the reply, no test ran
+const WORKER_RAN: i64 = 1      // send the reply, then put the heap back
+const WORKER_LOAD: i64 = 2     // load the runner with this key first
+const WORKER_QUIT: i64 = 3
+
+/// Names the file with the rest of the work of the process before this one.
+const WORKER_RESUME: str = "--resume="
+/// A reply nests as deep as a runner makes it. Deeper ones are refused.
+const WORKER_JSON_DEPTH: u64 = 100
+
+/// The ends of the protocol and what was read but not yet handled.
+struct WorkerIo {
+    input: i32
+    output: i32
+    errors: i32
+    buf: Vec<u8>
+    from: u64
+    eof: bool
+}
+
+/// The functions of `BTEST_WORKER_SRC`, and the counters that outlive a heap.
+struct WorkerLoop {
+    step: Val
+    load: Val
+    boot: Val
+    globals: u64
+    seq: i64
+    runs: i64
+    /// How long the last reset took.
+    reset_ns: i64
+    replaced: i64
+    /// Empty while the heap stays and Python restores it.
+    reset: Vec<Resetter>
+    /// Taken before any test could change `sys.orig_argv`.
+    args: Vec<Vec<u8>>
+    pid: u32
+}
+
+// ---- protocol ------------------------------------------------------------
+
+fn worker_dup(fd: i32) -> i32 needs { Sys } {
+    let copy = FcntlHost.fcntl_int(fd, 0i32, 0) ?? -1i32   // F_DUPFD
+    if copy < 0i32 { copy } else { fd_move_high(copy) }
+}
+
+/// Moves the protocol to private descriptors. Tests get `/dev/null` as stdin,
+/// and as stdout when the parent asks for it with `BTEST_WORKER_DEDICATED_FD`.
+fn worker_open(w: World) -> WorkerIo needs { Sys } {
+    let io = WorkerIo {
+        input: worker_dup(0i32), output: worker_dup(1i32), errors: worker_dup(2i32),
+        buf: [], from: 0, eof: false,
+    }
+    let null = PosixExtHost.openat(-100i32, std.bytes.of_str("/dev/null").view_of(),
+        2i32, 0u32) ?? -1i32
+    if null < 0i32 { return io }
+    let _ = FcntlHost.dup2_inh(null, 0i32, 1i32) ?? 0i32
+    if world_env_get(w, "BTEST_WORKER_DEDICATED_FD") == "1" {
+        let _ = FcntlHost.dup2_inh(null, 1i32, 1i32) ?? 0i32
+    }
+    ImageHost.close(null)
+    io
+}
+
+/// Waits until `fd` can be read or written. For a descriptor that does not
+/// block by itself.
+fn worker_wait(fd: i32, write: bool) needs { Sys } {
+    let revents: [i16; 1] = [0i16]
+    let _ = PosixExtHost.poll_fds([fd], [if write { 4i16 } else { 1i16 }], mut revents,
+        -1i32) ?? 0i32
+}
+
+/// Handles a failed read or write: true to try it again.
+fn worker_again(w: World, mut t: Thread, code: i32, fd: i32, write: bool) -> bool
+    needs { Sys } fails { PyErr } {
+    // EINTR, then EAGAIN on macOS and Linux.
+    if code == 4i32 {
+        signal_deliver_pending(w, mut t)?
+        return true
+    }
+    if code != 35i32 && code != 11i32 { return false }
+    worker_wait(fd, write)
+    true
+}
+
+/// Reads more input. False at its end.
+fn worker_fill(w: World, mut t: Thread, mut io: WorkerIo) -> bool
+    needs { Sys } fails { PyErr } {
+    if io.eof { return false }
+    let part: [u8; 16384] = [0u8; 16384]
+    loop {
+        if FcntlHost.peek_shim_signals() != 0 { signal_deliver_pending(w, mut t)? }
+        thread_detach(w, mut t)
+        let (n, code) = try { (FcntlHost.read(io.input, mut part)?, 0i32) } catch {
+            std.os.Errno { code } => (-1i64, code)
+        }
+        thread_attach(w, mut t)
+        if n < 0 && worker_again(w, mut t, code, io.input, false)? { continue }
+        if n <= 0 {
+            io.eof = true
+            return false
+        }
+        if io.from > 0 {
+            io.buf = io.buf[io.from..].to_vec()
+            io.from = 0
+        }
+        for i in 0..n.to_u64() { io.buf.push(part[i]) }
+        return true
+    }
+}
+
+/// The next line that is not blank, without its end.
+fn worker_line(w: World, mut t: Thread, mut io: WorkerIo) -> Option<Vec<u8>>
+    needs { Sys } fails { PyErr } {
+    let scanned: u64 = 0
+    loop {
+        let n = io.buf.len()
+        let at = std.bytes.find_byte(io.buf, io.from + scanned, n, '\n')
+        if at == n {
+            scanned = n - io.from
+            if worker_fill(w, mut t, mut io)? { continue }
+            if io.from == io.buf.len() { return .None }
+        }
+        let line = io.buf[io.from..at].to_vec()
+        io.from = std.num.min(at + 1, io.buf.len())
+        scanned = 0
+        for b in line {
+            if b != ' ' && b != '\t' && b != '\r' { return .Some(line) }
+        }
+    }
+}
+
+/// Sends one reply line. False when nobody reads it.
+fn worker_send(w: World, mut t: Thread, io: WorkerIo, mut line: std.bytes.Bytes)
+    -> bool needs { Sys } fails { PyErr } {
+    line.push_byte('\n')
+    let bytes: [u8] = line.view_of()
+    let at: u64 = 0
+    while at < bytes.len() {
+        thread_detach(w, mut t)
+        let (n, code) = try { (FcntlHost.write(io.output, bytes[at..])?, 0i32) } catch {
+            std.os.Errno { code } => (-1i64, code)
+        }
+        thread_attach(w, mut t)
+        if n < 0 {
+            if worker_again(w, mut t, code, io.output, true)? { continue }
+            return false
+        }
+        at += n.to_u64()
+    }
+    true
+}
+
+// ---- replies -------------------------------------------------------------
+
+/// Appends `v` as ASCII JSON with the separators of `json.dumps`. False for a
+/// value that JSON does not have. Runs no Python code: subclasses of the
+/// built-in types are written like these.
+fn worker_json(w: World, mut t: Thread, v: Val, depth: u64, mut out: std.bytes.Bytes)
+    -> bool needs { Sys } {
+    if depth > WORKER_JSON_DEPTH { return false }
+    if v.bits == NONE.bits { out.push_str("null"); return true }
+    if v.bits == TRUE.bits { out.push_str("true"); return true }
+    if v.bits == FALSE.bits { out.push_str("false"); return true }
+    if is_str(w, v) { return json_buf_write_str(w, v, true, mut out) }
+    if is_int(w, v) {
+        if v.is_int() { out.push_i64(v.int()); return true }
+        let s = try { int_repr(w, mut t, v)? } catch {
+            PyErr { .. } => { err_clear(w, mut t); return false }
+        }
+        wbytes_out(w, s.bits + STR_DATA, 0, str_len(w, s.bits), mut out)
+        decref(w, mut t, s)
+        return true
+    }
+    if has_flag(w, v, TPF_FLOAT) {
+        let f = float_val(w, v)
+        // JSON has no such numbers, and strict readers refuse Python's names.
+        if std.f64.is_nan(f) || std.f64.is_infinite(f) { out.push_str("null"); return true }
+        let s = float_repr(w, mut t, v)
+        wbytes_out(w, s.bits + STR_DATA, 0, str_len(w, s.bits), mut out)
+        decref(w, mut t, s)
+        return true
+    }
+    let list = has_flag(w, v, TPF_LIST)
+    if list || has_flag(w, v, TPF_TUPLE) {
+        out.push_byte('[')
+        let n = if list { list_len(w, v.bits) } else { tuple_len(w, v.bits) }
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            let item = if list { list_get(w, v.bits, i) } else { tuple_get(w, v.bits, i) }
+            if !worker_json(w, mut t, item, depth + 1, mut out) { return false }
+        }
+        out.push_byte(']')
+        return true
+    }
+    if !has_flag(w, v, TPF_DICT) { return false }
+    out.push_byte('{')
+    let at: u64 = 0
+    let first = true
+    loop {
+        let (e, next) = dict_next(w, v.bits, at)
+        if e == 0 { break }
+        at = next
+        if !first { out.push_str(", ") }
+        first = false
+        let key = ldv(w, e + E_KEY)
+        if is_str(w, key) {
+            if !json_buf_write_str(w, key, true, mut out) { return false }
+        } else {
+            let text = std.bytes.Bytes.new()
+            if is_int(w, key) || has_flag(w, key, TPF_FLOAT) || key.bits == NONE.bits {
+                if !worker_json(w, mut t, key, depth + 1, mut text) { return false }
+            } else { return false }
+            out.push_byte('"')
+            out.push_bytes(text.view_of())
+            out.push_byte('"')
+        }
+        out.push_str(": ")
+        if !worker_json(w, mut t, ldv(w, e + E_VALUE), depth + 1, mut out) { return false }
+    }
+    out.push_byte('}')
+    true
+}
+
+fn worker_json_text(w: World, mut t: Thread, text: str, mut out: std.bytes.Bytes)
+    needs { Sys } {
+    let s = str_new(w, mut t, text)
+    let _ = json_buf_write_str(w, s, true, mut out)
+    decref(w, mut t, s)
+}
+
+/// The reply line for `reply`. When a runner returned something that JSON
+/// does not have, an error reply with the same id.
+fn worker_reply_line(w: World, mut t: Thread, reply: Val, id: Val) -> std.bytes.Bytes
+    needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    if has_flag(w, reply, TPF_DICT) && worker_json(w, mut t, reply, 0, mut out) { return out }
+    worker_error_line(w, mut t, id, "<reply>",
+        "TypeError: the reply of type ${tname(w, reply)} cannot be written as JSON\n")
+}
+
+/// Like `_error_response` in Python.
+fn worker_error_line(w: World, mut t: Thread, id: Val, name: str, why: str)
+    -> std.bytes.Bytes needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\": ")
+    let id_json = std.bytes.Bytes.new()
+    if id.bits != 0 && worker_json(w, mut t, id, 0, mut id_json) {
+        out.push_bytes(id_json.view_of())
+    } else { out.push_str("null") }
+    out.push_str(", \"ok\": false, \"error\": ")
+    worker_json_text(w, mut t, why, mut out)
+    out.push_str(", \"passed\": 0, \"failed\": 0, \"errors\": 1, \"skipped\": 0, \"duration_ms\": 0.0, \"stdout\": \"\", \"stderr\": \"\", \"failures\": [{\"name\": ")
+    worker_json_text(w, mut t, name, mut out)
+    out.push_str(", \"traceback\": ")
+    worker_json_text(w, mut t, why, mut out)
+    out.push_str("}]}")
+    out
+}
+
+// ---- replacing the process -----------------------------------------------
+
+/// The arguments of this process.
+fn worker_args(w: World, mut t: Thread) -> Vec<Vec<u8>> needs { Sys } {
+    let out: Vec<Vec<u8>> = []
+    let k = str_new(w, mut t, "orig_argv")
+    defer decref(w, mut t, k)
+    let l = dict_get_str(w, t, ld(w, G_SYS_DICT), k)
+    defer decref(w, mut t, l)
+    if !is_exact(w, l, T_LIST) { return out }
+    for i in 0..list_len(w, l.bits) {
+        out.push(mod_fspath_bytes(w, mut t, list_get(w, l.bits, i)) catch {
+            PyErr { .. } => { err_clear(w, mut t); return [] }
+        })
+    }
+    out
+}
+
+/// Takes over from the process before this one: its counters, the reason and
+/// the input that it had read.
+fn worker_resume(args: [Vec<u8>], mut io: WorkerIo) -> (i64, i64, i64, str)
+    needs { Sys } {
+    let none = (0i64, 0i64, 0i64, "")
+    let fd = -1i32
+    for a in args {
+        let text = std.text.from_utf8_lossy(a)
+        if text.starts_with(WORKER_RESUME) {
+            fd = std.num.parse_i32(text[WORKER_RESUME.len()..]) ?? -1i32
+        }
+    }
+    if fd < 3i32 { return none }
+    let data = probe_bytes(fd) ?? []
+    let end = std.bytes.find_byte(data, 0, data.len(), '\n')
+    let why_end = std.bytes.find_byte(data, std.num.min(end + 1, data.len()), data.len(), '\n')
+    if why_end == data.len() { return none }
+    let counts: Vec<i64> = []
+    for part in std.text.from_utf8_lossy(data[0..end]).split(" ") {
+        counts.push(std.num.parse_i64(part) ?? 0i64)
+    }
+    if counts.len() != 3 { return none }
+    io.buf = data[why_end + 1..].to_vec()
+    (counts[0], counts[1], counts[2], std.text.from_utf8_lossy(data[end + 1..why_end]))
+}
+
+/// Whether more requests can come. Does not wait for one.
+fn worker_has_input(w: World, mut t: Thread, mut io: WorkerIo) -> bool
+    needs { Sys } fails { PyErr } {
+    if io.from < io.buf.len() { return true }
+    let revents: [i16; 1] = [0i16]
+    let ready = PosixExtHost.poll_fds([io.input], [1i16], mut revents, 0i32) ?? 0i32
+    ready <= 0i32 || worker_fill(w, mut t, mut io)?
+}
+
+/// An open file without a name that holds `bytes`, or -1.
+fn worker_note(w: World, bytes: [u8]) -> i32 needs { Sys } {
+    let dir = world_env_get(w, "TMPDIR")
+    try {
+        let f = std.os.from_raw(probe_fd_in(if dir.len() > 0 { dir } else { "/tmp" },
+            std.sys.Clock.now())?)
+        errdefer std.sys.Fs.close(move f) ?? ()
+        std.sys.Fs.write_all(f, bytes)?
+        std.os.into_raw(move f)
+    } catch {
+        std.sys.IoError { .. } => -1i32,
+        std.os.Errno { .. } => -1i32,
+    }
+}
+
+/// Ends this process, in which a run left something behind. A new one takes
+/// its place, its number and its pipes, and goes on with the next request.
+/// The parent sees no end of file: it would take that for a crash, and the
+/// requests that it has sent already would be lost.
+///
+/// `open` is a request that still has no reply, or empty.
+fn worker_replace(w: World, mut t: Thread, l: WorkerLoop, mut io: WorkerIo, why: str,
+    open: [u8]) needs { Sys } fails { PyErr } {
+    if open.len() == 0 && !worker_has_input(w, mut t, mut io)? { std.sys.Process.exit(0) }
+    let exe = std.sys.Process.self_path() ?? ""
+    let note = std.bytes.Bytes.new()
+    let seq = if open.len() > 0 { l.seq - 1 } else { l.seq }
+    note.push_str("$seq ${l.runs} ${l.replaced + 1}\n$why\n")
+    if open.len() > 0 {
+        note.push_bytes(open)
+        note.push_byte('\n')
+    }
+    note.push_bytes(io.buf[io.from..])
+    for r in l.reset { reset_hand_over(r) }
+    // First, as the run may have closed them. A new file must not get their
+    // numbers.
+    let _ = FcntlHost.dup2_inh(io.input, 0i32, 1i32) ?? 0i32
+    let _ = FcntlHost.dup2_inh(io.output, 1i32, 1i32) ?? 0i32
+    let _ = FcntlHost.dup2_inh(io.errors, 2i32, 1i32) ?? 0i32
+    let fd = worker_note(w, note.view_of())
+    if l.args.len() == 0 || exe.len() == 0 || fd < 0i32 {
+        // The parent starts a new worker when it finds this one gone.
+        std.sys.Process.exit(0)
+    }
+    let _ = FcntlHost.fcntl_int(fd, 2i32, 0) ?? 0i32   // F_SETFD: survive `exec`
+    let argv = std.bytes.Bytes.new()
+    let argc: u64 = 1
+    for a in l.args {
+        if std.text.from_utf8_lossy(a).starts_with(WORKER_RESUME) { continue }
+        argv.push_bytes(a)
+        argv.push_byte(0u8)
+        argc += 1
+    }
+    argv.push_str("$WORKER_RESUME$fd")
+    argv.push_byte(0u8)
+    let env = std.bytes.Bytes.new()
+    let envc: u64 = 0
+    for e in world_env_entries_bytes(w) {
+        env.push_bytes(e.key.view_of())
+        env.push_byte('=')
+        env.push_bytes(e.value.view_of())
+        env.push_byte(0u8)
+        envc += 1
+    }
+    let _ = PosixExtHost.execve(0i32, -1i32, std.bytes.of_str(exe).view_of(),
+        argv.view_of(), argc.to_i32(), 1i32, env.view_of(), envc.to_i32()) ?? -1i32
+    std.sys.Process.exit(0)
+}
+
+// ---- the loop ------------------------------------------------------------
+
+/// From now on Python puts back what a run changed.
+fn worker_keep_heap(w: World, mut t: Thread, mut l: WorkerLoop)
+    needs { Sys } fails { PyErr } {
+    for r in l.reset { reset_close(r) }
+    l.reset = []
+    let r = call1(w, mut t, l.boot, FALSE)?
+    decref(w, mut t, r)
+}
+
+/// Goes to saved heap `to`, or replaces the process. `open` as above.
+fn worker_reset(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo, to: u64,
+    open: [u8]) needs { Sys } fails { PyErr } {
+    match image_reset(w, mut t, mut l.reset[0], to) {
+        .Clean => (),
+        .Retire(why) => worker_replace(w, mut t, l, mut io, why, open)?,
+    }
+}
+
+/// Makes the runner `key` ready for the request in `raw`. False when that
+/// failed and the reply says so.
+fn worker_load(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo, raw: [u8],
+    key: str) -> bool needs { Sys } fails { PyErr } {
+    if l.reset.len() > 0 {
+        for i in 0..l.reset[0].snaps.len() {
+            if l.reset[0].snaps[i].key == key {
+                worker_reset(w, mut t, mut l, mut io, i, raw)?
+                return true
+            }
+        }
+        worker_reset(w, mut t, mut l, mut io, 0, raw)?
+    }
+    let line = bytes_new(w, mut t, raw)
+    let got = call2(w, mut t, l.load, line, imm(l.seq))?
+    decref(w, mut t, line)
+    let reply = tuple_get(w, got.bits, 0)
+    let keeps_state = tuple_get(w, got.bits, 1).bits == TRUE.bits
+    if reply.bits != NONE.bits {
+        let out = worker_reply_line(w, mut t, reply, NULL)
+        let _ = worker_send(w, mut t, io, mut out)?
+        decref(w, mut t, got)
+        if l.reset.len() > 0 { worker_reset(w, mut t, mut l, mut io, 0, [])? }
+        return false
+    }
+    decref(w, mut t, got)
+    if l.reset.len() == 0 { return true }
+    if keeps_state || !reset_save(w, mut t, mut l.reset[0], key) {
+        // This runner needs its own state, or started a thread. It goes on in
+        // this heap: a new process would only get to the same place.
+        worker_keep_heap(w, mut t, mut l)?
+    }
+    true
+}
+
+/// Handles one request line. False when the worker has to stop.
+fn worker_request(w: World, mut t: Thread, mut l: WorkerLoop, mut io: WorkerIo,
+    raw: [u8]) -> bool needs { Sys } fails { PyErr } {
+    loop {
+        let line = bytes_new(w, mut t, raw)
+        let (got, failed) = try {
+            (call4(w, mut t, l.step, line, imm(l.seq), imm(l.runs),
+                imm(l.reset_ns))?, false)
+        } catch { PyErr { .. } => (NULL, true) }
+        // A child that a test forked came back. Its parent sends the reply.
+        if std.sys.Process.pid() != l.pid { PosixExtHost.exit_raw(0i32) }
+        decref(w, mut t, line)
+        // A run can break even the code around it. Only a signal ends the
+        // worker.
+        if failed && !err_is(w, t, T_EXCEPTION) { fail PyErr {} }
+        let kind = WORKER_RAN
+        let out = std.bytes.Bytes.new()
+        let id_key = intern_new(w, mut t, "_req_id")
+        let id = dict_get_str(w, t, l.globals, id_key)
+        decref(w, mut t, id_key)
+        if failed {
+            let exc = err_take(mut t)
+            let text = exception_display(w, mut t, exc)
+            decref(w, mut t, exc)
+            out = worker_error_line(w, mut t, id, "<request>",
+                std.text.from_utf8_lossy(text.view_of()))
+        } else {
+            kind =tuple_get(w, got.bits, 0).int()
+            let value = tuple_get(w, got.bits, 1)
+            if kind == WORKER_QUIT { return false }
+            if kind == WORKER_LOAD {
+                let key = str_text(w, value.bits)
+                decref(w, mut t, id)
+                decref(w, mut t, got)
+                if !worker_load(w, mut t, mut l, mut io, raw, key)? { return true }
+                continue
+            }
+            out = worker_reply_line(w, mut t, value, id)
+        }
+        decref(w, mut t, id)
+        decref(w, mut t, got)
+        if !worker_send(w, mut t, io, mut out)? { return false }
+        if kind == WORKER_RAN {
+            l.runs += 1
+            if l.reset.len() > 0 {
+                let _ = flush_stream(w, mut t, "stderr")
+                let at = l.reset[0].at
+                let start = std.sys.Clock.now()
+                worker_reset(w, mut t, mut l, mut io, at, [])?
+                l.reset_ns = (std.sys.Clock.now() - start).to_i64()
+            }
+        }
+        return true
+    }
+}
+
+fn worker_global(w: World, mut t: Thread, d: u64, name: str) -> Val needs { Sys } {
+    let k = intern_new(w, mut t, name)
+    let v = dict_get_str(w, t, d, k)
+    decref(w, mut t, k)
+    v
+}
 
 /// Runs the persistent `--btest-worker` JSONL loop on the already-bootstrapped
 /// interpreter runtime.
 pub fn run_btest_worker(w: World, mut t: Thread, opt: i64)
     needs { Sys } fails { PyErr } {
+    let io = worker_open(w)
+    let args = worker_args(w, mut t)
+    let (seq, runs, replaced, why) = worker_resume(args, mut io)
     let code = compile_str(w, mut t, BTEST_WORKER_SRC, "<btest-worker>",
         PARSE_EXEC, 0, opt)?
-    defer decref(w, mut t, code)
     run_main_code(w, mut t, code, "<btest-worker>", false, MAIN_LDR_BUILTIN)?
+    decref(w, mut t, code)
+    let main = worker_global(w, mut t, ld(w, G_SYS_MODULES), "__main__")
+    let globals = module_dict(w, mut t, main.bits)
+    dict_put_text(w, mut t, globals, "_replaced", imm(replaced))
+    let why_v = str_new(w, mut t, why)
+    dict_put_text(w, mut t, globals, "_why", why_v)
+    // These objects live as long as the worker, in every saved heap too.
+    let l = WorkerLoop {
+        step: worker_global(w, mut t, globals, "_worker_step"),
+        load: worker_global(w, mut t, globals, "_worker_load"),
+        boot: worker_global(w, mut t, globals, "_worker_boot"),
+        globals, seq, runs, reset_ns: 0, replaced, reset: [], args,
+        pid: std.sys.Process.pid(),
+    }
+    if reset_open(w) is .Some(r) { l.reset.push(r) }
+    let fresh = if l.reset.len() > 0 { TRUE } else { FALSE }
+    let booted = call1(w, mut t, l.boot, fresh)?
+    decref(w, mut t, booted)
+    if l.reset.len() > 0 && !reset_save(w, mut t, mut l.reset[0], "") {
+        worker_keep_heap(w, mut t, mut l)?
+    }
+    loop {
+        let .Some(raw) = worker_line(w, mut t, mut io)? else { break }
+        l.seq += 1
+        if !worker_request(w, mut t, mut l, mut io, raw)? { break }
+    }
 }
 
 test "btest worker cli flag parses cleanly without affecting normal cli" {
