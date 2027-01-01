@@ -1,77 +1,109 @@
 /// Native `_bext` module and host loader for Blood Native Shared-Library
-/// Extensions (`bext` v1 ABI: `.bext.dylib` on macOS, `.bext.so` on Linux).
+/// Extensions (`bext` v1 ABI: `.bext.dylib` on macOS, `.bext.so` on Linux),
+/// plus shared dynamic-library / raw-memory / 9-arg FFI host primitives used
+/// by pure-Blood seams (`_ctypes`, `psycopg.pq`).
 namespace bpython
 
 shareable extern service BextRaw {
-    fn suffix(mut dst: [u8]) -> u64 = "bp_bext_suffix"
-    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64
-        = "bp_bext_open"
-    fn close(hid: u64) -> i32 = "bp_bext_close"
-    fn manifest_len(hid: u64) -> u64 = "bp_bext_manifest_len"
-    fn manifest_copy(hid: u64, mut dst: [u8]) = "bp_bext_manifest_copy"
-    fn has_bytes(hid: u64) -> i32 = "bp_bext_has_bytes"
-    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64 = "bp_bext_call_json"
-    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64 = "bp_bext_call_bytes"
-    fn buf_take(bid: u64, mut dst: [u8]) = "bp_bext_buf_take"
-    fn buf_drop(bid: u64) = "bp_bext_buf_drop"
-    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64
-        = "bp_bext_loaded_json"
+    fn seam_lock() = "bp_seam_lock"
+    fn seam_unlock() = "bp_seam_unlock"
+    fn seam_slot_get(idx: u32) -> u64 = "bp_seam_slot_get"
+    fn seam_slot_cas(idx: u32, expected: u64, desired: u64) -> u64
+        = "bp_seam_slot_cas"
+    fn dl_open(path: [u8], flags: i32, mut err_buf: [u8],
+        mut err_len: i32) -> u64 = "bp_dl_open"
+    fn dl_close(handle: u64) -> i32 = "bp_dl_close"
+    fn dl_sym(handle: u64, name: [u8], mut err_buf: [u8],
+        mut err_len: i32) -> u64 = "bp_dl_sym"
+    fn dl_realpath(path: [u8], mut dst: [u8]) -> u64 = "bp_dl_realpath"
+    fn mem_alloc(size: u64) -> u64 = "bp_mem_alloc"
+    fn mem_free(addr: u64) = "bp_mem_free"
+    fn mem_read(addr: u64, mut dst: [u8]) = "bp_mem_read"
+    fn mem_write(addr: u64, src: [u8]) = "bp_mem_write"
+    fn mem_cstr_len(addr: u64, max_len: u64) -> u64 = "bp_mem_cstr_len"
+    fn ffi_call9(fn_addr: u64, nargs: u32, a0: u64, a1: u64, a2: u64,
+        a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> u64
+        = "bp_ffi_call9"
+    fn manifest_call(fn_addr: u64, mut out: [u8]) -> i64
+        = "bp_bext_manifest_call"
+    fn invoke_once(fn_addr: u64, fn_name: [u8], in_bytes: [u8],
+        mut out: [u8], mut err_buf: [u8]) -> i64 = "bp_bext_invoke_once"
+    fn trap_check(p_code: u64, p_cdylib: u64, p_msg: u64, mut err_buf: [u8],
+        mut err_len: i32) -> i32 = "bp_bext_trap_check"
 }
 
 pub shareable service BextHost default BextHost.Live {
-    fn suffix(mut dst: [u8]) -> u64
-    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64
-    fn close(hid: u64) -> i32
-    fn manifest_len(hid: u64) -> u64
-    fn manifest_copy(hid: u64, mut dst: [u8])
-    fn has_bytes(hid: u64) -> i32
-    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64
-    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64
-    fn buf_take(bid: u64, mut dst: [u8])
-    fn buf_drop(bid: u64)
-    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64
+    fn seam_lock()
+    fn seam_unlock()
+    fn seam_slot_get(idx: u32) -> u64
+    fn seam_slot_cas(idx: u32, expected: u64, desired: u64) -> u64
+    fn dl_open(path: [u8], flags: i32, mut err_buf: [u8],
+        mut err_len: i32) -> u64
+    fn dl_close(handle: u64) -> i32
+    fn dl_sym(handle: u64, name: [u8], mut err_buf: [u8],
+        mut err_len: i32) -> u64
+    fn dl_realpath(path: [u8], mut dst: [u8]) -> u64
+    fn mem_alloc(size: u64) -> u64
+    fn mem_free(addr: u64)
+    fn mem_read(addr: u64, mut dst: [u8])
+    fn mem_write(addr: u64, src: [u8])
+    fn mem_cstr_len(addr: u64, max_len: u64) -> u64
+    fn ffi_call9(fn_addr: u64, nargs: u32, a0: u64, a1: u64, a2: u64,
+        a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> u64
+    fn manifest_call(fn_addr: u64, mut out: [u8]) -> i64
+    fn invoke_once(fn_addr: u64, fn_name: [u8], in_bytes: [u8],
+        mut out: [u8], mut err_buf: [u8]) -> i64
+    fn trap_check(p_code: u64, p_cdylib: u64, p_msg: u64, mut err_buf: [u8],
+        mut err_len: i32) -> i32
 }
 
 pub layer BextHost.Live: BextHost needs { BextRaw } {
-    fn suffix(mut dst: [u8]) -> u64 { BextRaw.suffix(mut dst) }
-    fn open(path: [u8], mut err_buf: [u8], mut err_len: i32) -> u64 {
-        BextRaw.open(path, mut err_buf, mut err_len)
+    fn seam_lock() { BextRaw.seam_lock() }
+    fn seam_unlock() { BextRaw.seam_unlock() }
+    fn seam_slot_get(idx: u32) -> u64 { BextRaw.seam_slot_get(idx) }
+    fn seam_slot_cas(idx: u32, expected: u64, desired: u64) -> u64 {
+        BextRaw.seam_slot_cas(idx, expected, desired)
     }
-    fn close(hid: u64) -> i32 { BextRaw.close(hid) }
-    fn manifest_len(hid: u64) -> u64 { BextRaw.manifest_len(hid) }
-    fn manifest_copy(hid: u64, mut dst: [u8]) {
-        BextRaw.manifest_copy(hid, mut dst)
+    fn dl_open(path: [u8], flags: i32, mut err_buf: [u8],
+        mut err_len: i32) -> u64 {
+        BextRaw.dl_open(path, flags, mut err_buf, mut err_len)
     }
-    fn has_bytes(hid: u64) -> i32 { BextRaw.has_bytes(hid) }
-    fn call_json(hid: u64, fn_name: [u8], args_json: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64 {
-        BextRaw.call_json(hid, fn_name, args_json, mut small_out, mut big_id,
-            mut err_buf, mut err_len, mut is_trap)
+    fn dl_close(handle: u64) -> i32 { BextRaw.dl_close(handle) }
+    fn dl_sym(handle: u64, name: [u8], mut err_buf: [u8],
+        mut err_len: i32) -> u64 {
+        BextRaw.dl_sym(handle, name, mut err_buf, mut err_len)
     }
-    fn call_bytes(hid: u64, fn_name: [u8], in_bytes: [u8],
-        mut small_out: [u8], mut big_id: u64, mut err_buf: [u8],
-        mut err_len: i32, mut is_trap: i32) -> i64 {
-        BextRaw.call_bytes(hid, fn_name, in_bytes, mut small_out, mut big_id,
-            mut err_buf, mut err_len, mut is_trap)
+    fn dl_realpath(path: [u8], mut dst: [u8]) -> u64 {
+        BextRaw.dl_realpath(path, mut dst)
     }
-    fn buf_take(bid: u64, mut dst: [u8]) { BextRaw.buf_take(bid, mut dst) }
-    fn buf_drop(bid: u64) { BextRaw.buf_drop(bid) }
-    fn loaded_json(mut small_out: [u8], mut big_id: u64) -> u64 {
-        BextRaw.loaded_json(mut small_out, mut big_id)
+    fn mem_alloc(size: u64) -> u64 { BextRaw.mem_alloc(size) }
+    fn mem_free(addr: u64) { BextRaw.mem_free(addr) }
+    fn mem_read(addr: u64, mut dst: [u8]) { BextRaw.mem_read(addr, mut dst) }
+    fn mem_write(addr: u64, src: [u8]) { BextRaw.mem_write(addr, src) }
+    fn mem_cstr_len(addr: u64, max_len: u64) -> u64 {
+        BextRaw.mem_cstr_len(addr, max_len)
+    }
+    fn ffi_call9(fn_addr: u64, nargs: u32, a0: u64, a1: u64, a2: u64,
+        a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> u64 {
+        BextRaw.ffi_call9(fn_addr, nargs, a0, a1, a2, a3, a4, a5, a6, a7, a8)
+    }
+    fn manifest_call(fn_addr: u64, mut out: [u8]) -> i64 {
+        BextRaw.manifest_call(fn_addr, mut out)
+    }
+    fn invoke_once(fn_addr: u64, fn_name: [u8], in_bytes: [u8],
+        mut out: [u8], mut err_buf: [u8]) -> i64 {
+        BextRaw.invoke_once(fn_addr, fn_name, in_bytes, mut out, mut err_buf)
+    }
+    fn trap_check(p_code: u64, p_cdylib: u64, p_msg: u64, mut err_buf: [u8],
+        mut err_len: i32) -> i32 {
+        BextRaw.trap_check(p_code, p_cdylib, p_msg, mut err_buf, mut err_len)
     }
 }
 
-const BEXT_MODE_JSON: u64 = 0
-const BEXT_MODE_BYTES: u64 = 1
+pub const BEXT_MODE_JSON: u64 = 0
+pub const BEXT_MODE_BYTES: u64 = 1
+pub const BEXT_MODE_CTYPES: u64 = 2
+pub const BEXT_MODE_PQ: u64 = 3
 
 const BEXT_FN_HANDLE: u64 = 3
 const BEXT_FN_MODE: u64 = 4
@@ -80,7 +112,307 @@ const BEXT_FN_DOC: u64 = 6
 const BEXT_FN_MOD: u64 = 7
 const BEXT_FN_WORDS: u64 = 8
 
+const BEXT_ABI_VERSION: u64 = 1
+const BEXT_MAX_BUF: u64 = 256 * 1024 * 1024
 const BEXT_JSON_MAX_DEPTH: u64 = 128
+const BEXT_REGISTRY_SLOT: u32 = 0
+
+/// Pure-Blood metadata record for one loaded `bext` v1 extension.
+struct BextHandle {
+    id: u64
+    so: u64
+    path: str
+    name: str
+    version: str
+    manifest: Vec<u8>
+    p_call: u64
+    p_call_bytes: u64
+    p_trap_code: u64
+    p_cdylib_trap: u64
+    p_trap_msg: u64
+    closed: bool
+}
+
+struct BextRegistry {
+    next_id: u64
+    items: Vec<BextHandle>
+}
+
+fn bext_registry_box() -> u64 needs { Sys } {
+    let cur = BextHost.seam_slot_get(BEXT_REGISTRY_SLOT)
+    if cur != 0 { return cur }
+    let reg = BextRegistry { next_id: 1, items: [] }
+    let .Ok(fresh) = std.hot.try_box_new_shared(move reg) else { return 0 }
+    let winner = BextHost.seam_slot_cas(BEXT_REGISTRY_SLOT, 0, fresh)
+    if winner != fresh {
+        let _ = std.hot.try_box_drop<BextRegistry>(fresh)
+    }
+    winner
+}
+
+fn bext_err_slice(err_buf: [u8], elen: i32, fallback: str) -> str {
+    if elen <= 0 { return fallback.clone() }
+    let eu = elen.to_u64()
+    let lim = if eu > err_buf.len() { err_buf.len() } else { eu }
+    if lim == 0 { return fallback.clone() }
+    std.text.from_utf8_lossy(err_buf[0..lim])
+}
+
+fn bext_sym_opt(so: u64, sym: str) -> u64 needs { Sys } {
+    let sb = std.bytes.of_str(sym)
+    let eb: [u8; 64] = [0u8; 64]
+    let el: i32 = 0
+    BextHost.dl_sym(so, sb.view_of(), mut eb, mut el)
+}
+
+fn bext_realpath(path: str) -> str needs { Sys } {
+    let pb = std.bytes.of_str(path)
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = BextHost.dl_realpath(pb.view_of(), mut out)
+    if n == 0 { return path.clone() }
+    let lim = if n > 4096 { 4096 } else { n }
+    std.text.from_utf8_lossy(out[0..lim])
+}
+
+fn bext_try_rt_prefix(so: u64, prefix: str) -> Option<(u64, u64, u64, u64)>
+    needs { Sys } {
+    if prefix.len() == 0 || prefix.len() > 96 { return .None }
+    let p_code = bext_sym_opt(so, "${prefix}_last_trap_code")
+    if p_code == 0 { return .None }
+    let p_msg = bext_sym_opt(so, "${prefix}_last_trap_msg")
+    let p_cdylib = bext_sym_opt(so, "${prefix}_cdylib_last_trap")
+    let p_enter = bext_sym_opt(so, "${prefix}_thread_enter")
+    .Some((p_code, p_cdylib, p_msg, p_enter))
+}
+
+fn bext_resolve_rt_syms(so: u64, key_path: str, man_name: str,
+    rt_prefix: str) -> (u64, u64, u64, u64) needs { Sys } {
+    if bext_try_rt_prefix(so, rt_prefix) is .Some(r) { return r }
+    if bext_try_rt_prefix(so, man_name) is .Some(r) { return r }
+    if man_name.len() > 0 && !man_name.starts_with("bext_") {
+        if bext_try_rt_prefix(so, "bext_$man_name") is .Some(r) { return r }
+    }
+    let suf = bext_suffix_str()
+    let base = key_path.clone()
+    let i = key_path.len()
+    while i > 0 {
+        i -= 1
+        if key_path.byte(i) == '/' {
+            base = "${key_path[(i + 1)..]}"
+            break
+        }
+    }
+    if base.len() > suf.len() && base.ends_with(suf) {
+        let stem = "${base[0..(base.len() - suf.len())]}"
+        if bext_try_rt_prefix(so, stem) is .Some(r) { return r }
+    }
+    if bext_try_rt_prefix(so, "blood") is .Some(r) { return r }
+    (0, 0, 0, 0)
+}
+
+fn bext_read_manifest(p_man: u64) -> Result<Vec<u8>, str> needs { Sys } {
+    let cap: u64 = 4096
+    for _ in 0..3 {
+        let v = Vec.filled<u8>(cap, 0)
+        let bb = std.bytes.Bytes.from_vec(move v)
+        let mlen = BextHost.manifest_call(p_man, mut bb.slice_mut(0, cap))
+        if mlen <= 0 { return .Err("bext_manifest() failed") }
+        let mu = mlen.to_u64()
+        if mu <= cap {
+            let full = std.bytes.Bytes.into_vec(move bb)
+            let out = Vec.with_capacity<u8>(mu)
+            for i in 0..mu { out.push(full[i]) }
+            return .Ok(out)
+        }
+        if mu > BEXT_MAX_BUF {
+            return .Err("bext manifest exceeds maximum size")
+        }
+        cap = mu
+    }
+    .Err("bext_manifest() buffer growth did not converge")
+}
+
+fn bext_open_handle(path: str) -> Result<(u64, Vec<u8>, bool), str>
+    needs { Sys } {
+    if path.len() == 0 { return .Err("empty extension path") }
+    let key_path = bext_realpath(path)
+    let box_id = bext_registry_box()
+    if box_id == 0 { return .Err("out of memory initializing bext registry") }
+
+    BextHost.seam_lock()
+    let cached: Option<(u64, Vec<u8>, bool)> = std.hot.try_with_box<BextRegistry, Option<(u64, Vec<u8>, bool)>>(box_id, { reg =>
+        for item in reg.items {
+            if !item.closed && item.path == key_path {
+                return .Some((item.id, item.manifest.clone(), item.p_call_bytes != 0))
+            }
+        }
+        .None
+    }) ?? .None
+    BextHost.seam_unlock()
+    if cached is .Some(hit) { return .Ok(hit) }
+
+    let kb = std.bytes.of_str(key_path)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: i32 = 0
+    let so = BextHost.dl_open(kb.view_of(), 0, mut err_buf, mut err_len)
+    if so == 0 {
+        return .Err(bext_err_slice(err_buf, err_len, "dlopen failed"))
+    }
+    let p_ver = bext_sym_opt(so, "bext_abi_version")
+    let p_man = bext_sym_opt(so, "bext_manifest")
+    let p_call = bext_sym_opt(so, "bext_call")
+    let p_call_bytes = bext_sym_opt(so, "bext_call_bytes")
+    if p_ver == 0 || p_man == 0 || p_call == 0 {
+        let _ = BextHost.dl_close(so)
+        return .Err("missing required bext v1 ABI symbols")
+    }
+    let abi = BextHost.ffi_call9(p_ver, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        & 0xFFFF_FFFFu64
+    if abi != BEXT_ABI_VERSION {
+        let _ = BextHost.dl_close(so)
+        return .Err("unsupported bext ABI version $abi (expected 1)")
+    }
+    let manifest = match bext_read_manifest(p_man) {
+        .Ok(m) => m,
+        .Err(e) => {
+            let _ = BextHost.dl_close(so)
+            return .Err(e)
+        }
+    }
+    let man_name = ""
+    let man_ver = ""
+    let rt_prefix = ""
+    if (try std.json.Doc.parse_bytes(manifest.view_of())) is .Ok(doc) {
+        let root = doc.root()
+        if root.get("name") is .Some(n) { man_name = n.as_str() ?? "" }
+        if root.get("version") is .Some(n) { man_ver = n.as_str() ?? "" }
+        if root.get("rt_prefix") is .Some(n) { rt_prefix = n.as_str() ?? "" }
+    }
+    let (p_code, p_cdylib, p_msg, p_enter) = bext_resolve_rt_syms(
+        so, key_path, man_name, rt_prefix)
+    if p_enter != 0 {
+        let _ = BextHost.ffi_call9(p_enter, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    BextHost.seam_lock()
+    let inserted = std.hot.try_with_box_mut<BextRegistry, (u64, Vec<u8>, bool, bool)>(box_id, { mut reg =>
+        for item in reg.items {
+            if !item.closed && item.path == key_path {
+                return (item.id, item.manifest.clone(), item.p_call_bytes != 0, false)
+            }
+        }
+        let id = reg.next_id
+        reg.next_id += 1
+        let m_copy = manifest.clone()
+        reg.items.push(BextHandle {
+            id, so, path: key_path.clone(), name: man_name.clone(),
+            version: man_ver.clone(), manifest: manifest.clone(),
+            p_call, p_call_bytes,
+            p_trap_code: p_code, p_cdylib_trap: p_cdylib, p_trap_msg: p_msg,
+            closed: false,
+        })
+        (id, m_copy, p_call_bytes != 0, true)
+    })
+    BextHost.seam_unlock()
+    let .Some((id, man_out, has_bytes, kept_new)) = inserted else {
+        let _ = BextHost.dl_close(so)
+        return .Err("bext registry unavailable")
+    }
+    if !kept_new { let _ = BextHost.dl_close(so) }
+    .Ok((id, man_out, has_bytes))
+}
+
+fn bext_lookup_call(hid: u64, is_bytes: bool)
+    -> Result<(u64, u64, u64, u64), str> needs { Sys } {
+    if hid == 0 { return .Err("null bext handle") }
+    let box_id = bext_registry_box()
+    if box_id == 0 { return .Err("bext registry unavailable") }
+    BextHost.seam_lock()
+    let found = std.hot.try_with_box<BextRegistry, Option<(u64, u64, u64, u64, bool)>>(box_id, { reg =>
+        for item in reg.items {
+            if item.id == hid {
+                let fp = if is_bytes { item.p_call_bytes } else { item.p_call }
+                return .Some((fp, item.p_trap_code, item.p_cdylib_trap,
+                    item.p_trap_msg, item.closed))
+            }
+        }
+        .None
+    }) ?? .None
+    BextHost.seam_unlock()
+    let .Some((fp, p_code, p_cdylib, p_msg, closed)) = found else {
+        return .Err("unknown bext handle")
+    }
+    if closed { return .Err("bext handle is closed") }
+    if fp == 0 {
+        return .Err(if is_bytes {
+            "extension does not export bext_call_bytes"
+        } else {
+            "extension does not export bext_call"
+        })
+    }
+    .Ok((fp, p_code, p_cdylib, p_msg))
+}
+
+fn bext_invoke_handle(w: World, mut t: Thread, hid: u64, is_bytes: bool,
+    fn_bytes: [u8], in_bytes: [u8]) -> Vec<u8> needs { Sys } fails { PyErr } {
+    let (fp, p_code, p_cdylib, p_msg) = match bext_lookup_call(hid, is_bytes) {
+        .Ok(v) => v,
+        .Err(m) => fail runtime_error(w, mut t, m),
+    }
+    let err_buf: [u8; 512] = [0u8; 512]
+    let small: [u8; 4096] = [0u8; 4096]
+    let rc = BextHost.invoke_once(fp, fn_bytes, in_bytes, mut small,
+        mut err_buf)
+    if rc == 0 {
+        let el: i32 = 0
+        if BextHost.trap_check(p_code, p_cdylib, p_msg, mut err_buf,
+            mut el) != 0 {
+            fail bext_raise_err(w, mut t, err_buf, el, 1)
+        }
+        return []
+    }
+    if rc < 0 {
+        let el = (-rc).to_i32()
+        fail bext_raise_err(w, mut t, err_buf, el, 0)
+    }
+    let need = rc.to_u64()
+    if need <= 4096 {
+        let out = Vec.with_capacity<u8>(need)
+        for i in 0..need { out.push(small[i]) }
+        return out
+    }
+    let cap = need
+    for _ in 0..4 {
+        if cap > BEXT_MAX_BUF {
+            fail runtime_error(w, mut t,
+                "bext output exceeds maximum buffer limit")
+        }
+        let v = Vec.filled<u8>(cap, 0)
+        let bb = std.bytes.Bytes.from_vec(move v)
+        let rc2 = BextHost.invoke_once(fp, fn_bytes, in_bytes,
+            mut bb.slice_mut(0, cap), mut err_buf)
+        if rc2 == 0 {
+            let el: i32 = 0
+            if BextHost.trap_check(p_code, p_cdylib, p_msg, mut err_buf,
+                mut el) != 0 {
+                fail bext_raise_err(w, mut t, err_buf, el, 1)
+            }
+            return []
+        }
+        if rc2 < 0 {
+            fail bext_raise_err(w, mut t, err_buf, (-rc2).to_i32(), 0)
+        }
+        let n2 = rc2.to_u64()
+        if n2 <= cap {
+            let full = std.bytes.Bytes.into_vec(move bb)
+            let out = Vec.with_capacity<u8>(n2)
+            for i in 0..n2 { out.push(full[i]) }
+            return out
+        }
+        cap = n2
+    }
+    fail runtime_error(w, mut t, "bext output buffer growth did not converge")
+}
 
 // @setup
 pub fn bext_mod_setup(w: World) {
@@ -92,14 +424,14 @@ pub fn bext_mod_init(w: World, mut t: Thread, d: u64) needs { Sys } {
     dict_put_text(w, mut t, d, "ABI_VERSION", imm(1))
     let suf = str_new(w, mut t, bext_suffix_str())
     dict_put_text(w, mut t, d, "SUFFIX", suf)
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, 0, "register_ctypes",
+        "_bext")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_PQ, 0, "register_pq", "_bext")
 }
 
 /// Platform suffix for native Blood extensions (`.bext.dylib` or `.bext.so`).
 pub fn bext_suffix_str() -> str needs { Sys } {
-    let buf: [u8; 32] = [0u8; 32]
-    let n = BextHost.suffix(mut buf)
-    let lim = if n > 32 { 32 } else { n }
-    std.text.from_utf8_lossy(buf[0..lim])
+    if FcntlHost.is_darwin() != 0 { ".bext.dylib" } else { ".bext.so" }
 }
 
 /// Looks for `dir/<name><bext_suffix>` on disk. Returns "" when absent.
@@ -369,7 +701,7 @@ fn bext_doc_to_py(w: World, mut t: Thread, node: std.json.DocNode,
     }
 }
 
-// ---- Error mapping & output extraction ---------------------------------
+// ---- Error mapping -----------------------------------------------------
 
 fn bext_raise_err(w: World, mut t: Thread, err_buf: [u8], elen: i32,
     is_trap: i32) -> PyErr needs { Sys } {
@@ -405,35 +737,29 @@ fn bext_raise_err(w: World, mut t: Thread, err_buf: [u8], elen: i32,
     runtime_error(w, mut t, msg)
 }
 
-fn bext_take_result_bytes(small: [u8], n: u64, big_id: u64) -> Vec<u8>
-    needs { Sys } {
-    if n == 0 {
-        if big_id != 0 { BextHost.buf_drop(big_id) }
-        return []
-    }
-    if big_id == 0 {
-        let out = Vec.with_capacity<u8>(n)
-        for i in 0..n { out.push(small[i]) }
-        return out
-    }
-    let v = Vec.filled<u8>(n, 0)
-    let bb = std.bytes.Bytes.from_vec(move v)
-    BextHost.buf_take(big_id, mut bb.slice_mut(0, n))
-    std.bytes.Bytes.into_vec(move bb)
-}
-
 // ---- T_BEXT_FUNC callable object ---------------------------------------
 
-fn bext_func_new(w: World, mut t: Thread, hid: u64, mode: u64,
+/// Allocates a native callable bound to a `bext` handle or internal pure-Blood
+/// seam (`BEXT_MODE_CTYPES`, `BEXT_MODE_PQ`).
+pub fn bext_seam_func_new(w: World, mut t: Thread, mode: u64, hid: u64,
     fn_name: str, doc: str, mod_name: str) -> Val needs { Sys } {
     let a = type_alloc(w, mut t, T_BEXT_FUNC, 0)
     st(w, a + BEXT_FN_HANDLE, hid)
     st(w, a + BEXT_FN_MODE, mode)
-    stv(w, a + BEXT_FN_NAME, str_new(w, mut t, fn_name))
+    let nv = str_new(w, mut t, fn_name)
+    stv(w, a + BEXT_FN_NAME, nv)
     let doc_v = if doc.len() > 0 { str_new(w, mut t, doc) } else { NONE }
     stv(w, a + BEXT_FN_DOC, doc_v)
-    stv(w, a + BEXT_FN_MOD, str_new(w, mut t, mod_name))
+    let mv = str_new(w, mut t, mod_name)
+    stv(w, a + BEXT_FN_MOD, mv)
     ptr(a)
+}
+
+/// Registers a native seam callable directly into module dict `d`.
+pub fn bext_put_seam_fn(w: World, mut t: Thread, d: u64, mode: u64, op: u64,
+    fn_name: str, mod_name: str) needs { Sys } {
+    let f = bext_seam_func_new(w, mut t, mode, op, fn_name, "", mod_name)
+    dict_put_text(w, mut t, d, fn_name, f)
 }
 
 // @slot T_BEXT_FUNC.tp_dealloc
@@ -499,14 +825,16 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
     let mode = ld(w, a + BEXT_FN_MODE)
     let nv = ldv(w, a + BEXT_FN_NAME)
     let fn_name = str_text(w, nv.bits)
-    no_kwargs(w, mut t, args, fn_name)?
 
+    if mode == BEXT_MODE_CTYPES {
+        return ctypes_seam_call(w, mut t, hid, fn_name, args)?
+    }
+    if mode == BEXT_MODE_PQ {
+        return pq_seam_call(w, mut t, hid, fn_name, args)?
+    }
+
+    no_kwargs(w, mut t, args, fn_name)?
     let fn_bytes = std.bytes.of_str(fn_name)
-    let small: [u8; 4096] = [0u8; 4096]
-    let big_id: u64 = 0
-    let err_buf: [u8; 512] = [0u8; 512]
-    let err_len: i32 = 0
-    let is_trap: i32 = 0
 
     if mode == BEXT_MODE_BYTES {
         check_args(w, mut t, args, fn_name, 1, 1)?
@@ -516,22 +844,9 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
         } else {
             bytes_like_vec(w, mut t, av)?
         }
-        let rc = BextHost.call_bytes(hid, fn_bytes.view_of(),
-            in_vec.view_of(), mut small, mut big_id, mut err_buf,
-            mut err_len, mut is_trap)
-        if rc < 0 {
-            if big_id != 0 { BextHost.buf_drop(big_id) }
-            fail bext_raise_err(w, mut t, err_buf, err_len, is_trap)
-        }
-        let n = rc.to_u64()
-        if n == 0 {
-            if big_id != 0 { BextHost.buf_drop(big_id) }
-            return bytes_empty(w)
-        }
-        if big_id == 0 {
-            return bytes_new(w, mut t, small[0..n])
-        }
-        let out_vec = bext_take_result_bytes(small, n, big_id)
+        let out_vec = bext_invoke_handle(w, mut t, hid, true,
+            fn_bytes.view_of(), in_vec.view_of())?
+        if out_vec.len() == 0 { return bytes_empty(w) }
         return bytes_new(w, mut t, out_vec.view_of())
     }
 
@@ -543,13 +858,8 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
     }
     jbuf.push_byte(']')
 
-    let rc = BextHost.call_json(hid, fn_bytes.view_of(), jbuf.view_of(),
-        mut small, mut big_id, mut err_buf, mut err_len, mut is_trap)
-    if rc < 0 {
-        if big_id != 0 { BextHost.buf_drop(big_id) }
-        fail bext_raise_err(w, mut t, err_buf, err_len, is_trap)
-    }
-    let res_vec = bext_take_result_bytes(small, rc.to_u64(), big_id)
+    let res_vec = bext_invoke_handle(w, mut t, hid, false,
+        fn_bytes.view_of(), jbuf.view_of())?
     let doc = try {
         std.json.Doc.parse_bytes(res_vec.view_of())?
     } catch {
@@ -568,35 +878,19 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
 pub fn bext_load_for_import(w: World, mut t: Thread, path: str,
     mod_name_override: str, register_sys_modules: bool) -> Val
     needs { Sys } fails { PyErr } {
-    let pbytes = std.bytes.of_str(path)
-    let err_buf: [u8; 512] = [0u8; 512]
-    let err_len: i32 = 0
-    let hid = BextHost.open(pbytes.view_of(), mut err_buf, mut err_len)
-    if hid == 0 {
-        let lim = if err_len <= 0 { 0u64 } else {
-            let eu = err_len.to_u64()
-            if eu > err_buf.len() { err_buf.len() } else { eu }
+    let (hid, mbb, has_bytes) = match bext_open_handle(path) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            let name_v = if mod_name_override.len() > 0 {
+                str_new(w, mut t, mod_name_override)
+            } else { NULL }
+            defer decref(w, mut t, name_v)
+            let path_v = str_new(w, mut t, path)
+            defer decref(w, mut t, path_v)
+            fail import_error(w, mut t, T_IMPORT_ERROR, msg, name_v, path_v)
         }
-        let msg = if lim > 0 {
-            std.text.from_utf8_lossy(err_buf[0..lim])
-        } else {
-            "failed to load bext extension '$path'"
-        }
-        let name_v = if mod_name_override.len() > 0 {
-            str_new(w, mut t, mod_name_override)
-        } else { NULL }
-        defer decref(w, mut t, name_v)
-        let path_v = str_new(w, mut t, path)
-        defer decref(w, mut t, path_v)
-        fail import_error(w, mut t, T_IMPORT_ERROR, msg, name_v, path_v)
     }
 
-    let mlen = BextHost.manifest_len(hid)
-    let mv = Vec.filled<u8>(mlen, 0)
-    let mbb = std.bytes.Bytes.from_vec(move mv)
-    if mlen > 0 {
-        BextHost.manifest_copy(hid, mut mbb.slice_mut(0, mlen))
-    }
     let doc = try {
         std.json.Doc.parse_bytes(mbb.view_of())?
     } catch {
@@ -623,7 +917,6 @@ pub fn bext_load_for_import(w: World, mut t: Thread, path: str,
         .Some(n) => n.as_str() ?? "",
         .None => "",
     }
-    let has_bytes = BextHost.has_bytes(hid) != 0
 
     let m = module_new_text(w, mut t, mod_name)
     errdefer decref(w, mut t, m)
@@ -663,8 +956,8 @@ pub fn bext_load_for_import(w: World, mut t: Thread, path: str,
                 } else {
                     BEXT_MODE_JSON
                 }
-                let fobj = bext_func_new(w, mut t, hid, mode, fname, fdoc,
-                    mod_name)
+                let fobj = bext_seam_func_new(w, mut t, mode, hid, fname,
+                    fdoc, mod_name)
                 dict_put_text(w, mut t, d, fname, fobj)
             }
         }
@@ -710,16 +1003,36 @@ pub fn bext_suffix_f(w: World, mut t: Thread, slf: Val) -> Val needs { Sys } {
 // @func0 _bext.loaded
 pub fn bext_loaded_f(w: World, mut t: Thread, slf: Val) -> Val
     needs { Sys } fails { PyErr } {
-    let small: [u8; 4096] = [0u8; 4096]
-    let big_id: u64 = 0
-    let n = BextHost.loaded_json(mut small, mut big_id)
-    let raw = bext_take_result_bytes(small, n, big_id)
-    let doc = try {
-        std.json.Doc.parse_bytes(raw.view_of())?
-    } catch {
-        std.json.Bad { .. } => { return list_new(w, mut t) }
+    let lst = list_new(w, mut t)
+    errdefer decref(w, mut t, lst)
+    let box_id = BextHost.seam_slot_get(BEXT_REGISTRY_SLOT)
+    if box_id == 0 { return lst }
+    BextHost.seam_lock()
+    let snap_opt: Option<Vec<(str, str, str)>> = std.hot.try_with_box<BextRegistry, Vec<(str, str, str)>>(box_id, { reg =>
+        let out: Vec<(str, str, str)> = []
+        for item in reg.items {
+            if !item.closed {
+                out.push((item.name.clone(), item.version.clone(),
+                    item.path.clone()))
+            }
+        }
+        out
+    })
+    BextHost.seam_unlock()
+    let .Some(snapshot) = snap_opt else {
+        fail runtime_error(w, mut t, "bext registry unavailable")
     }
-    bext_doc_to_py(w, mut t, doc.root(), 0)?
+    for (name, version, path) in snapshot {
+        let d = dict_new(w, mut t)
+        let nv = str_new(w, mut t, name)
+        dict_put_text(w, mut t, d.bits, "name", nv)
+        let vv = str_new(w, mut t, version)
+        dict_put_text(w, mut t, d.bits, "version", vv)
+        let pv = str_new(w, mut t, path)
+        dict_put_text(w, mut t, d.bits, "path", pv)
+        list_push(w, mut t, lst.bits, d)
+    }
+    lst
 }
 
 test "bext suffix matches host platform" {

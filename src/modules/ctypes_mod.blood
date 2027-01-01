@@ -1,0 +1,950 @@
+/// Pure-Blood `_ctypes` core seam (Phase 5 Wave 3 Lane L12).
+///
+/// Implements core primitive C types (`c_bool`, `c_int`, `c_int8/16/32/64`,
+/// `c_uint8/16/32/64`, `c_size_t`, `c_ssize_t`, `c_float`, `c_double`,
+/// `c_char_p`, `c_void_p`), buffer primitives (`sizeof`, `alignment`,
+/// `addressof`, `byref`, `create_string_buffer`, `string_at`, `memmove`,
+/// `memset`), `CDLL` (`dlopen`/`dlsym`), and integer/pointer foreign function
+/// calls up to 9 arguments via `BextHost`.
+///
+/// Unsupported ABI features (floating-point foreign args/returns,
+/// struct-by-value, variadics, `CFUNCTYPE` callbacks, >9 args) always fail
+/// loudly with `NotImplementedError` instead of corrupting registers.
+namespace bpython
+
+/// Kind tag for supported `_ctypes` scalar primitives (LP64 macOS/Linux).
+@derive(Copy, std.Eq)
+pub enum CTypeKind {
+    Bool,
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    SizeT,
+    SSizeT,
+    Float,
+    Double,
+    CharP,
+    VoidP,
+}
+
+/// Byte size of a `_ctypes` scalar primitive on 64-bit LP64 hosts.
+pub fn ctype_sizeof(kind: CTypeKind) -> u64 {
+    match kind {
+        CTypeKind.Bool | CTypeKind.Int8 | CTypeKind.UInt8 => 1,
+        CTypeKind.Int16 | CTypeKind.UInt16 => 2,
+        CTypeKind.Int32 | CTypeKind.UInt32 | CTypeKind.Float => 4,
+        CTypeKind.Int64 | CTypeKind.UInt64 | CTypeKind.SizeT
+            | CTypeKind.SSizeT | CTypeKind.Double
+            | CTypeKind.CharP | CTypeKind.VoidP => 8,
+    }
+}
+
+/// Natural alignment of a `_ctypes` scalar primitive on 64-bit LP64 hosts.
+pub fn ctype_alignment(kind: CTypeKind) -> u64 {
+    ctype_sizeof(kind)
+}
+
+/// True when `kind` passes in integer/pointer registers under ARM64 & SysV x64.
+pub fn ctype_is_int_or_ptr_abi(kind: CTypeKind) -> bool {
+    match kind {
+        CTypeKind.Float | CTypeKind.Double => false,
+        _ => true,
+    }
+}
+
+/// Resolves a single-character CPython `_ctypes._type_` code to `CTypeKind`.
+pub fn ctype_from_code(code: str) -> Option<CTypeKind> {
+    if code == "?" { return .Some(CTypeKind.Bool) }
+    if code == "b" { return .Some(CTypeKind.Int8) }
+    if code == "B" { return .Some(CTypeKind.UInt8) }
+    if code == "h" { return .Some(CTypeKind.Int16) }
+    if code == "H" { return .Some(CTypeKind.UInt16) }
+    if code == "i" { return .Some(CTypeKind.Int32) }
+    if code == "I" { return .Some(CTypeKind.UInt32) }
+    if code == "l" || code == "q" { return .Some(CTypeKind.Int64) }
+    if code == "L" || code == "Q" { return .Some(CTypeKind.UInt64) }
+    if code == "N" { return .Some(CTypeKind.SizeT) }
+    if code == "n" { return .Some(CTypeKind.SSizeT) }
+    if code == "f" { return .Some(CTypeKind.Float) }
+    if code == "d" { return .Some(CTypeKind.Double) }
+    if code == "z" { return .Some(CTypeKind.CharP) }
+    if code == "P" { return .Some(CTypeKind.VoidP) }
+    .None
+}
+
+// ---- Low-level host wrappers (dlopen / dlsym / native buffers / FFI) ---
+
+pub const CTYPES_MAX_ARGS: u64 = 9
+pub const CTYPES_MAX_CSTR_LEN: u64 = 16 * 1024 * 1024
+pub const CTYPES_MAX_ALLOC: u64 = 256 * 1024 * 1024
+
+fn ctypes_err_str(buf: [u8], elen: i32, fallback: str) -> str {
+    if elen <= 0 { return fallback.clone() }
+    let n = elen.to_u64()
+    let lim = if n > buf.len() { buf.len() } else { n }
+    if lim == 0 { return fallback.clone() }
+    std.text.from_utf8_lossy(buf[0..lim])
+}
+
+/// Opens a shared library (`path == ""` opens process symbols via `dlopen(NULL)`).
+pub fn ctypes_dlopen(path: str, flags: i32) -> Result<u64, str> needs { Sys } {
+    let pb = std.bytes.of_str(path)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: i32 = 0
+    let h = BextHost.dl_open(pb.view_of(), flags, mut err_buf, mut err_len)
+    if h == 0 {
+        return .Err(ctypes_err_str(err_buf, err_len, "dlopen failed"))
+    }
+    .Ok(h)
+}
+
+/// Resolves a C symbol address in an open library handle.
+pub fn ctypes_dlsym(handle: u64, name: str) -> Result<u64, str> needs { Sys } {
+    let nb = std.bytes.of_str(name)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: i32 = 0
+    let sym = BextHost.dl_sym(handle, nb.view_of(), mut err_buf, mut err_len)
+    if sym == 0 {
+        return .Err(ctypes_err_str(err_buf, err_len,
+            "symbol '$name' not found"))
+    }
+    .Ok(sym)
+}
+
+/// Closes a previously opened dynamic library handle.
+pub fn ctypes_dlclose(handle: u64) -> i32 needs { Sys } {
+    BextHost.dl_close(handle)
+}
+
+/// Allocates a zero-initialized native buffer of `size` bytes.
+pub fn ctypes_buf_alloc(size: u64) -> u64 needs { Sys } {
+    BextHost.mem_alloc(size)
+}
+
+/// Frees a native buffer allocated by `ctypes_buf_alloc`.
+pub fn ctypes_buf_free(addr: u64) needs { Sys } {
+    BextHost.mem_free(addr)
+}
+
+/// Copies `len` bytes out of native memory at `addr`.
+pub fn ctypes_buf_read(addr: u64, len: u64) -> Vec<u8> needs { Sys } {
+    if addr == 0 || len == 0 { return [] }
+    let v = Vec.filled<u8>(len, 0)
+    let bb = std.bytes.Bytes.from_vec(move v)
+    BextHost.mem_read(addr, mut bb.slice_mut(0, len))
+    std.bytes.Bytes.into_vec(move bb)
+}
+
+/// Writes `data` bytes into native memory at `addr`.
+pub fn ctypes_buf_write(addr: u64, data: [u8]) needs { Sys } {
+    if addr == 0 || data.len() == 0 { return }
+    BextHost.mem_write(addr, data)
+}
+
+/// Reads a NUL-terminated C string from `addr`, bounded by `max_len`.
+pub fn ctypes_buf_read_cstr(addr: u64, max_len: u64) -> Vec<u8> needs { Sys } {
+    if addr == 0 || max_len == 0 { return [] }
+    let n = BextHost.mem_cstr_len(addr, max_len)
+    ctypes_buf_read(addr, n)
+}
+
+/// Invokes a C function with 0..=9 integer/pointer arguments and returns its
+/// raw 64-bit integer/pointer register value.
+pub fn ctypes_call_int_ptr(fn_addr: u64, args: [u64]) -> Result<u64, str>
+    needs { Sys } {
+    if fn_addr == 0 {
+        return .Err("cannot call null function pointer")
+    }
+    if args.len() > CTYPES_MAX_ARGS {
+        return .Err("ctypes integer/pointer seam supports at most 9 arguments (got ${args.len()})")
+    }
+    let a0 = if args.len() > 0 { args[0] } else { 0u64 }
+    let a1 = if args.len() > 1 { args[1] } else { 0u64 }
+    let a2 = if args.len() > 2 { args[2] } else { 0u64 }
+    let a3 = if args.len() > 3 { args[3] } else { 0u64 }
+    let a4 = if args.len() > 4 { args[4] } else { 0u64 }
+    let a5 = if args.len() > 5 { args[5] } else { 0u64 }
+    let a6 = if args.len() > 6 { args[6] } else { 0u64 }
+    let a7 = if args.len() > 7 { args[7] } else { 0u64 }
+    let a8 = if args.len() > 8 { args[8] } else { 0u64 }
+    .Ok(BextHost.ffi_call9(fn_addr, args.len().to_u32(),
+        a0, a1, a2, a3, a4, a5, a6, a7, a8))
+}
+
+// ---- Little-endian scalar packing/unpacking ----------------------------
+
+fn ct_put_le(bits: u64, n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(((bits >> (i * 8)) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+fn ct_get_le(bs: [u8], n: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..n {
+        acc |= bs[i].to_u64() << (i * 8)
+    }
+    acc
+}
+
+fn ct_sign_extend_i8(raw: u64) -> i64 {
+    let b = raw & 0xFFu64
+    if (b & 0x80u64) != 0 { (b | 0xFFFF_FFFF_FFFF_FF00u64).to_i64() }
+    else { b.to_i64() }
+}
+
+fn ct_sign_extend_i16(raw: u64) -> i64 {
+    let h = raw & 0xFFFFu64
+    if (h & 0x8000u64) != 0 { (h | 0xFFFF_FFFF_FFFF_0000u64).to_i64() }
+    else { h.to_i64() }
+}
+
+fn ct_sign_extend_i32(raw: u64) -> i64 {
+    let w = raw & 0xFFFF_FFFFu64
+    if (w & 0x8000_0000u64) != 0 { (w | 0xFFFF_FFFF_0000_0000u64).to_i64() }
+    else { w.to_i64() }
+}
+
+fn ct_py_to_f64(w: World, mut t: Thread, v: Val) -> f64
+    needs { Sys } fails { PyErr } {
+    if has_flag(w, v, TPF_FLOAT) { return float_val(w, v) }
+    if is_int(w, v) {
+        let (iv, fits) = int_as_i64(w, v)
+        if fits { return iv.to_f64() }
+    }
+    let fv = slot_float(w, mut t, v)?
+    defer decref(w, mut t, fv)
+    float_val(w, fv)
+}
+
+fn ct_py_to_u64(w: World, mut t: Thread, v: Val, what: str) -> u64
+    needs { Sys } fails { PyErr } {
+    if v.bits == NONE.bits { return 0 }
+    if v.bits == TRUE.bits { return 1 }
+    if v.bits == FALSE.bits { return 0 }
+    if is_int(w, v) { return int_as_u64_mask(w, v) }
+    fail type_error(w, mut t, "$what must be an int, not ${tname(w, v)}")
+}
+
+fn ct_pack_scalar_py(w: World, mut t: Thread, kind: CTypeKind, v: Val)
+    -> Vec<u8> needs { Sys } fails { PyErr } {
+    match kind {
+        CTypeKind.Bool => {
+            let truth = slot_nb_bool(w, mut t, v)?
+            [if truth { 1u8 } else { 0u8 }]
+        }
+        CTypeKind.Int8 | CTypeKind.UInt8 => {
+            ct_put_le(ct_py_to_u64(w, mut t, v, "c_int8/c_uint8 value")?, 1)
+        }
+        CTypeKind.Int16 | CTypeKind.UInt16 => {
+            ct_put_le(ct_py_to_u64(w, mut t, v, "c_int16/c_uint16 value")?, 2)
+        }
+        CTypeKind.Int32 | CTypeKind.UInt32 => {
+            ct_put_le(ct_py_to_u64(w, mut t, v, "c_int32/c_uint32 value")?, 4)
+        }
+        CTypeKind.Int64 | CTypeKind.UInt64 | CTypeKind.SizeT
+            | CTypeKind.SSizeT | CTypeKind.VoidP | CTypeKind.CharP => {
+            ct_put_le(ct_py_to_u64(w, mut t, v, "64-bit ctypes value")?, 8)
+        }
+        CTypeKind.Float => {
+            let f = ct_py_to_f64(w, mut t, v)?.to_f32()
+            ct_put_le(f.to_bits().to_u64(), 4)
+        }
+        CTypeKind.Double => {
+            let d = ct_py_to_f64(w, mut t, v)?
+            ct_put_le(d.to_bits(), 8)
+        }
+    }
+}
+
+fn ct_unpack_scalar_py(w: World, mut t: Thread, kind: CTypeKind, raw: [u8])
+    -> Val needs { Sys } fails { PyErr } {
+    let sz = ctype_sizeof(kind)
+    if raw.len() < sz {
+        fail value_error(w, mut t,
+            "buffer too small for ctypes scalar (need $sz, got ${raw.len()})")
+    }
+    let bits = ct_get_le(raw, sz)
+    match kind {
+        CTypeKind.Bool => bool_val((bits & 0xFFu64) != 0),
+        CTypeKind.Int8 => int_from_i64(w, mut t, ct_sign_extend_i8(bits)),
+        CTypeKind.UInt8 => int_from_u64(w, mut t, bits & 0xFFu64),
+        CTypeKind.Int16 => int_from_i64(w, mut t, ct_sign_extend_i16(bits)),
+        CTypeKind.UInt16 => int_from_u64(w, mut t, bits & 0xFFFFu64),
+        CTypeKind.Int32 => int_from_i64(w, mut t, ct_sign_extend_i32(bits)),
+        CTypeKind.UInt32 => int_from_u64(w, mut t, bits & 0xFFFF_FFFFu64),
+        CTypeKind.Int64 | CTypeKind.SSizeT =>
+            int_from_i64(w, mut t, bits.to_i64()),
+        CTypeKind.UInt64 | CTypeKind.SizeT => int_from_u64(w, mut t, bits),
+        CTypeKind.VoidP => {
+            if bits == 0 { NONE } else { int_from_u64(w, mut t, bits) }
+        }
+        CTypeKind.CharP => {
+            if bits == 0 { return NONE }
+            let bs = ctypes_buf_read_cstr(bits, CTYPES_MAX_CSTR_LEN)
+            bytes_new(w, mut t, bs.view_of())
+        }
+        CTypeKind.Float => {
+            let fv = std.f32.from_bits((bits & 0xFFFF_FFFFu64).to_u32()).to_f64()
+            float_new(w, mut t, fv)
+        }
+        CTypeKind.Double => float_new(w, mut t, std.f64.from_bits(bits)),
+    }
+}
+
+fn ct_decode_ret_py(w: World, mut t: Thread, kind: CTypeKind, raw: u64) -> Val
+    needs { Sys } fails { PyErr } {
+    if !ctype_is_int_or_ptr_abi(kind) {
+        fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+            "ctypes floating-point return types are not supported by the integer/pointer seam")
+    }
+    let bs = ct_put_le(raw, ctype_sizeof(kind))
+    ct_unpack_scalar_py(w, mut t, kind, bs.view_of())?
+}
+
+// ---- T_BEXT_FUNC seam dispatcher (BEXT_MODE_CTYPES) --------------------
+
+const CT_OP_REGISTER: u64 = 0
+const CT_OP_DLOPEN: u64 = 1
+const CT_OP_DLSYM: u64 = 2
+const CT_OP_DLCLOSE: u64 = 3
+const CT_OP_ALLOC: u64 = 4
+const CT_OP_FREE: u64 = 5
+const CT_OP_READ: u64 = 6
+const CT_OP_WRITE: u64 = 7
+const CT_OP_READ_CSTR: u64 = 8
+const CT_OP_CALL_INT_PTR: u64 = 9
+const CT_OP_PACK_SCALAR: u64 = 10
+const CT_OP_UNPACK_SCALAR: u64 = 11
+const CT_OP_DECODE_RET: u64 = 12
+const CT_OP_TYPE_LAYOUT: u64 = 13
+
+fn ct_require_kind(w: World, mut t: Thread, v: Val) -> CTypeKind
+    needs { Sys } fails { PyErr } {
+    if !is_str(w, v) {
+        fail type_error(w, mut t, "ctypes type code must be str")
+    }
+    let code = str_text(w, v.bits)
+    let .Some(kind) = ctype_from_code(code) else {
+        fail value_error(w, mut t, "unsupported ctypes type code '$code'")
+    }
+    kind
+}
+
+/// Dispatches native `_ctypes` operations registered on `T_BEXT_FUNC`.
+pub fn ctypes_seam_call(w: World, mut t: Thread, op: u64, fn_name: str,
+    args: Args) -> Val needs { Sys } fails { PyErr } {
+    no_kwargs(w, mut t, args, fn_name)?
+    match op {
+        CT_OP_REGISTER => {
+            check_args(w, mut t, args, fn_name, 0, 0)?
+            register_ctypes_mod(w, mut t)?
+        }
+        CT_OP_TYPE_LAYOUT => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let kind = ct_require_kind(w, mut t, arg(w, args, 0))?
+            tuple_from_owned(w, mut t, [
+                imm(ctype_sizeof(kind).to_i64()),
+                imm(ctype_alignment(kind).to_i64()),
+            ])
+        }
+        CT_OP_DLOPEN => {
+            check_args(w, mut t, args, fn_name, 1, 2)?
+            let pv = arg(w, args, 0)
+            let path = if pv.bits == NONE.bits {
+                ""
+            } else if is_str(w, pv) {
+                str_text(w, pv.bits)
+            } else {
+                fail type_error(w, mut t,
+                    "CDLL name must be str or None, not ${tname(w, pv)}")
+            }
+            let mode = if args.n == 2 {
+                mod_as_i32(w, mut t, arg(w, args, 1))?
+            } else { 0i32 }
+            match ctypes_dlopen(path, mode) {
+                .Ok(h) => int_from_u64(w, mut t, h),
+                .Err(msg) => fail raise_msg(w, mut t, T_OS_ERROR, msg),
+            }
+        }
+        CT_OP_DLSYM => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let h = ct_py_to_u64(w, mut t, arg(w, args, 0), "library handle")?
+            let nv = arg(w, args, 1)
+            if !is_str(w, nv) {
+                fail type_error(w, mut t, "symbol name must be str")
+            }
+            let name = str_text(w, nv.bits)
+            match ctypes_dlsym(h, name) {
+                .Ok(addr) => int_from_u64(w, mut t, addr),
+                .Err(msg) => fail raise_msg(w, mut t, T_ATTRIBUTE_ERROR, msg),
+            }
+        }
+        CT_OP_DLCLOSE => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let h = ct_py_to_u64(w, mut t, arg(w, args, 0), "library handle")?
+            imm(ctypes_dlclose(h).to_i64())
+        }
+        CT_OP_ALLOC => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let n = mod_as_ssize(w, mut t, arg(w, args, 0))?
+            if n < 0 || n.to_u64() > CTYPES_MAX_ALLOC {
+                fail value_error(w, mut t, "invalid ctypes buffer size $n")
+            }
+            let addr = ctypes_buf_alloc(n.to_u64())
+            if addr == 0 {
+                fail raise_msg(w, mut t, T_MEMORY_ERROR,
+                    "failed to allocate ctypes buffer")
+            }
+            int_from_u64(w, mut t, addr)
+        }
+        CT_OP_FREE => {
+            check_args(w, mut t, args, fn_name, 1, 1)?
+            let addr = ct_py_to_u64(w, mut t, arg(w, args, 0), "address")?
+            ctypes_buf_free(addr)
+            NONE
+        }
+        CT_OP_READ => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let addr = ct_py_to_u64(w, mut t, arg(w, args, 0), "address")?
+            let n = mod_as_ssize(w, mut t, arg(w, args, 1))?
+            if n < 0 || n.to_u64() > CTYPES_MAX_ALLOC {
+                fail value_error(w, mut t, "invalid read length $n")
+            }
+            let bs = ctypes_buf_read(addr, n.to_u64())
+            bytes_new(w, mut t, bs.view_of())
+        }
+        CT_OP_WRITE => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let addr = ct_py_to_u64(w, mut t, arg(w, args, 0), "address")?
+            let raw = bytes_like_vec(w, mut t, arg(w, args, 1))?
+            ctypes_buf_write(addr, raw.view_of())
+            NONE
+        }
+        CT_OP_READ_CSTR => {
+            check_args(w, mut t, args, fn_name, 1, 2)?
+            let addr = ct_py_to_u64(w, mut t, arg(w, args, 0), "address")?
+            let lim = if args.n == 2 {
+                let s = mod_as_ssize(w, mut t, arg(w, args, 1))?
+                if s < 0 { CTYPES_MAX_CSTR_LEN } else { s.to_u64() }
+            } else { CTYPES_MAX_CSTR_LEN }
+            if addr == 0 { return NONE }
+            let bs = ctypes_buf_read_cstr(addr, lim)
+            bytes_new(w, mut t, bs.view_of())
+        }
+        CT_OP_CALL_INT_PTR => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let fn_addr = ct_py_to_u64(w, mut t, arg(w, args, 0),
+                "function address")?
+            let seq = arg(w, args, 1)
+            let is_lst = has_flag(w, seq, TPF_LIST)
+            let is_tup = has_flag(w, seq, TPF_TUPLE)
+            if !is_lst && !is_tup {
+                fail type_error(w, mut t,
+                    "_call_int_ptr arguments must be list or tuple")
+            }
+            let n = if is_lst { list_len(w, seq.bits) }
+                else { tuple_len(w, seq.bits) }
+            if n > CTYPES_MAX_ARGS {
+                fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+                    "ctypes integer/pointer seam supports at most 9 arguments (got $n)")
+            }
+            let vals: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                let item = if is_lst { list_get(w, seq.bits, i) }
+                    else { tuple_get(w, seq.bits, i) }
+                vals.push(ct_py_to_u64(w, mut t, item, "FFI argument")?)
+            }
+            match ctypes_call_int_ptr(fn_addr, vals.view_of()) {
+                .Ok(r) => int_from_u64(w, mut t, r),
+                .Err(msg) => fail raise_msg(w, mut t, T_NOT_IMPLEMENTED_ERROR,
+                    msg),
+            }
+        }
+        CT_OP_PACK_SCALAR => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let kind = ct_require_kind(w, mut t, arg(w, args, 0))?
+            let bs = ct_pack_scalar_py(w, mut t, kind, arg(w, args, 1))?
+            bytes_new(w, mut t, bs.view_of())
+        }
+        CT_OP_UNPACK_SCALAR => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let kind = ct_require_kind(w, mut t, arg(w, args, 0))?
+            let raw = bytes_like_vec(w, mut t, arg(w, args, 1))?
+            ct_unpack_scalar_py(w, mut t, kind, raw.view_of())?
+        }
+        CT_OP_DECODE_RET => {
+            check_args(w, mut t, args, fn_name, 2, 2)?
+            let kind = ct_require_kind(w, mut t, arg(w, args, 0))?
+            let raw = ct_py_to_u64(w, mut t, arg(w, args, 1), "raw return")?
+            ct_decode_ret_py(w, mut t, kind, raw)?
+        }
+        _ => fail runtime_error(w, mut t, "unknown _ctypes seam op $op"),
+    }
+}
+
+// ---- Python module registration (`register_ctypes_mod`) ----------------
+
+fn ctypes_py_surface() -> str {
+    r#"
+RTLD_LOCAL = 0
+RTLD_GLOBAL = 1
+
+class ArgumentError(Exception):
+    pass
+
+class _CData:
+    _size_ = 0
+    _align_ = 1
+    _addr = 0
+    _owned = False
+
+    def __del__(self):
+        addr = getattr(self, "_addr", 0)
+        if addr and getattr(self, "_owned", False):
+            self._addr = 0
+            self._owned = False
+            _ct_free(addr)
+
+class _CArgObject:
+    def __init__(self, obj, offset=0):
+        self._obj = obj
+        self._offset = int(offset)
+        self._addr = addressof(obj) + self._offset
+
+    def __repr__(self):
+        return f"<cparam 'P' ({hex(self._addr)})>"
+
+class _SimpleCData(_CData):
+    _type_ = "i"
+    _size_ = 4
+    _align_ = 4
+    _int_ptr_abi_ = True
+
+    def __init__(self, value=0):
+        self._addr = _ct_alloc(self._size_)
+        self._owned = True
+        self._backing = 0
+        self.value = value
+
+    def __del__(self):
+        back = getattr(self, "_backing", 0)
+        if back:
+            self._backing = 0
+            _ct_free(back)
+        super().__del__()
+
+    @property
+    def value(self):
+        raw = _ct_read(self._addr, self._size_)
+        return _ct_unpack(self._type_, raw)
+
+    @value.setter
+    def value(self, val):
+        raw = _ct_pack(self._type_, val)
+        _ct_write(self._addr, raw)
+
+    def _as_ffi_u64(self):
+        if not self._int_ptr_abi_:
+            raise NotImplementedError(
+                f"ctypes {type(self).__name__} floating-point ABI arguments are not supported"
+            )
+        val = self.value
+        if val is None:
+            return 0
+        if isinstance(val, bool):
+            return 1 if val else 0
+        return int(val) & 0xFFFFFFFFFFFFFFFF
+
+    def __repr__(self):
+        return f"{type(self).__name__}({self.value!r})"
+
+class c_bool(_SimpleCData):
+    _type_ = "?"
+    _size_ = 1
+    _align_ = 1
+
+class c_int8(_SimpleCData):
+    _type_ = "b"
+    _size_ = 1
+    _align_ = 1
+
+class c_uint8(_SimpleCData):
+    _type_ = "B"
+    _size_ = 1
+    _align_ = 1
+
+c_byte = c_int8
+c_ubyte = c_uint8
+
+class c_int16(_SimpleCData):
+    _type_ = "h"
+    _size_ = 2
+    _align_ = 2
+
+class c_uint16(_SimpleCData):
+    _type_ = "H"
+    _size_ = 2
+    _align_ = 2
+
+c_short = c_int16
+c_ushort = c_uint16
+
+class c_int32(_SimpleCData):
+    _type_ = "i"
+    _size_ = 4
+    _align_ = 4
+
+class c_uint32(_SimpleCData):
+    _type_ = "I"
+    _size_ = 4
+    _align_ = 4
+
+c_int = c_int32
+c_uint = c_uint32
+
+class c_int64(_SimpleCData):
+    _type_ = "q"
+    _size_ = 8
+    _align_ = 8
+
+class c_uint64(_SimpleCData):
+    _type_ = "Q"
+    _size_ = 8
+    _align_ = 8
+
+c_long = c_int64
+c_ulong = c_uint64
+c_longlong = c_int64
+c_ulonglong = c_uint64
+
+class c_size_t(_SimpleCData):
+    _type_ = "N"
+    _size_ = 8
+    _align_ = 8
+
+class c_ssize_t(_SimpleCData):
+    _type_ = "n"
+    _size_ = 8
+    _align_ = 8
+
+class c_float(_SimpleCData):
+    _type_ = "f"
+    _size_ = 4
+    _align_ = 4
+    _int_ptr_abi_ = False
+
+class c_double(_SimpleCData):
+    _type_ = "d"
+    _size_ = 8
+    _align_ = 8
+    _int_ptr_abi_ = False
+
+class c_void_p(_SimpleCData):
+    _type_ = "P"
+    _size_ = 8
+    _align_ = 8
+
+    def __init__(self, value=None):
+        super().__init__(0 if value is None else value)
+
+class c_char_p(_SimpleCData):
+    _type_ = "z"
+    _size_ = 8
+    _align_ = 8
+
+    def __init__(self, value=None):
+        self._addr = _ct_alloc(8)
+        self._owned = True
+        self._backing = 0
+        self.value = value
+
+    @property
+    def value(self):
+        ptr = _ct_unpack("Q", _ct_read(self._addr, 8))
+        if ptr == 0:
+            return None
+        return _ct_read_cstr(ptr)
+
+    @value.setter
+    def value(self, val):
+        if self._backing:
+            _ct_free(self._backing)
+            self._backing = 0
+        if val is None:
+            _ct_write(self._addr, _ct_pack("Q", 0))
+        elif isinstance(val, int):
+            _ct_write(self._addr, _ct_pack("Q", val))
+        elif isinstance(val, (bytes, bytearray)):
+            data = bytes(val) + b"\x00"
+            buf = _ct_alloc(len(data))
+            _ct_write(buf, data)
+            self._backing = buf
+            _ct_write(self._addr, _ct_pack("Q", buf))
+        else:
+            raise TypeError(f"c_char_p expects bytes, int, or None, not {type(val).__name__}")
+
+    def _as_ffi_u64(self):
+        return _ct_unpack("Q", _ct_read(self._addr, 8))
+
+class _CharBuffer(_CData):
+    _align_ = 1
+    _int_ptr_abi_ = True
+
+    def __init__(self, size, init_bytes=b""):
+        if size < 0:
+            raise ValueError("buffer size must be non-negative")
+        self._size_ = size
+        self._addr = _ct_alloc(size if size > 0 else 1)
+        self._owned = True
+        if init_bytes:
+            _ct_write(self._addr, init_bytes[:size])
+
+    @property
+    def raw(self):
+        return _ct_read(self._addr, self._size_)
+
+    @raw.setter
+    def raw(self, data):
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("raw expects bytes-like object")
+        b = bytes(data)
+        if len(b) > self._size_:
+            raise ValueError("byte string too long")
+        _ct_write(self._addr, b)
+
+    @property
+    def value(self):
+        raw = self.raw
+        nul = raw.find(b"\x00")
+        return raw if nul < 0 else raw[:nul]
+
+    @value.setter
+    def value(self, data):
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("value expects bytes")
+        b = bytes(data)
+        if len(b) > self._size_:
+            raise ValueError("byte string too long")
+        padded = b + (b"\x00" * (self._size_ - len(b)))
+        _ct_write(self._addr, padded)
+
+    def __len__(self):
+        return self._size_
+
+    def _as_ffi_u64(self):
+        return self._addr
+
+class Structure(_CData):
+    _fields_ = ()
+    _byval_unsupported_ = True
+
+class Union(_CData):
+    _fields_ = ()
+    _byval_unsupported_ = True
+
+class Array(_CData):
+    pass
+
+def CFUNCTYPE(restype, *argtypes, **kw):
+    raise NotImplementedError(
+        "ctypes CFUNCTYPE callbacks are not supported in the pure-Blood _ctypes seam"
+    )
+
+def sizeof(obj_or_type):
+    if isinstance(obj_or_type, _CData):
+        return obj_or_type._size_
+    if isinstance(obj_or_type, type) and issubclass(obj_or_type, _CData):
+        return obj_or_type._size_
+    raise TypeError(f"this type has no size: {obj_or_type!r}")
+
+def alignment(obj_or_type):
+    if isinstance(obj_or_type, _CData):
+        return obj_or_type._align_
+    if isinstance(obj_or_type, type) and issubclass(obj_or_type, _CData):
+        return obj_or_type._align_
+    raise TypeError(f"this type has no alignment: {obj_or_type!r}")
+
+def addressof(obj):
+    if not isinstance(obj, _CData) or not obj._addr:
+        raise TypeError("invalid type for addressof()")
+    return obj._addr
+
+def byref(obj, offset=0):
+    if not isinstance(obj, _CData):
+        raise TypeError("byref() argument must be a ctypes instance")
+    return _CArgObject(obj, offset)
+
+def create_string_buffer(init, size=None):
+    if isinstance(init, int):
+        if size is not None:
+            raise TypeError("cannot specify size with integer init")
+        return _CharBuffer(init)
+    if isinstance(init, (bytes, bytearray)):
+        b = bytes(init)
+        n = len(b) + 1 if size is None else int(size)
+        if n < len(b):
+            raise ValueError(f"minimum size is {len(b)}")
+        return _CharBuffer(n, b)
+    raise TypeError(f"create_string_buffer expects bytes or int, not {type(init).__name__}")
+
+def string_at(addr, size=-1):
+    p = addr._addr if isinstance(addr, (_CData, _CArgObject)) else int(addr)
+    if p == 0:
+        raise ValueError("NULL pointer access in string_at")
+    if size < 0:
+        return _ct_read_cstr(p)
+    return _ct_read(p, size)
+
+def memmove(dst, src, count):
+    d = dst._addr if isinstance(dst, (_CData, _CArgObject)) else int(dst)
+    s = src._addr if isinstance(src, (_CData, _CArgObject)) else int(src)
+    data = _ct_read(s, int(count))
+    _ct_write(d, data)
+    return d
+
+def memset(dst, val, count):
+    d = dst._addr if isinstance(dst, (_CData, _CArgObject)) else int(dst)
+    n = int(count)
+    _ct_write(d, bytes([int(val) & 0xFF]) * n)
+    return d
+
+def _check_abi_type(tp, role):
+    if tp is None:
+        return
+    if isinstance(tp, type):
+        if issubclass(tp, (Structure, Union)):
+            raise NotImplementedError(
+                f"ctypes struct/union by value in {role} is not supported"
+            )
+        if issubclass(tp, _SimpleCData) and not tp._int_ptr_abi_:
+            raise NotImplementedError(
+                f"ctypes floating-point type {tp.__name__} in {role} is not supported"
+            )
+        return
+    raise NotImplementedError(f"unsupported ctypes {role} specification: {tp!r}")
+
+def _marshal_arg(val, expected, temps):
+    if expected is not None:
+        _check_abi_type(expected, "argtypes")
+    if isinstance(val, (Structure, Union)):
+        raise NotImplementedError("ctypes struct/union by value is not supported")
+    if isinstance(val, float):
+        raise NotImplementedError("ctypes floating-point ABI arguments are not supported")
+    if isinstance(val, _CArgObject):
+        return val._addr
+    if isinstance(val, _CData):
+        return val._as_ffi_u64()
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, int):
+        return val & 0xFFFFFFFFFFFFFFFF
+    if isinstance(val, (bytes, bytearray)):
+        data = bytes(val) + b"\x00"
+        buf = _ct_alloc(len(data))
+        _ct_write(buf, data)
+        temps.append(buf)
+        return buf
+    raise ArgumentError(f"cannot marshal argument of type {type(val).__name__}")
+
+class _FuncPtr:
+    def __init__(self, name, addr, lib):
+        self.__name__ = name
+        self._addr = addr
+        self._lib = lib
+        self.argtypes = None
+        self.restype = c_int
+
+    def __call__(self, *args):
+        _check_abi_type(self.restype, "restype")
+        if len(args) > 9:
+            raise NotImplementedError(
+                f"ctypes integer/pointer seam supports at most 9 arguments (got {len(args)})"
+            )
+        expected = self.argtypes
+        if expected is not None:
+            if len(args) != len(expected):
+                raise TypeError(
+                    f"{self.__name__}() takes {len(expected)} arguments ({len(args)} given)"
+                )
+        temps = []
+        try:
+            u64_args = []
+            for idx, a in enumerate(args):
+                exp = expected[idx] if expected is not None else None
+                u64_args.append(_marshal_arg(a, exp, temps))
+            raw = _ct_call(self._addr, u64_args)
+        finally:
+            for buf in temps:
+                _ct_free(buf)
+        if self.restype is None:
+            return None
+        if isinstance(self.restype, type) and issubclass(self.restype, _SimpleCData):
+            return _ct_decode_ret(self.restype._type_, raw)
+        raise NotImplementedError(f"unsupported restype: {self.restype!r}")
+
+class CDLL:
+    def __init__(self, name, mode=RTLD_LOCAL):
+        self._name = name
+        self._handle = _ct_dlopen(name, int(mode))
+        self._cache = {}
+
+    def __getitem__(self, name):
+        if name in self._cache:
+            return self._cache[name]
+        addr = _ct_dlsym(self._handle, name)
+        fn = _FuncPtr(name, addr, self)
+        self._cache[name] = fn
+        return fn
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return self[name]
+"#
+}
+
+/// Builds and registers the pure-Blood `_ctypes` module in `sys.modules`.
+pub fn register_ctypes_mod(w: World, mut t: Thread) -> Val
+    needs { Sys } fails { PyErr } {
+    let m = module_new_text(w, mut t, "_ctypes")
+    errdefer decref(w, mut t, m)
+    let d = module_dict(w, mut t, m.bits)
+
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_DLOPEN, "_ct_dlopen", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_DLSYM, "_ct_dlsym", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_DLCLOSE, "_ct_dlclose", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_ALLOC, "_ct_alloc", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_FREE, "_ct_free", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_READ, "_ct_read", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_WRITE, "_ct_write", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_READ_CSTR, "_ct_read_cstr", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_CALL_INT_PTR, "_ct_call", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_PACK_SCALAR, "_ct_pack", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_UNPACK_SCALAR, "_ct_unpack", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_DECODE_RET, "_ct_decode_ret", "_ctypes")
+    bext_put_seam_fn(w, mut t, d, BEXT_MODE_CTYPES, CT_OP_TYPE_LAYOUT, "_ct_type_layout", "_ctypes")
+
+    let co = compile_str(w, mut t, ctypes_py_surface(), "<_ctypes>",
+        PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let r = eval_code(w, mut t, co, ptr(d), ptr(d))?
+    decref(w, mut t, r)
+
+    let mods = ld(w, G_SYS_MODULES)
+    if mods != 0 {
+        let key = str_new(w, mut t, "_ctypes")
+        dict_set_str(w, mut t, mods, key, m)
+        decref(w, mut t, key)
+    }
+    m
+}

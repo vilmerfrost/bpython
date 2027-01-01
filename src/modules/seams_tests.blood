@@ -1,0 +1,1039 @@
+/// Comprehensive unit, live loopback TCP wire-v3, Python E2E, and property
+/// fuzz tests for Phase 5 Wave 3 Lane L12 (`_ctypes` + `psycopg.pq`).
+namespace bpython
+
+// ---- Test helper: run Python code with registered L12 seams ------------
+
+priv fn seams_eval_py(src: str, reg_ctypes: bool, reg_pq: bool) -> str
+    needs { Sys } fails { PyErr } {
+    let w = test_world()
+    let t = test_thread(w)
+    defer Thread.release(move t)
+    builtins_init(w, mut t)
+    if reg_ctypes {
+        let cm = register_ctypes_mod(w, mut t)?
+        decref(w, mut t, cm)
+    }
+    if reg_pq {
+        let pm = register_pq_mod(w, mut t)?
+        decref(w, mut t, pm)
+    }
+    let co = compile_str(w, mut t, src, "<seams-test>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    defer decref(w, mut t, g)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    let k = str_new(w, mut t, "OUT")
+    defer decref(w, mut t, k)
+    let v = dict_get(w, mut t, g.bits, k)?
+    if v.bits == 0 { return "<missing>" }
+    let s = obj_repr(w, mut t, v)?
+    defer decref(w, mut t, s)
+    str_text(w, s.bits)
+}
+
+// ---- Loopback TCP PostgreSQL Wire-v3 Mock Server -----------------------
+
+priv linear struct MockPgServerArg {
+    listener: std.os.Fd
+    auth_mode: u32
+    expected_user: str
+    expected_pw: str
+    max_conns: u64
+}
+
+priv fn mock_send_tagged(fd: std.os.Fd, tag: u8, body: [u8]) -> bool
+    needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(5 + body.len())
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4).to_u32())
+    out.push_bytes(body)
+    (try std.sys.Net.send(fd, out.view_of())).is_ok()
+}
+
+priv fn mock_recv_exact(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64)
+    -> Option<Vec<u8>> needs { std.sys.Net } {
+    while rx.len() < n {
+        let got = std.sys.Net.recv(fd, mut rx) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 { return .None }
+    }
+    let slice = rx.view_of()[0..n]
+    let out = Vec.with_capacity<u8>(n)
+    for b in slice { out.push(b) }
+    rx.consume(n)
+    .Some(out)
+}
+
+priv fn mock_send_error(fd: std.os.Fd, sqlstate: str, msg: str,
+    detail: str, constraint: str, table: str, col: str) -> bool
+    needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('S')
+    b.push_str("ERROR")
+    b.push_byte(0u8)
+    b.push_byte('V')
+    b.push_str("ERROR")
+    b.push_byte(0u8)
+    b.push_byte('C')
+    b.push_str(sqlstate)
+    b.push_byte(0u8)
+    b.push_byte('M')
+    b.push_str(msg)
+    b.push_byte(0u8)
+    if detail.len() > 0 {
+        b.push_byte('D')
+        b.push_str(detail)
+        b.push_byte(0u8)
+    }
+    if constraint.len() > 0 {
+        b.push_byte('n')
+        b.push_str(constraint)
+        b.push_byte(0u8)
+    }
+    if table.len() > 0 {
+        b.push_byte('t')
+        b.push_str(table)
+        b.push_byte(0u8)
+    }
+    if col.len() > 0 {
+        b.push_byte('c')
+        b.push_str(col)
+        b.push_byte(0u8)
+    }
+    b.push_byte(0u8)
+    mock_send_tagged(fd, 'E', b.view_of())
+}
+
+priv fn mock_send_row_desc(fd: std.os.Fd, cols: [(str, u32)]) -> bool
+    needs { std.sys.Net } {
+    let tb = std.bytes.Bytes.new()
+    tb.push_u16_be(cols.len().to_u16())
+    for (cname, oid) in cols {
+        tb.push_str(cname)
+        tb.push_byte(0u8)
+        tb.push_u32_be(16384u32)
+        tb.push_u16_be(1u16)
+        tb.push_u32_be(oid)
+        tb.push_u16_be(0xFFFFu16)
+        tb.push_u32_be(0xFFFF_FFFFu32)
+        tb.push_u16_be(0u16)
+    }
+    mock_send_tagged(fd, 'T', tb.view_of())
+}
+
+priv fn mock_send_data_row(fd: std.os.Fd, cells: [Option<Vec<u8>>]) -> bool
+    needs { std.sys.Net } {
+    let db = std.bytes.Bytes.new()
+    db.push_u16_be(cells.len().to_u16())
+    for cell in cells {
+        match cell {
+            .None => db.push_u32_be(0xFFFF_FFFFu32),
+            .Some(bs) => {
+                db.push_u32_be(bs.len().to_u32())
+                db.push_bytes(bs.view_of())
+            }
+        }
+    }
+    mock_send_tagged(fd, 'D', db.view_of())
+}
+
+priv fn mock_send_cmd_complete(fd: std.os.Fd, tag: str) -> bool
+    needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    b.push_byte(0u8)
+    mock_send_tagged(fd, 'C', b.view_of())
+}
+
+priv fn mock_send_param_status(fd: std.os.Fd, k: str, v: str) -> bool
+    needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(k)
+    b.push_byte(0u8)
+    b.push_str(v)
+    b.push_byte(0u8)
+    mock_send_tagged(fd, 'S', b.view_of())
+}
+
+priv fn mock_parse_bind_params(payload: [u8]) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = []
+    let .Ok((_, p1)) = pq_rd_cstr(payload, 0) else { return out }
+    let .Ok((_, p2)) = pq_rd_cstr(payload, p1) else { return out }
+    let .Ok(nfmts) = pq_rd_u16_be(payload, p2) else { return out }
+    let pos = p2 + 2 + nfmts.to_u64() * 2
+    let .Ok(nparams) = pq_rd_u16_be(payload, pos) else { return out }
+    pos += 2
+    for _ in 0..nparams.to_u64() {
+        let .Ok(raw_len) = pq_rd_u32_be(payload, pos) else { break }
+        pos += 4
+        let flen = raw_len.to_i32()
+        if flen < 0 {
+            out.push(.None)
+        } else {
+            let u = flen.to_u64()
+            if pos + u > payload.len() { break }
+            let cell = Vec.with_capacity<u8>(u)
+            for k in 0..u { cell.push(payload[pos + k]) }
+            pos += u
+            out.push(.Some(cell))
+        }
+    }
+    out
+}
+
+priv fn mock_handle_client(fd: std.os.Fd, auth_mode: u32, expected_user: str,
+    expected_pw: str) needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    // Read StartupMessage: 4-byte length + body (protocol 196608 + k/v pairs)
+    let .Some(len_b) = mock_recv_exact(fd, mut rx, 4) else { return }
+    let .Ok(slen) = pq_rd_u32_be(len_b.view_of(), 0) else { return }
+    if slen < 8 { return }
+    let .Some(sbody) = mock_recv_exact(fd, mut rx, (slen - 4).to_u64()) else {
+        return
+    }
+    let .Ok(proto) = pq_rd_u32_be(sbody.view_of(), 0) else { return }
+    if proto != PQ_PROTOCOL_V3 { return }
+
+    // Authenticate
+    if auth_mode == 0 {
+        let ok = std.bytes.Bytes.new()
+        ok.push_u32_be(0u32)
+        if !mock_send_tagged(fd, 'R', ok.view_of()) { return }
+    } else if auth_mode == 3 || auth_mode == 5 {
+        let salt: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let chal = std.bytes.Bytes.new()
+        chal.push_u32_be(auth_mode)
+        if auth_mode == 5 { chal.push_bytes(salt) }
+        if !mock_send_tagged(fd, 'R', chal.view_of()) { return }
+
+        let .Some(hdr) = mock_recv_exact(fd, mut rx, 5) else { return }
+        if hdr[0] != 'p' { return }
+        let .Ok(plen) = pq_rd_u32_be(hdr.view_of(), 1) else { return }
+        if plen < 4 { return }
+        let .Some(pbody) = mock_recv_exact(fd, mut rx, (plen - 4).to_u64())
+            else { return }
+        let .Ok((got_pw, _)) = pq_rd_cstr(pbody.view_of(), 0) else { return }
+        let want_pw = if auth_mode == 5 {
+            pq_md5_password(expected_user, expected_pw, salt)
+        } else { expected_pw.clone() }
+        if got_pw != want_pw {
+            let _ = mock_send_error(fd, "28P01",
+                "password authentication failed for user \"$expected_user\"",
+                "", "", "", "")
+            return
+        }
+        let ok = std.bytes.Bytes.new()
+        ok.push_u32_be(0u32)
+        if !mock_send_tagged(fd, 'R', ok.view_of()) { return }
+    }
+
+    let _ = mock_send_param_status(fd, "server_version", "16.4")
+    let _ = mock_send_param_status(fd, "client_encoding", "UTF8")
+    let bk = std.bytes.Bytes.new()
+    bk.push_u32_be(4242u32)
+    bk.push_u32_be(9999u32)
+    let _ = mock_send_tagged(fd, 'K', bk.view_of())
+    let tx: u8 = 'I'
+    if !mock_send_tagged(fd, 'Z', [tx]) { return }
+
+    let bound_params: Vec<Option<Vec<u8>>> = []
+    let had_parse = false
+    let had_exec = false
+    loop {
+        let .Some(hdr) = mock_recv_exact(fd, mut rx, 5) else { break }
+        let tag = hdr[0]
+        let .Ok(mlen) = pq_rd_u32_be(hdr.view_of(), 1) else { break }
+        if mlen < 4 { break }
+        let payload: Vec<u8> = if mlen == 4 {
+            []
+        } else {
+            let .Some(pb) = mock_recv_exact(fd, mut rx, (mlen - 4).to_u64())
+                else { break }
+            pb
+        }
+        if tag == 'X' { break }
+        if tag == 'Q' {
+            let .Ok((sql, _)) = pq_rd_cstr(payload.view_of(), 0) else { break }
+            if sql.len() == 0 {
+                let _ = mock_send_tagged(fd, 'I', [])
+            } else if sql == "BEGIN" {
+                tx = 'T'
+                let _ = mock_send_cmd_complete(fd, "BEGIN")
+            } else if sql == "COMMIT" {
+                tx = 'I'
+                let _ = mock_send_cmd_complete(fd, "COMMIT")
+            } else if sql == "ROLLBACK" {
+                tx = 'I'
+                let _ = mock_send_cmd_complete(fd, "ROLLBACK")
+            } else if sql == "INSERT DUPLICATE" {
+                if tx == 'T' { tx = 'E' }
+                let _ = mock_send_error(fd, "23505",
+                    "duplicate key value violates unique constraint \"items_pkey\"",
+                    "Key (id)=(1) already exists.",
+                    "items_pkey", "items", "id")
+            } else if sql == "SELECT id, name, note FROM items" {
+                let _ = mock_send_row_desc(fd, [
+                    ("id", 23u32), ("name", 25u32), ("note", 25u32),
+                ])
+                let _ = mock_send_data_row(fd, [
+                    .Some(mod_str_bytes("1")),
+                    .Some(mod_str_bytes("alpha")),
+                    .Some(mod_str_bytes("ok")),
+                ])
+                let _ = mock_send_data_row(fd, [
+                    .Some(mod_str_bytes("2")),
+                    .Some(mod_str_bytes("beta")),
+                    .None,
+                ])
+                let _ = mock_send_cmd_complete(fd, "SELECT 2")
+            } else {
+                let _ = mock_send_cmd_complete(fd, "OK")
+            }
+            if !mock_send_tagged(fd, 'Z', [tx]) { break }
+        } else if tag == 'P' {
+            had_parse = true
+            let _ = mock_send_tagged(fd, '1', [])
+        } else if tag == 'B' {
+            bound_params = mock_parse_bind_params(payload.view_of())
+            let _ = mock_send_tagged(fd, '2', [])
+        } else if tag == 'D' {
+            let cols: Vec<(str, u32)> = []
+            for idx in 0..bound_params.len() {
+                cols.push(("p${idx + 1}", 25u32))
+            }
+            let _ = mock_send_row_desc(fd, cols.view_of())
+        } else if tag == 'E' {
+            had_exec = true
+            let _ = mock_send_data_row(fd, bound_params.view_of())
+            let _ = mock_send_cmd_complete(fd, "SELECT 1")
+        } else if tag == 'S' {
+            if had_parse && !had_exec {
+                let _ = mock_send_cmd_complete(fd, "PREPARE")
+            }
+            had_parse = false
+            had_exec = false
+            if !mock_send_tagged(fd, 'Z', [tx]) { break }
+        }
+    }
+}
+
+priv fn mock_pg_server_worker(move a: MockPgServerArg) needs { Sys } {
+    let MockPgServerArg {
+        listener, auth_mode, expected_user, expected_pw, max_conns
+    } = move a
+    for _ in 0..max_conns {
+        if (try std.sys.Net.accept(listener)) is .Ok(cfd) {
+            mock_handle_client(cfd, auth_mode, expected_user, expected_pw)
+            std.sys.Net.close_quiet(move cfd)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn mock_pg_server_start(auth_mode: u32, user: str, pw: str,
+    max_conns: u64) -> (u16, std.sys.Thread<()>)
+    needs { Sys } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+    )?
+    let port = std.sys.Net.local_port(listener) catch {
+        e => { std.sys.Net.close_quiet(move listener); fail e }
+    }
+    let arg = MockPgServerArg {
+        listener: move listener,
+        auth_mode,
+        expected_user: user.clone(),
+        expected_pw: pw.clone(),
+        max_conns,
+    }
+    let handle = match std.sys.Thread.spawn(move arg,
+        std.sys.Thread.Options {}, mock_pg_server_worker) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            let MockPgServerArg { listener, .. } = move e.arg
+            std.sys.Net.close_quiet(move listener)
+            fail e.error
+        }
+    }
+    (port, move handle)
+}
+
+// ========================================================================
+// 1. `_ctypes` Core Seam Tests
+// ========================================================================
+
+test "L12 ctypes primitive sizes, alignments, and integer/pointer ABI checks" {
+    assert ctype_sizeof(CTypeKind.Bool) == 1
+    assert ctype_sizeof(CTypeKind.Int8) == 1
+    assert ctype_sizeof(CTypeKind.UInt8) == 1
+    assert ctype_sizeof(CTypeKind.Int16) == 2
+    assert ctype_sizeof(CTypeKind.UInt16) == 2
+    assert ctype_sizeof(CTypeKind.Int32) == 4
+    assert ctype_sizeof(CTypeKind.UInt32) == 4
+    assert ctype_sizeof(CTypeKind.Int64) == 8
+    assert ctype_sizeof(CTypeKind.UInt64) == 8
+    assert ctype_sizeof(CTypeKind.SizeT) == 8
+    assert ctype_sizeof(CTypeKind.SSizeT) == 8
+    assert ctype_sizeof(CTypeKind.Float) == 4
+    assert ctype_sizeof(CTypeKind.Double) == 8
+    assert ctype_sizeof(CTypeKind.CharP) == 8
+    assert ctype_sizeof(CTypeKind.VoidP) == 8
+    assert ctype_alignment(CTypeKind.Int32) == 4
+    assert ctype_alignment(CTypeKind.Double) == 8
+    assert ctype_is_int_or_ptr_abi(CTypeKind.Int32)
+    assert ctype_is_int_or_ptr_abi(CTypeKind.CharP)
+    assert !ctype_is_int_or_ptr_abi(CTypeKind.Float)
+    assert !ctype_is_int_or_ptr_abi(CTypeKind.Double)
+    assert ctype_from_code("i") == .Some(CTypeKind.Int32)
+    assert ctype_from_code("?") == .Some(CTypeKind.Bool)
+    assert ctype_from_code("bad") == .None
+}
+
+test "L12 ctypes direct Blood CDLL libc strlen/abs and >9 arg refusal" {
+    provide { Sys } {
+        let .Ok(lib) = ctypes_dlopen("", 0) else { assert false; return }
+        let .Ok(p_strlen) = ctypes_dlsym(lib, "strlen") else {
+            assert false; return
+        }
+        let .Ok(p_abs) = ctypes_dlsym(lib, "abs") else {
+            assert false; return
+        }
+        let buf = ctypes_buf_alloc(16)
+        assert buf != 0
+        ctypes_buf_write(buf, mod_str_bytes("hello world\0").view_of())
+        let .Ok(slen) = ctypes_call_int_ptr(p_strlen, [buf]) else {
+            ctypes_buf_free(buf)
+            assert false
+            return
+        }
+        assert slen == 11
+        let cstr = ctypes_buf_read_cstr(buf, 64)
+        assert std.text.from_utf8_lossy(cstr.view_of()) == "hello world"
+        ctypes_buf_free(buf)
+
+        let .Ok(abs_r) = ctypes_call_int_ptr(p_abs, [(-42i64).to_u64()]) else {
+            assert false; return
+        }
+        assert (abs_r & 0xFFFF_FFFFu64) == 42
+
+        // Explicitly reject null function pointer and >9 arguments
+        assert ctypes_call_int_ptr(0, []).is_err()
+        assert ctypes_call_int_ptr(p_abs, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).is_err()
+    }
+}
+
+test "L12 ctypes Python E2E types, buffers, byref, and real libc calls" {
+    provide { Sys } {
+        let src = r#"
+import _ctypes as ct
+
+# Primitive sizes & alignments
+sizes = (
+    ct.sizeof(ct.c_bool), ct.sizeof(ct.c_int8), ct.sizeof(ct.c_uint8),
+    ct.sizeof(ct.c_int16), ct.sizeof(ct.c_uint16),
+    ct.sizeof(ct.c_int), ct.sizeof(ct.c_int32), ct.sizeof(ct.c_uint32),
+    ct.sizeof(ct.c_int64), ct.sizeof(ct.c_uint64),
+    ct.sizeof(ct.c_size_t), ct.sizeof(ct.c_ssize_t),
+    ct.sizeof(ct.c_float), ct.sizeof(ct.c_double),
+    ct.sizeof(ct.c_char_p), ct.sizeof(ct.c_void_p),
+)
+assert sizes == (1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 8, 4, 8, 8, 8)
+assert ct.alignment(ct.c_int32) == 4
+assert ct.alignment(ct.c_void_p) == 8
+
+# Value wrapping & float/double storage in native memory
+v8 = ct.c_int8(255)
+assert v8.value == -1
+u8 = ct.c_uint8(-1)
+assert u8.value == 255
+vb = ct.c_bool(5)
+assert vb.value is True
+vf = ct.c_float(1.5)
+assert vf.value == 1.5
+vd = ct.c_double(3.25)
+assert vd.value == 3.25
+vp = ct.c_void_p(0x1234)
+assert vp.value == 0x1234
+cp = ct.c_char_p(b"blood-ctypes")
+assert cp.value == b"blood-ctypes"
+assert ct.addressof(v8) != 0
+
+# String buffer + memmove + memset + string_at
+sbuf = ct.create_string_buffer(b"hello", 12)
+assert ct.sizeof(sbuf) == 12
+assert sbuf.value == b"hello"
+ct.memset(ct.addressof(sbuf) + 5, ord("!"), 2)
+assert sbuf.value == b"hello!!"
+assert ct.string_at(sbuf) == b"hello!!"
+
+# Real libc calls via CDLL(None) (portable across macOS & Linux)
+libc = ct.CDLL(None)
+libc.strlen.argtypes = [ct.c_char_p]
+libc.strlen.restype = ct.c_size_t
+n1 = libc.strlen(b"bpython-moonshot")
+n2 = libc.strlen(cp)
+n3 = libc.strlen(sbuf)
+
+libc.abs.argtypes = [ct.c_int]
+libc.abs.restype = ct.c_int
+a1 = libc.abs(-1337)
+a2 = libc.abs(ct.c_int(-99))
+
+libc.memcmp.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t]
+libc.memcmp.restype = ct.c_int
+mc_eq = libc.memcmp(b"abcd", b"abcd", 4)
+mc_lt = libc.memcmp(b"abca", b"abcz", 4)
+
+# Mutation through byref() with strtol(str, &endptr, 10)
+endptr = ct.c_void_p(0)
+libc.strtol.argtypes = [ct.c_char_p, ct.c_void_p, ct.c_int]
+libc.strtol.restype = ct.c_long
+parsed = libc.strtol(b"42099tail", ct.byref(endptr), 10)
+assert endptr.value is not None and endptr.value != 0
+
+# Copy into create_string_buffer via libc memcpy
+dst = ct.create_string_buffer(16)
+libc.memcpy.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_size_t]
+libc.memcpy.restype = ct.c_void_p
+libc.memcpy(dst, b"copied!", 7)
+
+OUT = (n1, n2, n3, a1, a2, mc_eq, mc_lt < 0, parsed, dst.value)
+"#
+        let res = seams_eval_py(src, true, false)?
+        assert res == "(16, 12, 7, 1337, 99, 0, True, 42099, b'copied!')"
+    }
+}
+
+test "L12 ctypes explicitly raises on unsupported ABI features" {
+    provide { Sys } {
+        let src = r#"
+import _ctypes as ct
+
+libc = ct.CDLL(None)
+errors = []
+
+# 1. Float argument / restype refused loudly
+try:
+    f = libc.abs
+    f.restype = ct.c_double
+    f(1)
+except NotImplementedError:
+    errors.append("float_restype")
+
+try:
+    f2 = libc.strlen
+    f2.argtypes = [ct.c_float]
+    f2.restype = ct.c_int
+    f2(1.5)
+except NotImplementedError:
+    errors.append("float_argtype")
+
+# 2. Raw Python float argument refused
+try:
+    f3 = libc.abs
+    f3.argtypes = None
+    f3.restype = ct.c_int
+    f3(3.14)
+except NotImplementedError:
+    errors.append("raw_float")
+
+# 3. Struct-by-value refused loudly
+class Point(ct.Structure):
+    _fields_ = [("x", ct.c_int), ("y", ct.c_int)]
+
+try:
+    f4 = libc.abs
+    f4.argtypes = [Point]
+    f4.restype = ct.c_int
+    f4(Point())
+except NotImplementedError:
+    errors.append("struct_byval")
+
+# 4. CFUNCTYPE callback refused loudly
+try:
+    ct.CFUNCTYPE(ct.c_int, ct.c_int)
+except NotImplementedError:
+    errors.append("callback")
+
+# 5. >9 arguments refused loudly
+try:
+    f5 = libc.abs
+    f5.argtypes = None
+    f5.restype = ct.c_int
+    f5(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+except NotImplementedError:
+    errors.append("too_many_args")
+
+# 6. Missing library & missing symbol raise OSError / AttributeError
+try:
+    ct.CDLL("/nonexistent_dir_l12/no_such_lib.so")
+except OSError:
+    errors.append("missing_lib")
+
+try:
+    _ = libc.definitely_no_such_symbol_l12_xyz
+except AttributeError:
+    errors.append("missing_sym")
+
+OUT = tuple(errors)
+"#
+        let res = seams_eval_py(src, true, false)?
+        assert res == "('float_restype', 'float_argtype', 'raw_float', 'struct_byval', 'callback', 'too_many_args', 'missing_lib', 'missing_sym')"
+    }
+}
+
+// ========================================================================
+// 2. `psycopg.pq` Wire-v3 Unit, Escaping & Conninfo Tests
+// ========================================================================
+
+test "L12 pq MD5 RFC vectors, PostgreSQL salt auth, and parameter escaping" {
+    assert pq_hex_lower(pq_md5_digest([])) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert pq_hex_lower(pq_md5_digest(mod_str_bytes("abc").view_of()))
+        == "900150983cd24fb0d6963f7d28e17f72"
+    let salt: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let pw = pq_md5_password("alice", "secret", salt)
+    assert pw.starts_with("md5")
+    assert pw.len() == 35
+
+    let .Ok(lit1) = pq_escape_literal(mod_str_bytes("O'Reilly").view_of())
+        else { assert false; return }
+    assert std.text.from_utf8_lossy(lit1.view_of()) == "'O''Reilly'"
+
+    let .Ok(lit2) = pq_escape_literal(mod_str_bytes("a\\b'c").view_of())
+        else { assert false; return }
+    assert std.text.from_utf8_lossy(lit2.view_of()) == "E'a\\\\b''c'"
+
+    let .Ok(ident) = pq_escape_identifier(mod_str_bytes("my\"col").view_of())
+        else { assert false; return }
+    assert std.text.from_utf8_lossy(ident.view_of()) == "\"my\"\"col\""
+
+    assert pq_escape_literal([0x61u8, 0u8, 0x62u8]).is_err()
+    assert pq_escape_identifier([0u8]).is_err()
+}
+
+test "L12 pq conninfo/URI parser and explicit sslmode refusal" {
+    let .Ok(p1) = pq_parse_conninfo(
+        "host=127.0.0.1 port=5433 dbname=app user=dev password='p\\'w' connect_timeout=5 sslmode=disable"
+    ) else { assert false; return }
+    assert p1.host == "127.0.0.1"
+    assert p1.port == 5433
+    assert p1.dbname == "app"
+    assert p1.user == "dev"
+    assert p1.password == "p'w"
+    assert p1.connect_timeout == 5
+    assert p1.sslmode == "disable"
+
+    let .Ok(p2) = pq_parse_conninfo(
+        "postgresql://alice:s%40cret@localhost:6432/mydb?connect_timeout=10&sslmode=disable"
+    ) else { assert false; return }
+    assert p2.host == "127.0.0.1"
+    assert p2.port == 6432
+    assert p2.dbname == "mydb"
+    assert p2.user == "alice"
+    assert p2.password == "s@cret"
+    assert p2.connect_timeout == 10
+
+    // Refuse TLS/SSL modes explicitly (never silently downgrade!)
+    let .Err(e1) = pq_parse_conninfo("host=127.0.0.1 sslmode=require") else {
+        assert false; return
+    }
+    assert e1.kind == PgErrKind.Unsupported
+    let .Err(e2) = pq_parse_conninfo("postgresql://127.0.0.1/db?sslmode=verify-full") else {
+        assert false; return
+    }
+    assert e2.kind == PgErrKind.Unsupported
+    let .Err(e3) = pq_parse_conninfo("host=127.0.0.1 sslmode=verify-ca") else {
+        assert false; return
+    }
+    assert e3.kind == PgErrKind.Unsupported
+    let .Err(e4) = pq_parse_conninfo("host=127.0.0.1 sslcert=/tmp/c.pem") else {
+        assert false; return
+    }
+    assert e4.kind == PgErrKind.Unsupported
+
+    // Invalid options fail explicitly
+    let .Err(e5) = pq_parse_conninfo("host=127.0.0.1 port=99999") else {
+        assert false; return
+    }
+    assert e5.kind == PgErrKind.Invalid
+    let .Err(e6) = pq_parse_conninfo("host=127.0.0.1 connect_timeout=-1") else {
+        assert false; return
+    }
+    assert e6.kind == PgErrKind.Invalid
+    let .Err(e7) = pq_parse_conninfo("host=127.0.0.1 unknown_opt=1") else {
+        assert false; return
+    }
+    assert e7.kind == PgErrKind.Invalid
+}
+
+test "L12 pq wire-v3 encoder/decoder roundtrip" {
+    let q = pq_encode_query("SELECT 1")
+    let .Ok((qtag, qpay, qn)) = pq_decode_frame(q.view_of()) else {
+        assert false; return
+    }
+    assert qtag == 'Q'
+    assert qn == q.len()
+    let .Ok((qsql, _)) = pq_rd_cstr(qpay.view_of(), 0) else {
+        assert false; return
+    }
+    assert qsql == "SELECT 1"
+
+    let .Ok(pf) = pq_encode_parse("s1", "SELECT $1", [23u32]) else {
+        assert false; return
+    }
+    let .Ok((ptag, _, pn)) = pq_decode_frame(pf.view_of()) else {
+        assert false; return
+    }
+    assert ptag == 'P' && pn == pf.len()
+
+    let .Ok(bf) = pq_encode_bind("", "s1", [0u16],
+        [.Some(mod_str_bytes("42")), .None], [0u16]) else {
+        assert false; return
+    }
+    let .Ok((btag, _, bn)) = pq_decode_frame(bf.view_of()) else {
+        assert false; return
+    }
+    assert btag == 'B' && bn == bf.len()
+
+    let sf = pq_encode_sync()
+    let .Ok((stag, spay, sn)) = pq_decode_frame(sf.view_of()) else {
+        assert false; return
+    }
+    assert stag == 'S' && spay.len() == 0 && sn == 5
+
+    let tf = pq_encode_terminate()
+    let .Ok((ttag, tpay, tn)) = pq_decode_frame(tf.view_of()) else {
+        assert false; return
+    }
+    assert ttag == 'X' && tpay.len() == 0 && tn == 5
+}
+
+// ========================================================================
+// 3. Live Loopback TCP PostgreSQL Wire-v3 Integration Tests
+// ========================================================================
+
+test "L12 pq live loopback TCP simple query, NULLs, extended query, and tx errors" {
+    provide { Sys } {
+        let (port, srv) = mock_pg_server_start(0u32, "postgres", "", 1)?
+        assert port > 0
+        let conn = match pq_connect("host=127.0.0.1 port=$port dbname=testdb user=postgres") {
+            .Ok(c) => move c,
+            .Err(_) => {
+                std.sys.Thread.join(move srv)
+                assert false
+                return
+            }
+        }
+        assert conn.status == PQ_CONN_OK
+        assert conn.tx_status == PQ_TX_IDLE
+        assert conn.backend_pid == 4242
+        assert conn.server_params.lookup("server_version") == .Some("16.4")
+
+        // Simple query with multi-row result & NULL cell
+        let .Ok(r1) = pq_conn_exec(mut conn, "SELECT id, name, note FROM items") else {
+            pq_conn_close(move conn)
+            std.sys.Thread.join(move srv)
+            assert false
+            return
+        }
+        assert r1.status == PQ_EXEC_TUPLES_OK
+        assert r1.fields.len() == 3
+        assert r1.fields[0].name == "id" && r1.fields[0].type_oid == 23
+        assert r1.rows.len() == 2
+        assert r1.rows[0][1] == .Some(mod_str_bytes("alpha"))
+        assert r1.rows[1][2] is .None
+        assert r1.command_status == "SELECT 2"
+
+        // Extended query Parse/Bind/Describe/Execute/Sync with NULL param
+        let .Ok(r2) = pq_conn_exec_params(mut conn, "SELECT $1, $2, $3",
+            [25u32, 25u32, 25u32],
+            [.Some(mod_str_bytes("hello")), .None, .Some(mod_str_bytes("world"))],
+            [0u16, 0u16, 0u16], 0u16) else {
+            pq_conn_close(move conn)
+            std.sys.Thread.join(move srv)
+            assert false
+            return
+        }
+        assert r2.status == PQ_EXEC_TUPLES_OK
+        assert r2.rows.len() == 1
+        assert r2.rows[0][0] == .Some(mod_str_bytes("hello"))
+        assert r2.rows[0][1] is .None
+        assert r2.rows[0][2] == .Some(mod_str_bytes("world"))
+
+        // Transaction transitions + ErrorResponse SQLSTATE propagation
+        let .Ok(rb) = pq_conn_exec(mut conn, "BEGIN") else {
+            pq_conn_close(move conn); std.sys.Thread.join(move srv); assert false; return
+        }
+        assert rb.status == PQ_EXEC_COMMAND_OK
+        assert conn.tx_status == PQ_TX_INTRANS
+
+        let .Ok(re) = pq_conn_exec(mut conn, "INSERT DUPLICATE") else {
+            pq_conn_close(move conn); std.sys.Thread.join(move srv); assert false; return
+        }
+        assert re.status == PQ_EXEC_FATAL_ERROR
+        assert conn.tx_status == PQ_TX_INERROR
+        assert pq_result_error_field(re, 'C') == .Some("23505")
+        assert pq_result_error_field(re, 'n') == .Some("items_pkey")
+        assert pq_result_error_field(re, 't') == .Some("items")
+        assert pq_result_error_field(re, 'c') == .Some("id")
+
+        let .Ok(rr) = pq_conn_exec(mut conn, "ROLLBACK") else {
+            pq_conn_close(move conn); std.sys.Thread.join(move srv); assert false; return
+        }
+        assert rr.status == PQ_EXEC_COMMAND_OK
+        assert conn.tx_status == PQ_TX_IDLE
+
+        pq_conn_finish(mut conn)
+        assert conn.status == PQ_CONN_BAD
+        assert conn.tx_status == PQ_TX_UNKNOWN
+        pq_conn_close(move conn)
+        std.sys.Thread.join(move srv)
+    }
+}
+
+test "L12 pq live loopback TCP CleartextPassword and MD5Password auth" {
+    provide { Sys } {
+        // CleartextPassword: bad password then good password
+        let (p_clr, srv_clr) = mock_pg_server_start(3u32, "alice", "s3cr3t", 2)?
+        let bad_clr = pq_connect("host=127.0.0.1 port=$p_clr user=alice password=wrong")
+        let bad_ok = match move bad_clr {
+            .Ok(c) => { pq_conn_close(move c); false }
+            .Err(e) => e.sqlstate == "28P01",
+        }
+        assert bad_ok
+
+        let good_clr = pq_connect("host=127.0.0.1 port=$p_clr user=alice password=s3cr3t")
+        let clr_ok = match move good_clr {
+            .Ok(c) => {
+                let ok = c.status == PQ_CONN_OK && c.tx_status == PQ_TX_IDLE
+                pq_conn_close(move c)
+                ok
+            }
+            .Err(_) => false,
+        }
+        std.sys.Thread.join(move srv_clr)
+        assert clr_ok
+
+        // MD5Password: bad password then good password
+        let (p_md5, srv_md5) = mock_pg_server_start(5u32, "bob", "hunter2", 2)?
+        let bad_md5 = pq_connect("host=127.0.0.1 port=$p_md5 user=bob password=nope")
+        let bad_md5_ok = match move bad_md5 {
+            .Ok(c) => { pq_conn_close(move c); false }
+            .Err(e) => e.sqlstate == "28P01",
+        }
+        assert bad_md5_ok
+
+        let good_md5 = pq_connect("host=127.0.0.1 port=$p_md5 user=bob password=hunter2")
+        let md5_ok = match move good_md5 {
+            .Ok(c) => {
+                let ok = c.status == PQ_CONN_OK && c.tx_status == PQ_TX_IDLE
+                pq_conn_close(move c)
+                ok
+            }
+            .Err(_) => false,
+        }
+        std.sys.Thread.join(move srv_md5)
+        assert md5_ok
+    }
+}
+
+test "L12 pq Python PGconn/PGresult/ExecStatus/TransactionStatus E2E" {
+    provide { Sys } {
+        let (port, srv) = mock_pg_server_start(5u32, "pyuser", "pypass", 1)?
+        let src = r#"
+import psycopg.pq as pq
+
+# Explicit refusal of sslmode=require and invalid port
+refused_ssl = False
+try:
+    pq.PGconn.connect("host=127.0.0.1 port=5432 sslmode=require")
+except NotImplementedError:
+    refused_ssl = True
+
+refused_port = False
+try:
+    pq.PGconn.connect("host=127.0.0.1 port=70000")
+except ValueError:
+    refused_port = True
+
+conn = pq.PGconn.connect("postgresql://pyuser:pypass@127.0.0.1:__PORT__/appdb?sslmode=disable")
+assert conn.status == pq.ConnStatus.OK
+assert conn.transaction_status == pq.TransactionStatus.IDLE
+assert conn.backend_pid == 4242
+assert conn.protocol_version == 3
+assert conn.parameter_status(b"server_version") == b"16.4"
+
+# Simple query with multi-row + NULL
+res = conn.exec_(b"SELECT id, name, note FROM items")
+assert res.status == pq.ExecStatus.TUPLES_OK
+assert res.ntuples == 2 and res.nfields == 3
+assert res.fname(0) == b"id" and res.ftype(0) == 23
+assert res.get_value(0, 1) == b"alpha"
+assert res.get_isnull(1, 2) is True
+assert res.get_value(1, 2) is None
+assert res.command_status == b"SELECT 2"
+assert res.command_tuples == 2
+
+# Extended query with bound params including None
+ep = conn.exec_params(b"SELECT $1, $2", [b"val1", None])
+assert ep.status == pq.ExecStatus.TUPLES_OK
+assert ep.get_value(0, 0) == b"val1"
+assert ep.get_value(0, 1) is None
+
+# Prepare + exec_prepared
+pr = conn.prepare(b"st1", b"SELECT $1")
+assert pr.status == pq.ExecStatus.COMMAND_OK
+er = conn.exec_prepared(b"st1", [b"prepared-ok"])
+assert er.status == pq.ExecStatus.TUPLES_OK
+assert er.get_value(0, 0) == b"prepared-ok"
+
+# Transaction transitions + SQLSTATE error field
+r_beg = conn.exec_(b"BEGIN")
+assert conn.transaction_status == pq.TransactionStatus.INTRANS
+r_err = conn.exec_(b"INSERT DUPLICATE")
+assert r_err.status == pq.ExecStatus.FATAL_ERROR
+assert conn.transaction_status == pq.TransactionStatus.INERROR
+sqlstate = r_err.error_field(pq.DiagnosticField.SQLSTATE)
+cname = r_err.error_field(pq.DiagnosticField.CONSTRAINT_NAME)
+conn.exec_(b"ROLLBACK")
+assert conn.transaction_status == pq.TransactionStatus.IDLE
+
+# Escaping helpers
+esc_lit = conn.escape_literal(b"it's")
+esc_id = conn.escape_identifier(b'a"b')
+
+conn.finish()
+assert conn.status == pq.ConnStatus.BAD
+assert conn.transaction_status == pq.TransactionStatus.UNKNOWN
+
+OUT = (refused_ssl, refused_port, sqlstate, cname, esc_lit, esc_id)
+"#.replace("__PORT__", "$port")
+        let eval_res = try seams_eval_py(src, false, true)
+        if eval_res is .Err(_) {
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(df) {
+                std.sys.Net.close_quiet(move df)
+            }
+        }
+        std.sys.Thread.join(move srv)
+        let .Ok(out) = eval_res else { assert false; return }
+        assert out == "(True, True, b'23505', b'items_pkey', b\"'it''s'\", b'\"a\"\"b\"')"
+    }
+}
+
+// ========================================================================
+// 4. Property Fuzz Tests (`src/vm/prop_harness.blood`)
+// ========================================================================
+
+priv fn prop_u64s_to_bytes(xs: Vec<u64>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    for x in xs { out.push((x & 0xFFu64).to_u8()) }
+    out
+}
+
+test "L12 prop fuzz wire-v3 frame decoder and ErrorResponse against corrupt bytes" {
+    assert_prop(prop_check("pq_decode_frame never panics on arbitrary bytes",
+        101, 300,
+        { mut r => prop_list(mut r, 64, 256) }, prop_shrink_list,
+        { xs =>
+            let bs = prop_u64s_to_bytes(xs)
+            match pq_decode_frame(bs.view_of()) {
+                .Ok((_, pay, used)) =>
+                    used <= bs.len() && used == pay.len() + 5,
+                .Err(_) => true,
+            }
+        }))
+
+    assert_prop(prop_check("pq_parse_error_response never panics on arbitrary bytes",
+        102, 300,
+        { mut r => prop_list(mut r, 64, 256) }, prop_shrink_list,
+        { xs =>
+            let bs = prop_u64s_to_bytes(xs)
+            match pq_parse_error_response(bs.view_of()) {
+                .Ok(_) => true,
+                .Err(_) => true,
+            }
+        }))
+
+    assert_prop(prop_check("pq_parse_row_description and data_row never panic",
+        103, 300,
+        { mut r => prop_list(mut r, 64, 256) }, prop_shrink_list,
+        { xs =>
+            let bs = prop_u64s_to_bytes(xs)
+            let ok1 = match pq_parse_row_description(bs.view_of()) {
+                .Ok(_) => true,
+                .Err(_) => true,
+            }
+            let ok2 = match pq_parse_data_row(bs.view_of()) {
+                .Ok(_) => true,
+                .Err(_) => true,
+            }
+            let ok3 = match pq_parse_auth(bs.view_of()) {
+                .Ok(_) => true,
+                .Err(_) => true,
+            }
+            ok1 && ok2 && ok3
+        }))
+}
+
+test "L12 prop fuzz truncated valid frames always return Err cleanly" {
+    let valid_err = std.bytes.Bytes.new()
+    valid_err.push_byte('E')
+    let ebody = std.bytes.Bytes.new()
+    ebody.push_byte('S'); ebody.push_str("ERROR"); ebody.push_byte(0u8)
+    ebody.push_byte('C'); ebody.push_str("22P02"); ebody.push_byte(0u8)
+    ebody.push_byte('M'); ebody.push_str("invalid input"); ebody.push_byte(0u8)
+    ebody.push_byte(0u8)
+    valid_err.push_u32_be((ebody.len() + 4).to_u32())
+    valid_err.push_bytes(ebody.view_of())
+    let full = valid_err.view_of()
+
+    // Every strict prefix of a valid frame must fail cleanly without panic
+    for cut in 0..full.len() {
+        assert pq_decode_frame(full[0..cut]).is_err()
+    }
+    let .Ok((tag, pay, used)) = pq_decode_frame(full) else {
+        assert false; return
+    }
+    assert tag == 'E' && used == full.len()
+    let .Ok(ef) = pq_parse_error_response(pay.view_of()) else {
+        assert false; return
+    }
+    assert ef.sqlstate == "22P02" && ef.message == "invalid input"
+
+    // Every strict prefix of ErrorResponse payload fails cleanly without panic
+    for cut in 0..pay.len() {
+        assert pq_parse_error_response(pay.view_of()[0..cut]).is_err()
+    }
+}
+
+test "L12 prop fuzz conninfo parser and SQL literal escaping invariants" {
+    assert_prop(prop_check("pq_parse_conninfo handles arbitrary ASCII",
+        104, 200,
+        { mut r => prop_list(mut r, 48, 95) }, prop_shrink_list,
+        { xs =>
+            let bs = Vec.with_capacity<u8>(xs.len())
+            for x in xs { bs.push((32u64 + x).to_u8()) }
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            match pq_parse_conninfo(s) {
+                .Ok(p) => p.port >= 1 && p.connect_timeout >= 0,
+                .Err(_) => true,
+            }
+        }))
+
+    assert_prop(prop_check("pq_escape_literal rejects NUL and quotes non-NUL",
+        105, 250,
+        { mut r => prop_list(mut r, 32, 128) }, prop_shrink_list,
+        { xs =>
+            let bs = prop_u64s_to_bytes(xs)
+            let has_nul = for b in bs { if b == 0u8 { break true } } else { false }
+            match pq_escape_literal(bs.view_of()) {
+                .Ok(out) => !has_nul && out.len() >= 2
+                    && out[out.len() - 1] == '\'',
+                .Err(_) => has_nul,
+            }
+        }))
+}
