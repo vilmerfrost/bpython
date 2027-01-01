@@ -28,7 +28,7 @@ against Ubuntu CPython 3.12.3) and **1,264 / 1,337** on macOS `arm64`
 (**94.5%** against Homebrew CPython 3.12.15; `tests/passing.txt` floor is
 **1,320** entries, and exact differential counts vary slightly by host
 platform and CPython 3.12 patch level; **755 / 755** non-test stdlib `.py`
-modules compile under bpython's own compiler; **504 / 504** Blood unit tests
+modules compile under bpython's own compiler; **515 / 515** Blood unit tests
 pass with `0` lint findings; **22,670** passing cases across **313**
 unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
 with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
@@ -67,6 +67,8 @@ against baseline `bpython` and CPython):
 | `json` round-trip (`30x` dumps + loads) | 29.1 ms | **12.2 ms** | **2.4x** | Direct buffer encoder + immediate int/float scanner |
 | `str` ops (`400x` `.count()` + `.splitlines()`) | 51.5 ms | **34.2 ms** | **1.51x** | Specialized `u8`/`u16` search + SWAR `splitlines` |
 | Stdlib boot (`import unittest, re, json, pathlib, subprocess, tempfile, sqlite3`) | 174.6 ms (35.8 MB RSS) | **50.2 ms** (**27.4 MB RSS**) | **3.5x** | **-23% max RSS**, **-30% peak footprint**, 4.6x fewer instructions |
+| `import json, re, unittest, typing, dataclasses, pathlib, logging`, with a heap image | 37.4 ms | **4.2 ms** | **9.0x** | CPython: 31.9 ms; private memory 18 → 2.2 MB |
+| `import pytest`, with a heap image | 86.6 ms | **6.2 ms** | **14.0x** | CPython: 89.0 ms; private memory 32 → 3.0 MB |
 | `--btest-worker` (20 sequential unittest modules, end-to-end) | 207.7 ms | **92.6 ms** | **2.24x** | `0.41 ms/module`, periodic `gc.collect()` |
 | Subprocess-heavy `git`/CLI unittest suite (23–27 tests) | 51.50 s | **3.39 s** | **15.2x** | CPython: 3.04 s; max RSS 109.3 → 99.8 MB (-9%) |
 | Multi-process CLI fixture unittest suite (48 tests) | 19.99 s | **6.20 s** | **3.22x** | User CPU 27.85 → 6.34 s (4.4x); max RSS 71.8 → 57.0 MB (-21%) |
@@ -76,7 +78,8 @@ against baseline `bpython` and CPython):
 Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
 
 - **Subprocess fast path (`src/ffi/posix_ext_shim.c`):** Replaced the 1,048,576-iteration `close(fd)` fallback loop on macOS (`RLIM_INFINITY`) with async-signal-safe `proc_pidinfo(PROC_PIDLISTFDS)` (macOS) and `/proc/self/fd` `SYS_getdents64` fallback (Linux when `close_range(2)` is unavailable), plus a macOS `posix_spawn()` fast path (`POSIX_SPAWN_CLOEXEC_DEFAULT` + `addchdir`/`addinherit_np`) that avoids `fork()` page-table duplication on common spawns.
-- **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it.
+- **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it and the heap images.
+- **Heap images (`src/vm/image.blood`, `image_host.blood`)** — The first start saves its heap to a private file in `$XDG_CACHE_HOME/bpython/images` or `$HOME/.cache/bpython/images`. Later starts map it instead of booting, with common standard library modules already loaded. After the first `import pytest` in a directory, pytest is stored too. Changed source files, a damaged file or another environment give a normal start. Images are renewed daily and take up to about 240 MB. Starts without `PYTHONHASHSEED` share one hash seed until then, so use `-R` or `PYTHONHASHSEED=random` for a server that hashes input from strangers. `BPYTHON_OFF=image` turns images off. See [DESIGN.md](DESIGN.md).
 - **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
 - **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates, and periodic GC hygiene in `--btest-worker`.
 
@@ -96,7 +99,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **504 / 504** passed on macOS `arm64` and Linux `x86_64` |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **515 / 515** passed on macOS `arm64`. Linux `x86_64`: 504 / 504 before the 11 heap image tests |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,337** usable on macOS `arm64` (94.5% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,320** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |

@@ -1,19 +1,14 @@
 /// Heap image: save the heap after start-up and map it at the next start.
 ///
-/// C0 stub. The signatures are fixed and `interpreter` in `src/main.blood`
-/// calls them from their final places. Every start is a normal start until
-/// `image_try_boot` returns true. `BPYTHON_OFF=image` skips all of them.
+/// Word addresses are indexes, so a saved heap works at every base address.
+/// `image_key` names all that the saved state depends on. `image_host.blood`
+/// has the file format and the system calls. An image also holds modules that
+/// are loaded already. They stay out of `sys.modules` until an import asks
+/// for them.
+///
+/// An image is never needed. Every failure here ends in a normal start, and
+/// `BPYTHON_OFF=image` skips all of it.
 namespace bpython
-
-/// System calls for image files. Add members here. `Sys` has the layer.
-pub shareable service ImageHost default ImageHost.Live {
-    /// Whether this host can map an image over the heap.
-    fn available() -> bool
-}
-
-pub layer ImageHost.Live : ImageHost {
-    fn available() -> bool { false }
-}
 
 /// Everything that must be equal for an image to fit this start.
 @derive(Copy, Eq)
@@ -23,7 +18,117 @@ pub struct ImageKey {
     flags: u64
     sites: u64
     uid: u64
+    /// 0 when this start may not use an image, else 1.
     layer: u64
+}
+
+/// The directory of stored modules in the heap, see "stored modules" below.
+/// 0 when the heap holds none.
+pub const G_IMAGE_DIR: u64 = 113
+
+/// Set only in the child that builds the image for a project's pytest. Its
+/// value is the parent's key and the directory that holds pytest.
+const IMAGE_BUILD_ENV: str = "BPYTHON_IMAGE_BUILD"
+/// `1` checks the sum of the whole image at each start and tells why an
+/// image was not made.
+const IMAGE_CHECK_ENV: str = "BPYTHON_IMAGE_CHECK"
+
+const IMAGE_SEED: u64 = 0x6270_7974_686F_6E31
+
+@overflow(wrap)
+fn img_mix(h: u64, v: u64) -> u64 {
+    let m = (h ^ v ^ 0x9E37_79B9_7F4A_7C15).mul_wide(0xA076_1D64_78BD_642F)
+    (m.hi ^ m.lo) + (h << 1 | h >> 63)
+}
+
+fn img_mix_text(h: u64, text: str) -> u64 {
+    let bytes: [u8] = text
+    let (a, _) = bpyc_hash_bytes(bytes, h, IMAGE_SEED)
+    img_mix(a, text.len())
+}
+
+/// Device, inode, size, change times: equal for a file nobody touched.
+/// Returns false when there is nothing at `path`.
+fn img_stamp(path: str, mut out: [u64; 7]) -> bool needs { Sys } {
+    let st: [i64; 13] = [0i64; 13]
+    let ok = try {
+        PosixExtHost.stat_at(-100i32, std.bytes.of_str(path).view_of(), 1i32,
+            mut st)? == 0
+    } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    let from: [u64; 7] = [2, 1, 6, 9, 10, 11, 12]
+    for i in 0..7u64 { out[i] = st_i64_to_u64(st[from[i]]) }
+    true
+}
+
+fn img_mix_path(h: u64, path: str) -> u64 needs { Sys } {
+    let stamp: [u64; 7] = [0u64; 7]
+    let r = img_mix_text(h, path)
+    if !img_stamp(path, mut stamp) { return img_mix(r, 1) }
+    for v in stamp { r = img_mix(r, v) }
+    r
+}
+
+/// Whether a start reads this variable before user code runs, or a stored
+/// module did when it was loaded.
+fn img_env_counts(name: str) -> bool {
+    if name == IMAGE_BUILD_ENV || name == IMAGE_CHECK_ENV { return false }
+    name.starts_with("PYTHON") || name.starts_with("_PYTHON")
+        || name.starts_with("BPYTHON") || name.starts_with("LC_")
+        || name == "LANG" || name == "LANGUAGE" || name == "TZ" || name == "HOME"
+}
+
+/// The directories whose new or lost entries change what `site` does.
+fn img_site_dirs(w: World, flags: u64) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let exe = std.sys.Process.self_path() ?? ""
+    out.push(path_join(path_dirname(exe), "lib/python3.12/site-packages"))
+    if (flags & CLIF_NO_USER_SITE) != 0 { return out }
+    let base = if (flags & CLIF_IGNORE_ENV) == 0 {
+        world_env_get(w, "PYTHONUSERBASE")
+    } else { "" }
+    if base.len() == 0 { base = path_join(world_env_get(w, "HOME"), ".local") }
+    out.push(path_join(base, "lib/python3.12/site-packages"))
+    out
+}
+
+fn img_sites_hash(w: World, flags: u64, invoked: str, stdlib: str) -> u64
+    needs { Sys } {
+    let h = img_mix_text(IMAGE_SEED, invoked)
+    for e in world_env_entries_bytes(w) {
+        let name = std.text.from_utf8_lossy(e.key.view_of())
+        if !img_env_counts(name) { continue }
+        h = img_mix_text(h, name)
+        let (a, b) = bpyc_hash_bytes(e.value.view_of(), h, IMAGE_SEED)
+        h = img_mix(a, b)
+    }
+    h = img_mix_path(h, "/etc/localtime")
+    h = img_mix_path(h, stdlib)
+    for dir in img_site_dirs(w, flags) { h = img_mix_path(h, dir) }
+    if (flags & CLIF_IGNORE_ENV) == 0 {
+        for part in world_env_get(w, "PYTHONPATH").split(":") {
+            if part.len() > 0 { h = img_mix_path(h, path_abs(part)) }
+        }
+    }
+    h
+}
+
+/// Whether the start would run code or read files that no key field covers.
+fn img_start_is_plain(w: World, flags: u64, invoked: str, first_path: str)
+    -> bool needs { Sys } {
+    // `interpreter` saves no image in isolated mode.
+    if (flags & CLIF_ISOLATED) != 0 || world_env_get(w, "BEXT_PATH").len() > 0 {
+        return false
+    }
+    // Who wants no compiled code in the cache directory wants no image.
+    if world_env_get(w, "BPYTHON_NO_BYTECODE_CACHE") == "1" { return false }
+    if (flags & CLIF_IGNORE_ENV) == 0
+        && world_env_get(w, "PYTHONHASHSEED") == "random" { return false }
+    if sys_pyvenv_home(invoked).len() > 0 { return false }
+    if (flags & CLIF_SAFE_PATH) != 0 { return true }
+    let dir = if first_path.len() > 0 { first_path } else { "." }
+    !path_exists(path_join(dir, "site.py"))
+        && !path_exists(path_join(dir, "site/__init__.py"))
 }
 
 /// The key for this start. `flags` is the `G_CLI_FLAGS` word, `invoked` the
@@ -31,23 +136,136 @@ pub struct ImageKey {
 /// The heap is still empty here, so read settings from `w.env`.
 pub fn image_key(w: World, flags: u64, optimize: u64, invoked: str,
     first_path: str) -> ImageKey needs { Sys } {
-    ImageKey { build: 0, stdlib: 0, flags, sites: 0, uid: 0, layer: 0 }
+    let none = ImageKey { build: 0, stdlib: 0, flags, sites: 0, uid: 0, layer: 0 }
+    if switched_off(w, OFF_IMAGE) || img_cache_dir(w).len() == 0
+        || !img_start_is_plain(w, flags, invoked, first_path) { return none }
+    let stdlib = locate_stdlib(w, invoked, (flags & CLIF_IGNORE_ENV) != 0)
+    if stdlib.len() == 0 { return none }
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() == 0 { return none }
+    let uid = img_mix(FcntlHost.getuid().to_u64(), FcntlHost.geteuid().to_u64())
+    uid = img_mix(uid, FcntlHost.getgid().to_u64())
+    ImageKey {
+        build: img_mix_path(img_mix_text(IMAGE_SEED, BUILD_COMMIT), exe),
+        stdlib: img_mix_text(IMAGE_SEED, stdlib),
+        flags: flags | optimize << 32,
+        sites: img_sites_hash(w, flags, invoked, stdlib),
+        uid: img_mix(uid, FcntlHost.getegid().to_u64()),
+        layer: 1,
+    }
 }
+
+fn img_key_hash(key: ImageKey) -> u64 {
+    let h = img_mix(IMAGE_SEED, IMAGE_VERSION)
+    for v in [key.build, key.stdlib, key.flags, key.sites, key.uid, key.layer] {
+        h = img_mix(h, v)
+    }
+    h
+}
+
+// ---- files ---------------------------------------------------------------
+
+/// The directory for images, or "" when the environment names none.
+fn img_cache_dir(w: World) -> str {
+    let xdg = world_env_get(w, "XDG_CACHE_HOME")
+    if xdg.starts_with("/") { return "$xdg/bpython/images" }
+    let home = world_env_get(w, "HOME")
+    if home.starts_with("/") { "$home/.cache/bpython/images" } else { "" }
+}
+
+/// An image with the standard library alone serves every directory. One with
+/// pytest belongs to the working directory, as projects have their own.
+fn img_file(dir: str, key: ImageKey, pytest: bool) -> str needs { Sys } {
+    let b = std.bytes.Bytes.with_capacity(dir.len() + 48)
+    b.push_str(dir)
+    b.push_str("/v$IMAGE_VERSION-")
+    bpyc_hex16(mut b, img_key_hash(key))
+    if pytest {
+        b.push_byte('-')
+        bpyc_hex16(mut b, img_mix_text(IMAGE_SEED, path_cwd()))
+    }
+    b.push_str(".img")
+    b.to_str() ?? ""
+}
+
+fn img_checks(w: World) -> bool { world_env_get(w, IMAGE_CHECK_ENV) == "1" }
+
+/// Tells why there is no new image, for `BPYTHON_IMAGE_CHECK=1`.
+fn img_tell(w: World, why: str) needs { Sys } {
+    if img_checks(w) { std.sys.Stdio.eprintln("bpython: no heap image: $why") }
+}
+
+// ---- start from an image -------------------------------------------------
 
 /// Maps the image for `key` over the empty heap and restores the registers
 /// of `t`. Returns false, with `w` and `t` unchanged, when there is none.
 /// On true the caller skips `runtime_init`, the core boot and `site`.
 pub fn image_try_boot(w: World, mut t: Thread, key: ImageKey) -> bool
     needs { Sys, ImageHost } {
-    ImageHost.available()
+    if key.layer == 0 || !ImageHost.available()
+        || ld(w, G_HEAP_TOP) != 0
+        || world_env_get(w, IMAGE_BUILD_ENV).len() > 0 { return false }
+    let dir = img_cache_dir(w)
+    if !image_dir_is_private(dir) { return false }
+    for pytest in [true, false] {
+        if img_boot_file(w, mut t, img_file(dir, key, pytest), key) { return true }
+    }
+    false
 }
 
-/// Replaces the saved process state after a boot from an image: `argv`, the
-/// environment, standard streams, random state, clocks and thread identity.
-/// The caller then decodes the raw arguments and adds `sys.path[0]`.
+priv fn img_boot_file(w: World, mut t: Thread, path: str, key: ImageKey) -> bool
+    needs { Sys, ImageHost } {
+    let (fd, head) = image_open(w, path, key)
+    if fd < 0i32 { return false }
+    defer ImageHost.close(fd)
+    let base = img_base(w)
+    if !image_map(w, fd, base, head, img_checks(w)) { return false }
+    st(w, G_HEAP_END, w.mem.len())
+    t.asp = head.asp
+    t.aend = head.aend
+    t.state_node = head.state_node
+    t.locals_dict = head.locals_dict
+    t.current_context = Val { bits: head.context }
+    true
+}
+
+/// Replaces the saved process state after a boot from an image: `argv`,
+/// standard streams and thread identity. The caller then decodes the raw
+/// arguments and adds `sys.path[0]`. State that belongs to a stored module,
+/// like `os.environ` and the random seed, is set when it is published.
 pub fn image_refresh(w: World, mut t: Thread, argv: [str])
     needs { Sys } fails { PyErr } {
-    fail runtime_error(w, mut t, "a heap image cannot be refreshed yet")
+    thread_fork_reset_state(w, mut t)
+    let d = ld(w, G_SYS_DICT)
+    let orig = sys_argv(w, mut t, argv)
+    dict_put_text(w, mut t, d, "orig_argv", orig)
+    let args = sys_argv(w, mut t, argv)
+    dict_put_text(w, mut t, d, "argv", args)
+    sys_init_stdio(w, mut t, false)
+    st(w, G_FINALIZE_NEEDED, 0)
+    // A normal start runs the real `site` when the program comes from stdin.
+    let stdin = argv.len() == 0 || argv[0] == "" || argv[0] == "-"
+    if !stdin || (ld(w, G_CLI_FLAGS) & CLIF_NO_SITE) != 0 { return }
+    let m = try { import_module(w, mut t, "site")? } catch {
+        PyErr { .. } => {
+            if !is_instance_plain(w, t.exc, T_MODULE_NOT_FOUND_ERROR) {
+                fail PyErr {}
+            }
+            err_clear(w, mut t)
+            NULL
+        }
+    }
+    decref(w, mut t, m)
+}
+
+// ---- save ----------------------------------------------------------------
+
+/// What one new image holds: the standard library modules, and pytest from
+/// `site` when that is not "".
+struct ImagePlan {
+    path: str
+    site: str
+    key: ImageKey
 }
 
 /// Saves the heap for later starts with the same key. Returns its size in
@@ -55,6 +273,1219 @@ pub fn image_refresh(w: World, mut t: Thread, argv: [str])
 /// `sys.path[0]` and before any user code. A failure must stay silent.
 pub fn image_save(w: World, mut t: Thread, key: ImageKey) -> i64
     needs { Sys, ImageHost } {
-    if !ImageHost.available() { return 0 }
+    if key.layer == 0 || switched_off(w, OFF_IMAGE) || !ImageHost.available()
+        || !image_world_is_plain(w, t) || ld(w, G_IMAGE_DIR) != 0 { return 0 }
+    let site = ""
+    let order = world_env_get(w, IMAGE_BUILD_ENV)
+    if order.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        bpyc_hex16(mut b, img_key_hash(key))
+        b.push_byte(':')
+        let own = b.to_str() ?? ""
+        if !order.starts_with(own) {
+            img_tell(w, "the key of the builder differs")
+            return 0
+        }
+        site = "${order[own.len()..]}"
+    }
+    let dir = img_cache_dir(w)
+    if !image_dir_make(dir) { return 0 }
+    let plan = ImagePlan { path: img_file(dir, key, site.len() > 0), site, key }
+    let words = img_save_as(w, mut t, plan)
+    if words > 0 { image_prune(dir) }
+    words.to_i64()
+}
+
+priv fn img_save_as(w: World, mut t: Thread, plan: ImagePlan) -> u64
+    needs { Sys, ImageHost } {
+    let skip = "${plan.path}.skip"
+    if image_file_age(skip) < IMAGE_MAX_AGE { return 0 }
+    let base = img_base(w)
+    if base == 0 { img_tell(w, "the heap was not found"); return 0 }
+    let tmp = "${plan.path}.tmp"
+    let fd = image_create(tmp)
+    // Another process makes the same image now.
+    if fd < 0i32 { return 0 }
+    let why = image_mods_build(w, mut t, plan.site, img_key_hash(plan.key))
+    let words: u64 = 0
+    if why.len() == 0 {
+        words = img_write(w, mut t, fd, base, plan.key)
+        if words == 0 { why = "the file was not written" }
+    }
+    ImageHost.close(fd)
+    if words > 0 && image_rename(tmp, plan.path) { return words }
+    image_unlink(tmp)
+    img_tell(w, why)
+    // Do not pay for the attempt at each start.
+    let mark = image_create(skip)
+    if mark >= 0i32 { ImageHost.close(mark) }
     0
+}
+
+/// Writes the heap as a new process must find it: with no free blocks, as
+/// new objects in old pages would copy those pages, and with no pending
+/// work. The live heap is as before afterwards.
+priv fn img_write(w: World, mut t: Thread, fd: i32, base: u64, key: ImageKey)
+    -> u64 needs { Sys, ImageHost } {
+    drain_trash(w, mut t)
+    if t.alloc_blocks != 0 {
+        let _ = mem_add(w, G_ALLOC_BLOCKS, st_i64_to_u64(t.alloc_blocks))
+        t.alloc_blocks = 0
+    }
+    let tab = ld(w, G_GLOBAL_FREE)
+    let heads: Vec<u64> = [ld(w, tab + c) for c in 0..N_SIZE_CLASSES]
+    let globals: [u64; 3] = [G_BUMP_FREE, G_EVAL_BREAKER, G_HEAP_TOP]
+    let saved: Vec<u64> = [ld(w, g) for g in globals]
+    mem_fill(w, tab, N_SIZE_CLASSES, 0)
+    st(w, G_BUMP_FREE, 0)
+    st(w, G_EVAL_BREAKER, 0)
+    let words = (saved[2] + IMAGE_GRAIN - 1) / IMAGE_GRAIN * IMAGE_GRAIN
+    st(w, G_HEAP_TOP, words)
+    let head = ImageHeader {
+        key, words,
+        off: IMAGE_PAGE + base % IMAGE_PAGE,
+        created: std.sys.Clock.wall().ns,
+        asp: t.asp, aend: t.aend, state_node: t.state_node,
+        locals_dict: t.locals_dict, context: t.current_context.bits,
+        sum: image_sum(w, words),
+    }
+    let ok = words <= w.mem.len() && image_write(fd, base, head)
+    for i in 0..3u64 { st(w, globals[i], saved[i]) }
+    for c in 0..N_SIZE_CLASSES { st(w, tab + c, heads[c]) }
+    if ok { words } else { 0 }
+}
+
+// ---- pytest --------------------------------------------------------------
+
+/// Called after a start from an image had to load pytest in the normal way.
+/// Has a child process make an image that holds this pytest, and waits for
+/// it: no process stays behind. This happens once for a project.
+pub fn image_learn_pytest(w: World, mut t: Thread, m: Val) needs { Sys } {
+    let dir = ld(w, G_IMAGE_DIR)
+    if dir == 0 || !image_world_is_plain(w, t) { return }
+    let file = image_module_file(w, mut t, m)
+    if !file.ends_with("/pytest/__init__.py") { return }
+    let site = path_dirname(path_dirname(file))
+    let flags = ld(w, G_CLI_FLAGS)
+    let known = CLIF_HASH_RAND | CLIF_UTF8_MODE | CLIF_NO_SITE
+        | CLIF_NO_USER_SITE | CLIF_IGNORE_ENV | CLIF_SAFE_PATH
+    if (flags & ~known) != 0 { return }
+    // A handler for child signals would see a child that it does not know.
+    let sigchld = if FcntlHost.is_darwin() != 0 { 20 } else { 17 }
+    if sig_disposition_kind(w, sigchld) != 0 { return }
+    let exe = sys_get(w, mut t, S_EXECUTABLE)
+    defer decref(w, mut t, exe)
+    let real = std.sys.Process.self_path() ?? ""
+    if real.len() == 0 || !is_exact(w, exe, T_STR) { return }
+    let cache = img_cache_dir(w)
+    let b = std.bytes.Bytes.new()
+    bpyc_hex16(mut b, image_dir_key(w, dir))
+    let own = b.to_str() ?? ""
+    let path = "$cache/v$IMAGE_VERSION-$own-"
+    let c = std.bytes.Bytes.new()
+    bpyc_hex16(mut c, img_mix_text(IMAGE_SEED, path_cwd()))
+    path = "$path${c.to_str() ?? ""}.img"
+    // It is there and did not help. Do not make it again and again.
+    if image_file_age(path) < IMAGE_RETRY_NS
+        || image_file_age("$path.skip") < IMAGE_MAX_AGE { return }
+    let args: Vec<str> = [str_text(w, exe.bits)]
+    let options: [(u64, str); 4] = [
+        (CLIF_NO_SITE, "-S"), (CLIF_NO_USER_SITE, "-s"),
+        (CLIF_IGNORE_ENV, "-E"), (CLIF_SAFE_PATH, "-P"),
+    ]
+    for (bit, text) in options {
+        if (flags & bit) != 0 { args.push("$text") }
+    }
+    for _ in 0..ld(w, G_OPTIMIZE) { args.push("-O") }
+    args.push("-c")
+    args.push("pass")
+    image_run_builder(w, real, args, "$IMAGE_BUILD_ENV=$own:$site")
+}
+
+// ---- stored modules ------------------------------------------------------
+//
+// An image holds modules that are loaded but hidden. The directory has one
+// node for each: the module, what its body did in order, and the file it
+// came from. Importing such a name repeats the steps: the module and all it
+// imported appear in `sys.modules` in the order of a real import, with the
+// same exit functions, fork hooks and codec search functions. If a file
+// changed, another module would be found first, or something already took a
+// place, the whole import runs in the normal way.
+
+/// The directory while modules are recorded, else 0.
+pub const G_IMAGE_REC: u64 = 114
+
+// The directory, one block.
+const IMD_NODES: u64 = 0
+const IMD_COUNT: u64 = 1
+const IMD_STEPS: u64 = 2
+const IMD_NSTEPS: u64 = 3
+const IMD_INDEX: u64 = 4       // dict: name -> node number + 1
+const IMD_STACK: u64 = 5       // nodes whose bodies run now
+const IMD_DEPTH: u64 = 6
+const IMD_BAD: u64 = 7         // str: why there can be no image
+const IMD_START: u64 = 8       // wall clock, nanoseconds
+const IMD_GCD: u64 = 9
+const IMD_REPR: u64 = 10
+const IMD_SENTINEL: u64 = 11   // the main thread's `_thread._set_sentinel`
+const IMD_IMPORT: u64 = 12     // the original `builtins.__import__`
+const IMD_KEY: u64 = 13
+const IMD_SEEN: u64 = 14       // entries of sys.modules already noted
+const IMD_LISTS: u64 = 15      // 5 words: lengths already noted
+const IMD_ROOTS: u64 = 20      // 2 words: str, where top-level modules are
+const IMD_BOOT: u64 = 22       // 2 words: the two dicts of importlib's core
+const IMD_WORDS: u64 = 24
+
+const IMAGE_MAX_NODES: u64 = 1_500
+const IMAGE_MAX_STEPS: u64 = 12_000
+
+// A node.
+const IMN_NAME: u64 = 0
+const IMN_MODULE: u64 = 1      // 0 for a file without a module of its own
+const IMN_STATE: u64 = 2
+const IMN_FIRST: u64 = 3
+const IMN_LAST: u64 = 4
+const IMN_PARENT: u64 = 5      // node number + 1 of the package, or 0
+const IMN_FILE: u64 = 6        // str, or 0 for a built-in module
+const IMN_STAMP: u64 = 7       // 7 words, see img_stamp
+const IMN_ROOT: u64 = 14
+const IMN_FINALIZE: u64 = 15
+const IMN_WORDS: u64 = 16
+
+const IMS_RUNNING: u64 = 1
+const IMS_LOADED: u64 = 2
+const IMS_MISSING: u64 = 3     // the import failed
+const IMS_PUBLIC: u64 = 4
+
+const IMR_SITE: u64 = 1        // 0 is the standard library
+const IMR_NONE: u64 = 2
+
+// A step: kind, two values, the next step.
+const IMK_IMPORT: u64 = 1      // node
+const IMK_ALIAS: u64 = 2       // sys.modules key, value
+const IMK_HOOK: u64 = 3        // list number, item
+const IMK_BIND: u64 = 4        // node of the package, what it had there
+const IMK_SYS: u64 = 5         // attribute of sys, value
+const IMK_BUILTINS: u64 = 6    // attribute of builtins, value
+const IMK_BOOT: u64 = 7        // attribute of _frozen_importlib, value
+const IMK_BOOT_FILES: u64 = 8  // attribute of _frozen_importlib_external, value
+const IMK_WORDS: u64 = 4
+
+// Lists that a module body adds to. The last two belong to importlib.
+const IML_CODECS: u64 = 4
+const IML_META_PATH: u64 = 5
+const IML_PATH_HOOKS: u64 = 6
+
+/// Built-in modules that importlib loads without `import_module`, in its
+/// order. They follow `_imp`.
+const IMAGE_BOOT_NATIVES: [str; 6] = [
+    "_io", "_warnings", "marshal", "posix", "_thread", "_weakref",
+]
+const IMAGE_BOOT_FILES: [str; 3] = [
+    "importlib/_bootstrap.py", "importlib/_bootstrap_external.py", "zipimport.py",
+]
+const IMAGE_MODULES: [str; 31] = [
+    "json", "re", "unittest", "typing", "dataclasses", "pathlib", "logging",
+    "collections.abc", "functools", "itertools", "math", "string", "random",
+    "datetime", "copy", "glob", "textwrap", "argparse", "inspect", "traceback",
+    "warnings", "contextlib", "importlib.util", "runpy", "subprocess",
+    "tempfile", "shutil", "io", "struct", "bisect", "encodings.utf_8",
+]
+
+/// Whether imports now do only what a stored module can repeat: one thread,
+/// and nobody who watches calls, lines, allocations or audit events.
+fn image_world_is_plain(w: World, t: Thread) -> bool {
+    !world_shared_acq(w) && is_main_thread(w, t) && !audit_active(w)
+        && ld(w, G_MON_ACTIVE) == 0 && ld(w, G_TM_ACTIVE) == 0
+        && t.trace_func.bits == 0 && t.profile_func.bits == 0
+}
+
+fn image_dir_key(w: World, dir: u64) -> u64 { ld(w, dir + IMD_KEY) }
+
+fn imd_node(w: World, dir: u64, i: u64) -> u64 {
+    ld(w, dir + IMD_NODES) + i * IMN_WORDS
+}
+
+/// The address of step `s`, a number from `IMN_FIRST` or the step before.
+fn imd_step(w: World, dir: u64, s: u64) -> u64 {
+    ld(w, dir + IMD_STEPS) + s * IMK_WORDS
+}
+
+/// The number of the node for `name` plus one, or 0. An alias, like
+/// `os.path`, has the node of the module that made it.
+fn imd_find(w: World, mut t: Thread, dir: u64, name: str) -> u64 needs { Sys } {
+    let k = str_new(w, mut t, name)
+    let v = dict_get_str(w, t, ld(w, dir + IMD_INDEX), k)
+    decref(w, mut t, k)
+    if v.is_int() { v.int().to_u64() } else { 0 }
+}
+
+/// Keeps the first reason why there can be no image.
+fn imd_bad(w: World, mut t: Thread, dir: u64, why: str) needs { Sys } {
+    if ld(w, dir + IMD_BAD) != 0 { return }
+    st(w, dir + IMD_BAD, str_new(w, mut t, why).bits)
+}
+
+fn imd_note(w: World, mut t: Thread, dir: u64, node: u64, kind: u64, a: u64,
+    b: Val) needs { Sys } {
+    let s = ld(w, dir + IMD_NSTEPS)
+    if s >= IMAGE_MAX_STEPS { imd_bad(w, mut t, dir, "too many steps"); return }
+    st(w, dir + IMD_NSTEPS, s + 1)
+    let at = imd_step(w, dir, s)
+    st(w, at, kind)
+    st(w, at + 1, a)
+    stv(w, at + 2, newref(w, t, b))
+    let n = imd_node(w, dir, node)
+    if ld(w, n + IMN_LAST) == 0 { st(w, n + IMN_FIRST, s) } else {
+        st(w, imd_step(w, dir, ld(w, n + IMN_LAST)) + 3, s)
+    }
+    st(w, n + IMN_LAST, s)
+}
+
+/// Adds a node and returns its number.
+fn imd_add(w: World, mut t: Thread, dir: u64, name: str, parent: u64) -> u64
+    needs { Sys } {
+    let i = ld(w, dir + IMD_COUNT)
+    if i >= IMAGE_MAX_NODES { imd_bad(w, mut t, dir, "too many modules"); return 0 }
+    st(w, dir + IMD_COUNT, i + 1)
+    let n = imd_node(w, dir, i)
+    let key = intern_new(w, mut t, name)
+    stv(w, n + IMN_NAME, key)
+    st(w, n + IMN_STATE, IMS_RUNNING)
+    st(w, n + IMN_PARENT, parent)
+    st(w, n + IMN_ROOT, IMR_NONE)
+    dict_set_str(w, mut t, ld(w, dir + IMD_INDEX), key, imm(i.to_i64() + 1))
+    i
+}
+
+/// A list that module bodies add to, or 0 while nobody made it.
+fn imd_list(w: World, mut t: Thread, which: u64) -> u64 needs { Sys } {
+    if which == 0 { return ld(w, G_ATEXIT_LIST) }
+    if which < IML_CODECS { return ld(w, G_ATFORK_BEFORE + which - 1) }
+    if which == IML_CODECS {
+        let reg = ld(w, G_CODEC_REGISTRY)
+        return if reg == 0 { 0 } else { tuple_get(w, reg, CREG_PATH).bits }
+    }
+    let name = if which == IML_META_PATH { S_META_PATH } else { S_PATH_HOOKS }
+    let l = sys_get(w, mut t, name)
+    decref(w, mut t, l)
+    if is_exact(w, l, T_LIST) { l.bits } else { 0 }
+}
+
+// ---- recording -----------------------------------------------------------
+
+/// Notes what the running module body did since the last look.
+fn imd_look(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    let depth = ld(w, dir + IMD_DEPTH)
+    if depth == 0 { return }
+    let top = ld(w, ld(w, dir + IMD_STACK) + depth - 1)
+    for which in 0..IML_META_PATH {
+        let l = imd_list(w, mut t, which)
+        if l == 0 { continue }
+        let seen = ld(w, dir + IMD_LISTS + which)
+        let n = list_len(w, l)
+        if n < seen { imd_bad(w, mut t, dir, "a module removed an exit function") }
+        for i in seen..n {
+            imd_note(w, mut t, dir, top, IMK_HOOK, which, list_get(w, l, i))
+        }
+        st(w, dir + IMD_LISTS + which, n)
+    }
+    let mods = ld(w, G_SYS_MODULES)
+    let index = ld(w, dir + IMD_INDEX)
+    let n = dict_nentries(w, mods)
+    // A table that was rebuilt has other positions.
+    let from = if n < ld(w, dir + IMD_SEEN) { 0 } else { ld(w, dir + IMD_SEEN) }
+    for i in from..n {
+        let e = dict_entry_at(w, mods, i)
+        if e == 0 { continue }
+        let key = ldv(w, e + E_KEY)
+        let value = ldv(w, e + E_VALUE)
+        if !is_exact(w, key, T_STR) || dict_has_str(w, index, key) { continue }
+        if image_is_module(w, value) && top != 0
+            && !imd_knows(w, dir, value) {
+            imd_bad(w, mut t, dir, "${str_text(w, key.bits)} came from no import")
+        }
+        dict_set_str(w, mut t, index, key, imm(top.to_i64() + 1))
+        imd_note(w, mut t, dir, top, IMK_ALIAS, key.bits, value)
+    }
+    st(w, dir + IMD_SEEN, n)
+}
+
+/// Whether a module in `sys.modules` belongs to a node.
+fn imd_knows(w: World, dir: u64, m: Val) -> bool {
+    for i in 0..ld(w, dir + IMD_COUNT) {
+        if ld(w, imd_node(w, dir, i) + IMN_MODULE) == m.bits { return true }
+    }
+    for s in 1..ld(w, dir + IMD_NSTEPS) {
+        let at = imd_step(w, dir, s)
+        if ld(w, at) == IMK_ALIAS && ld(w, at + 2) == m.bits { return true }
+    }
+    // A running module has no address in its node yet.
+    for d in 0..ld(w, dir + IMD_DEPTH) {
+        let n = imd_node(w, dir, ld(w, ld(w, dir + IMD_STACK) + d))
+        let key = ldv(w, n + IMN_NAME)
+        let e = dict_find_str(w, ld(w, G_SYS_MODULES), key.bits, str_hash(w, key.bits))
+        if e != 0 && ld(w, e + E_VALUE) == m.bits { return true }
+    }
+    false
+}
+
+fn imd_push(w: World, dir: u64, node: u64) {
+    let depth = ld(w, dir + IMD_DEPTH)
+    st(w, ld(w, dir + IMD_STACK) + depth, node)
+    st(w, dir + IMD_DEPTH, depth + 1)
+}
+
+fn imd_pop(w: World, dir: u64) { st(w, dir + IMD_DEPTH, ld(w, dir + IMD_DEPTH) - 1) }
+
+/// The import system while modules are recorded: a normal import, and a node
+/// for each module with the steps of its body.
+pub fn image_record(w: World, mut t: Thread, name: str) -> Val
+    needs { Sys } fails { PyErr } {
+    let dir = ld(w, G_IMAGE_REC)
+    if name == "sys" || name == "builtins" || name == "__main__"
+        || ld(w, dir + IMD_BAD) != 0 {
+        return import_module_now(w, mut t, name)?
+    }
+    imd_look(w, mut t, dir)
+    let parent_name = mod_parent(name)
+    let parent: u64 = 0
+    if parent_name.len() > 0 {
+        let p = image_record(w, mut t, parent_name)?
+        decref(w, mut t, p)
+        parent = imd_find(w, mut t, dir, parent_name)
+    }
+    let known = imd_find(w, mut t, dir, name)
+    let depth = ld(w, dir + IMD_DEPTH)
+    let node = if known != 0 { known - 1 } else {
+        imd_add(w, mut t, dir, name, parent)
+    }
+    if depth > 0 {
+        let top = ld(w, ld(w, dir + IMD_STACK) + depth - 1)
+        imd_note(w, mut t, dir, top, IMK_IMPORT, node, NULL)
+        if top == 0 && name == "_imp" {
+            for native in IMAGE_BOOT_NATIVES {
+                let i = imd_find(w, mut t, dir, native)
+                if i != 0 { imd_note(w, mut t, dir, 0, IMK_IMPORT, i - 1, NULL) }
+            }
+        }
+    }
+    let n = imd_node(w, dir, node)
+    if known != 0 {
+        let m = import_module_now(w, mut t, name)?
+        if ld(w, n + IMN_STATE) == IMS_MISSING {
+            imd_bad(w, mut t, dir, "$name was missing and then was not")
+        }
+        return m
+    }
+    // The package gets the module as an attribute. While its own body runs,
+    // that is part of the body. Later it must wait for the import.
+    let late = parent != 0 && ld(w, imd_node(w, dir, parent - 1) + IMN_STATE) == IMS_LOADED
+    let before = if late { imd_attr(w, mut t, dir, parent - 1, mod_tail(name)) } else { NULL }
+    defer decref(w, mut t, before)
+    let needed = ld(w, G_FINALIZE_NEEDED)
+    st(w, G_FINALIZE_NEEDED, 0)
+    imd_push(w, dir, node)
+    let m = try { import_module_now(w, mut t, name)? } catch {
+        PyErr { .. } => {
+            imd_look(w, mut t, dir)
+            imd_pop(w, dir)
+            st(w, n + IMN_STATE, IMS_MISSING)
+            st(w, n + IMN_FINALIZE, ld(w, G_FINALIZE_NEEDED))
+            st(w, G_FINALIZE_NEEDED, needed | ld(w, G_FINALIZE_NEEDED))
+            fail PyErr {}
+        }
+    }
+    imd_look(w, mut t, dir)
+    imd_pop(w, dir)
+    st(w, n + IMN_FINALIZE, ld(w, G_FINALIZE_NEEDED))
+    st(w, G_FINALIZE_NEEDED, needed | ld(w, G_FINALIZE_NEEDED))
+    stv(w, n + IMN_MODULE, newref(w, t, m))
+    st(w, n + IMN_STATE, IMS_LOADED)
+    if late { imd_note(w, mut t, dir, node, IMK_BIND, parent - 1, before) }
+    imd_locate(w, mut t, dir, node, name, m)
+    m
+}
+
+/// An attribute in the dict of a node's module, or NULL.
+fn imd_attr(w: World, mut t: Thread, dir: u64, node: u64, name: str) -> Val
+    needs { Sys } {
+    let m = ldv(w, imd_node(w, dir, node) + IMN_MODULE)
+    if !image_is_module(w, m) {
+        imd_bad(w, mut t, dir, "the package of $name is no module")
+        return NULL
+    }
+    image_attr(w, mut t, m, name)
+}
+
+/// True for a module, also for one of a subclass that a body put in its own
+/// place.
+fn image_is_module(w: World, m: Val) -> bool {
+    m.is_ptr() && type_is_subtype(w, type_of(w, m), T_MODULE)
+}
+
+fn image_attr(w: World, mut t: Thread, m: Val, name: str) -> Val needs { Sys } {
+    if !image_is_module(w, m) { return NULL }
+    let k = str_new(w, mut t, name)
+    let v = dict_get_str(w, t, module_dict(w, mut t, m.bits), k)
+    decref(w, mut t, k)
+    v
+}
+
+/// The `__file__` of a module, or "".
+fn image_module_file(w: World, mut t: Thread, m: Val) -> str needs { Sys } {
+    let v = image_attr(w, mut t, m, "__file__")
+    defer decref(w, mut t, v)
+    if is_exact(w, v, T_STR) { str_text(w, v.bits) } else { "" }
+}
+
+/// Notes the file of a loaded module and where the search found it.
+fn imd_locate(w: World, mut t: Thread, dir: u64, node: u64, name: str, m: Val)
+    needs { Sys } {
+    let n = imd_node(w, dir, node)
+    let file = image_module_file(w, mut t, m)
+    if file.len() == 0 {
+        if !native_module_names().contains(name) {
+            imd_bad(w, mut t, dir, "$name has no file")
+        }
+        return
+    }
+    if name.starts_with("multiprocessing") {
+        imd_bad(w, mut t, dir, "$name has a secret for each process")
+    }
+    imd_stamp(w, mut t, dir, node, file)
+    if ld(w, n + IMN_PARENT) != 0 { return }
+    let at = path_dirname(file)
+    if file.ends_with("/__init__.py") { at = path_dirname(at) }
+    for r in 0..2u64 {
+        let root = ld(w, dir + IMD_ROOTS + r)
+        if root != 0 && str_is(w, root, at) { st(w, n + IMN_ROOT, r); return }
+    }
+    imd_bad(w, mut t, dir, "$name came from $at")
+}
+
+fn imd_stamp(w: World, mut t: Thread, dir: u64, node: u64, file: str)
+    needs { Sys } {
+    let n = imd_node(w, dir, node)
+    let stamp: [u64; 7] = [0u64; 7]
+    // A file that changes now could have been read before the change.
+    let limit = (ldi(w, dir + IMD_START) / 1_000_000_000 - 2).to_u64()
+    if !img_stamp(file, mut stamp) || stamp[3] >= limit || stamp[5] >= limit {
+        imd_bad(w, mut t, dir, "$file is too new")
+    }
+    for i in 0..7u64 { st(w, n + IMN_STAMP + i, stamp[i]) }
+    st(w, n + IMN_FILE, str_new(w, mut t, file).bits)
+}
+
+// ---- building ------------------------------------------------------------
+
+/// The entries of a dict with str keys, with references.
+fn image_items(w: World, t: Thread, d: u64) -> Vec<(Val, Val)> {
+    let out: Vec<(Val, Val)> = []
+    for i in 0..dict_nentries(w, d) {
+        let e = dict_entry_at(w, d, i)
+        if e == 0 { continue }
+        out.push((newref(w, t, ldv(w, e + E_KEY)), newref(w, t, ldv(w, e + E_VALUE))))
+    }
+    out
+}
+
+/// Entries of `now` that `before` lacks or has with another value.
+fn image_changes(before: [(Val, Val)], now: [(Val, Val)]) -> Vec<(Val, Val)> {
+    let out: Vec<(Val, Val)> = []
+    for (k, v) in now {
+        let same = for (bk, bv) in before {
+            if bk == k { break bv == v }
+        } else { false }
+        if !same { out.push((k, v)) }
+    }
+    out
+}
+
+/// Gives a dict its entries from `before` again.
+fn image_put_back(w: World, mut t: Thread, d: u64, before: [(Val, Val)])
+    needs { Sys } {
+    let now = image_items(w, t, d)
+    for (k, _) in image_changes(before, now) {
+        let old = for (bk, bv) in before { if bk == k { break bv } } else { NULL }
+        if old.bits == 0 { let _ = dict_del_str(w, mut t, d, k) } else {
+            dict_set_str(w, mut t, d, k, old)
+        }
+    }
+}
+
+/// Loads the modules for an image and hides them again. Returns "" when the
+/// heap is ready to be saved, and else the reason why not. The process can go
+/// on in both cases.
+pub fn image_mods_build(w: World, mut t: Thread, site: str, key: u64) -> str
+    needs { Sys } {
+    let mods = ld(w, G_SYS_MODULES)
+    let path = sys_get(w, mut t, S_PATH)
+    defer decref(w, mut t, path)
+    let stdlib = path_abs(stdlib_dir(w, mut t))
+    if dict_len(w, mods) > 3 || ld(w, G_IMPORTLIB_READY) != 0
+        || ld(w, G_CODEC_REGISTRY) != 0 || t.sentinel_lock.bits != 0
+        || t.exc.bits != 0 || t.frame != 0 || !is_exact(w, path, T_LIST) {
+        return "this start loaded modules itself"
+    }
+    for which in 0..IML_CODECS {
+        let l = imd_list(w, mut t, which)
+        if l != 0 && list_len(w, l) != 0 { return "this start has exit functions" }
+    }
+    let gc: [u64; 6] = [G_GC_ENABLED, G_GC_COUNT0, G_GC_COUNT1, G_GC_COUNT2,
+        G_GC_LONG_LIVED_PENDING, G_GC_LONG_LIVED_TOTAL]
+    let gc_before: Vec<u64> = [ld(w, g) for g in gc]
+    st(w, G_GC_ENABLED, 0)
+    let base = image_items(w, t, mods)
+    let sys_before = image_items(w, t, ld(w, G_SYS_DICT))
+    let builtins_before = image_items(w, t, ld(w, G_BUILTINS))
+    // Modules come from the library alone, not from PYTHONPATH.
+    let entries: Vec<Val> = []
+    for i in 0..list_len(w, path.bits) {
+        entries.push(newref(w, t, list_get(w, path.bits, i)))
+    }
+    let roots: Vec<Val> = [str_new(w, mut t, stdlib)]
+    if site.len() > 0 { roots.push(str_new(w, mut t, site)) }
+    list_splice(w, mut t, path.bits, 0, entries.len(), roots)
+
+    let dir = imd_new(w, mut t, key)
+    for i in 0..roots.len() { st(w, dir + IMD_ROOTS + i, newref(w, t, roots[i]).bits) }
+    for (k, _) in base { dict_set_str(w, mut t, ld(w, dir + IMD_INDEX), k, NONE) }
+    st(w, dir + IMD_SEEN, dict_nentries(w, mods))
+    st(w, G_IMAGE_REC, dir)
+    imd_load_importlib(w, mut t, dir, stdlib, sys_before, builtins_before)
+    // The package `importlib` gives its two core modules other names.
+    let core: Vec<Vec<(Val, Val)>> = [
+        image_items(w, t, ld(w, dir + IMD_BOOT)),
+        image_items(w, t, ld(w, dir + IMD_BOOT + 1)),
+    ]
+    imd_load(w, mut t, dir, "importlib")
+    let package = imd_find(w, mut t, dir, "importlib")
+    for c in 0..2u64 {
+        let now = image_items(w, t, ld(w, dir + IMD_BOOT + c))
+        for (k, v) in image_changes(core[c], now) {
+            if package != 0 {
+                imd_note(w, mut t, dir, package - 1, IMK_BOOT + c, k.bits, v)
+            }
+        }
+    }
+    let sys_boot = image_items(w, t, ld(w, G_SYS_DICT))
+    let builtins_boot = image_items(w, t, ld(w, G_BUILTINS))
+    for name in IMAGE_MODULES { imd_load(w, mut t, dir, name) }
+    if site.len() > 0 { imd_load_pytest(w, mut t, dir) }
+    st(w, G_IMAGE_REC, 0)
+    for (k, _) in image_changes(sys_boot, image_items(w, t, ld(w, G_SYS_DICT))) {
+        imd_bad(w, mut t, dir, "a module changed sys.${str_text(w, k.bits)}")
+    }
+    for (k, _) in image_changes(builtins_boot, image_items(w, t, ld(w, G_BUILTINS))) {
+        imd_bad(w, mut t, dir, "a module changed builtins.${str_text(w, k.bits)}")
+    }
+    imd_verify(w, mut t, dir)
+    list_splice(w, mut t, path.bits, 0, list_len(w, path.bits), entries)
+    let _ = gc_collect_gen(w, mut t, 2)
+
+    imd_hide(w, mut t, dir)
+    dict_clear(w, mut t, mods)
+    for (k, v) in base { dict_set_str(w, mut t, mods, k, v) }
+    image_put_back(w, mut t, ld(w, G_SYS_DICT), sys_before)
+    image_put_back(w, mut t, ld(w, G_BUILTINS), builtins_before)
+    for c in 0..2u64 {
+        let d = ld(w, dir + IMD_BOOT + c)
+        if d != 0 { image_put_back(w, mut t, d, core[c]) }
+    }
+    let bad = ld(w, dir + IMD_BAD)
+    if bad == 0 {
+        st(w, G_IMAGE_DIR, dir)
+        image_freeze(w, mut t, dir)
+    }
+    for i in 0..9u64 { st(w, G_GC_STATS_BASE + i, 0) }
+    for i in 0..gc.len() { st(w, gc[i], gc_before[i]) }
+    let _ = mem_and(w, G_EVAL_BREAKER, std.u64.MAX ^ EB_GC)
+    st(w, G_FINALIZE_NEEDED, 0)
+    if bad == 0 { "" } else { str_text(w, bad) }
+}
+
+fn imd_new(w: World, mut t: Thread, key: u64) -> u64 needs { Sys } {
+    let dir = alloc_words(w, mut t, PRE_PLAIN, IMD_WORDS)
+    st(w, dir + IMD_NODES, alloc_words(w, mut t, PRE_PLAIN, IMAGE_MAX_NODES * IMN_WORDS))
+    st(w, dir + IMD_STEPS, alloc_words(w, mut t, PRE_PLAIN, IMAGE_MAX_STEPS * IMK_WORDS))
+    st(w, dir + IMD_STACK, alloc_words(w, mut t, PRE_PLAIN, IMAGE_MAX_NODES))
+    // Step 0 is no step, so that 0 can end a chain.
+    st(w, dir + IMD_NSTEPS, 1)
+    st(w, dir + IMD_INDEX, dict_new(w, mut t).bits)
+    sti(w, dir + IMD_START, std.sys.Clock.wall().ns)
+    st(w, dir + IMD_KEY, key)
+    let imp = dict_get_str(w, t, ld(w, G_BUILTINS), nm(w, SD_IMPORT))
+    stv(w, dir + IMD_IMPORT, imp)
+    dir
+}
+
+fn imd_load(w: World, mut t: Thread, dir: u64, name: str) needs { Sys } {
+    if ld(w, dir + IMD_BAD) != 0 { return }
+    let m = try { import_module(w, mut t, name)? } catch {
+        PyErr { .. } => {
+            err_clear(w, mut t)
+            imd_bad(w, mut t, dir, "$name cannot be imported")
+            NULL
+        }
+    }
+    decref(w, mut t, m)
+}
+
+/// Node 0 is importlib. It is no import: `importlib_ensure_bootstrapped`
+/// publishes it.
+fn imd_load_importlib(w: World, mut t: Thread, dir: u64, stdlib: str,
+    sys_before: [(Val, Val)], builtins_before: [(Val, Val)]) needs { Sys } {
+    let boot = imd_add(w, mut t, dir, "<importlib>", 0)
+    imd_load(w, mut t, dir, "_imp")
+    for name in IMAGE_BOOT_NATIVES { imd_load(w, mut t, dir, name) }
+    for file in IMAGE_BOOT_FILES {
+        let i = imd_add(w, mut t, dir, "<$file>", 0)
+        st(w, imd_node(w, dir, i) + IMN_STATE, IMS_LOADED)
+        imd_stamp(w, mut t, dir, i, "$stdlib/$file")
+        imd_note(w, mut t, dir, boot, IMK_IMPORT, i, NULL)
+    }
+    if ld(w, dir + IMD_BAD) != 0 { return }
+    imd_push(w, dir, boot)
+    importlib_ensure_bootstrapped(w, mut t)
+    imd_look(w, mut t, dir)
+    imd_pop(w, dir)
+    st(w, imd_node(w, dir, boot) + IMN_STATE, IMS_LOADED)
+    if ld(w, G_IMPORTLIB_GCD) == 0 {
+        imd_bad(w, mut t, dir, "importlib did not start")
+        return
+    }
+    let core: [str; 2] = ["_frozen_importlib", "_frozen_importlib_external"]
+    for c in 0..2u64 {
+        let m = import_module_now(w, mut t, core[c]) ?? NULL
+        if m.bits == 0 { imd_bad(w, mut t, dir, "importlib has no core"); return }
+        st(w, dir + IMD_BOOT + c, module_dict(w, mut t, m.bits))
+        decref(w, mut t, m)
+    }
+    for which in [IML_META_PATH, IML_PATH_HOOKS] {
+        let l = imd_list(w, mut t, which)
+        for i in 0..(if l == 0 { 0 } else { list_len(w, l) }) {
+            imd_note(w, mut t, dir, boot, IMK_HOOK, which, list_get(w, l, i))
+        }
+    }
+    for (k, v) in image_changes(sys_before, image_items(w, t, ld(w, G_SYS_DICT))) {
+        imd_note(w, mut t, dir, boot, IMK_SYS, k.bits, v)
+    }
+    for (k, v) in image_changes(builtins_before, image_items(w, t, ld(w, G_BUILTINS))) {
+        imd_note(w, mut t, dir, boot, IMK_BUILTINS, k.bits, v)
+    }
+}
+
+/// pytest and the plugins that it always loads.
+fn imd_load_pytest(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    imd_load(w, mut t, dir, "pytest")
+    let i = imd_find(w, mut t, dir, "_pytest.config")
+    if i == 0 || ld(w, dir + IMD_BAD) != 0 { return }
+    let plugins = imd_attr(w, mut t, dir, i - 1, "default_plugins")
+    defer decref(w, mut t, plugins)
+    if !is_exact(w, plugins, T_TUPLE) { return }
+    for p in 0..tuple_len(w, plugins.bits) {
+        let name = tuple_get(w, plugins.bits, p)
+        if is_exact(w, name, T_STR) {
+            imd_load(w, mut t, dir, "_pytest.${str_text(w, name.bits)}")
+        }
+    }
+}
+
+/// Everything in `sys.modules` must come back with some import.
+fn imd_verify(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    let mods = ld(w, G_SYS_MODULES)
+    for i in 0..dict_nentries(w, mods) {
+        let e = dict_entry_at(w, mods, i)
+        if e == 0 { continue }
+        let k = ldv(w, e + E_KEY)
+        if !is_exact(w, k, T_STR) || !dict_has_str(w, ld(w, dir + IMD_INDEX), k) {
+            imd_bad(w, mut t, dir, "a name in sys.modules has no owner")
+        }
+    }
+    for i in 0..ld(w, dir + IMD_COUNT) {
+        let n = imd_node(w, dir, i)
+        let m = ld(w, n + IMN_MODULE)
+        if m == 0 { continue }
+        let key = ldv(w, n + IMN_NAME)
+        let e = dict_find_str(w, mods, key.bits, str_hash(w, key.bits))
+        if e == 0 || ld(w, e + E_VALUE) != m {
+            imd_bad(w, mut t, dir, "${str_text(w, key.bits)} was replaced")
+        }
+    }
+}
+
+/// Takes back all that the recorded modules did outside themselves.
+fn imd_hide(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    let i = ld(w, dir + IMD_COUNT)
+    while i > 0 {
+        i -= 1
+        let n = imd_node(w, dir, i)
+        let s = ld(w, n + IMN_FIRST)
+        while s != 0 {
+            let at = imd_step(w, dir, s)
+            if ld(w, at) == IMK_BIND {
+                imd_bind(w, mut t, dir, ld(w, at + 1), i, ldv(w, at + 2))
+            }
+            s = ld(w, at + 3)
+        }
+    }
+    for which in 0..7u64 {
+        let l = imd_list(w, mut t, which)
+        if l != 0 { list_truncate(w, mut t, l, 0) }
+    }
+    let pic = ld(w, G_SYS_INIT_PIC)
+    if pic != 0 { dict_clear(w, mut t, pic) }
+    st(w, G_CODEC_REGISTRY, 0)
+    st(w, dir + IMD_GCD, ld(w, G_IMPORTLIB_GCD))
+    st(w, dir + IMD_REPR, ld(w, G_IMPORTLIB_REPR))
+    for g in [G_IMPORTLIB_GCD, G_IMPORTLIB_REPR, G_IMPORTLIB_READY] { st(w, g, 0) }
+    stv(w, dir + IMD_SENTINEL, t.sentinel_lock)
+    t.sentinel_lock = NULL
+}
+
+/// Sets the attribute of a package that has the name of node `child`, or
+/// deletes it when `v` is NULL.
+fn imd_bind(w: World, mut t: Thread, dir: u64, package: u64, child: u64, v: Val)
+    needs { Sys } {
+    let m = ldv(w, imd_node(w, dir, package) + IMN_MODULE)
+    if !image_is_module(w, m) { return }
+    let name = str_text(w, ld(w, imd_node(w, dir, child) + IMN_NAME))
+    let k = intern_new(w, mut t, mod_tail(name))
+    let d = module_dict(w, mut t, m.bits)
+    if v.bits == 0 { let _ = dict_del_str(w, mut t, d, k) } else {
+        dict_set_str(w, mut t, d, k, v)
+    }
+    decref(w, mut t, k)
+}
+
+/// Makes every object that the collector, the directory or a static type
+/// leads to immortal: no count in the image ever moves, so its pages stay
+/// shared. The collector does not visit them again. What is not found here
+/// keeps its right count.
+fn image_freeze(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    let top = ld(w, G_HEAP_TOP)
+    let seen: Vec<u64> = [0 for _ in 0..top / 64 + 1]
+    let todo: Vec<u64> = []
+    let found: Vec<u64> = []
+    for g in 0..3u64 {
+        let head = ld(w, G_GC_GEN0 + g)
+        let a = gc_next(w, head)
+        while a != head {
+            found.push(a)
+            a = gc_next(w, a)
+        }
+    }
+    for i in 0..N_STATIC_TYPES {
+        gc_traverse_obj(w, STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE, mut found)
+    }
+    for g in [G_SYS_MODULES, G_SYS_DICT, G_BUILTINS, G_SYS_MOD] { found.push(ld(w, g)) }
+    for f in [IMD_INDEX, IMD_GCD, IMD_REPR, IMD_SENTINEL, IMD_IMPORT, IMD_ROOTS, IMD_ROOTS + 1] {
+        found.push(ld(w, dir + f))
+    }
+    for i in 0..ld(w, dir + IMD_COUNT) {
+        let n = imd_node(w, dir, i)
+        for f in [IMN_NAME, IMN_MODULE, IMN_FILE] { found.push(ld(w, n + f)) }
+    }
+    for s in 1..ld(w, dir + IMD_NSTEPS) { found.push(ld(w, imd_step(w, dir, s) + 2)) }
+    loop {
+        for a in found {
+            if !ptr(a).is_ptr() || a < HEAP_BASE || a >= top { continue }
+            let bit = 1u64 << (a % 64)
+            if seen[a / 64] & bit != 0 { continue }
+            seen[a / 64] |= bit
+            todo.push(a)
+        }
+        found.truncate(0)
+        if todo.len() == 0 { break }
+        let a = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        obj_immortalize(w, a)
+        if obj_type(w, a) == T_CODE {
+            for f in CODE_CODE..CODE_INSTR { found.push(ld(w, a + f)) }
+        } else {
+            gc_traverse_obj(w, a, mut found)
+        }
+    }
+    let ring = gc_head_new(w, mut t)
+    for g in 0..3u64 { gc_move_all(w, ld(w, G_GC_GEN0 + g), ring) }
+}
+
+// ---- publishing ----------------------------------------------------------
+
+// What a directory on `sys.path` can hold.
+const IMP_UNKNOWN: u64 = 2
+const IMP_NOTHING: u64 = 3
+const IMP_STEMS: u64 = 4       // its names are in `stems`
+const IMP_LOOK: u64 = 5
+const IMP_ARCHIVE: u64 = 6
+
+/// `sys.path` during one import. A short directory is read once, which is
+/// faster than five questions for each of a hundred modules.
+struct ImagePath {
+    dirs: Vec<str>
+    kinds: Vec<u64>
+    stems: Vec<Set<str>>
+}
+
+fn image_path_open(w: World, mut t: Thread, dir: u64) -> ImagePath needs { Sys } {
+    let p = ImagePath { dirs: [], kinds: [], stems: [] }
+    let path = sys_get(w, mut t, S_PATH)
+    defer decref(w, mut t, path)
+    if !is_exact(w, path, T_LIST) { return p }
+    for i in 0..list_len(w, path.bits) {
+        let e = list_get(w, path.bits, i)
+        if !has_flag(w, e, TPF_STR) { continue }
+        let at = path_abs(str_text(w, e.bits))
+        let kind = IMP_UNKNOWN
+        for r in 0..2u64 {
+            let root = ld(w, dir + IMD_ROOTS + r)
+            if root != 0 && str_is(w, root, at) { kind = r }
+        }
+        p.dirs.push(at)
+        p.kinds.push(kind)
+        p.stems.push(Set.new())
+    }
+    p
+}
+
+/// Whether the search would stop at entry `i` for `tail`. With `any` also a
+/// directory counts that could be part of a namespace package.
+fn image_path_has(mut p: ImagePath, i: u64, tail: str, any: bool) -> bool
+    needs { Sys } {
+    if p.kinds[i] == IMP_UNKNOWN {
+        let stamp: [u64; 7] = [0u64; 7]
+        if !img_stamp(p.dirs[i], mut stamp) { p.kinds[i] = IMP_NOTHING }
+        else if path_kind(p.dirs[i]) == PATH_FILE { p.kinds[i] = IMP_ARCHIVE }
+        else if stamp[2] > 8_192 { p.kinds[i] = IMP_LOOK }
+        else {
+            p.kinds[i] = IMP_STEMS
+            let listing = try { std.sys.Fs.list(p.dirs[i])? } catch {
+                std.sys.IoError { .. } => []
+            }
+            for e in listing {
+                let dot = e.name.find(".") ?? e.name.len()
+                let _ = p.stems[i].insert("${e.name[0..dot]}")
+            }
+        }
+    }
+    let kind = p.kinds[i]
+    if kind == IMP_NOTHING { return false }
+    if kind == IMP_ARCHIVE { return true }
+    if kind == IMP_STEMS && !p.stems[i].contains(tail) { return false }
+    let found = Found { kind: FOUND_NONE, source: "", pyc: "", dirs: [] }
+    find_in_dir(p.dirs[i], tail, mut found) || (any && found.dirs.len() > 0)
+}
+
+/// Whether a search now would give the file that the node has.
+fn imd_is_found(w: World, mut t: Thread, dir: u64, node: u64, mut p: ImagePath)
+    -> bool needs { Sys } {
+    let n = imd_node(w, dir, node)
+    let file = ld(w, n + IMN_FILE)
+    // Built-in modules come before every directory.
+    if file == 0 { return true }
+    let name = str_text(w, ld(w, n + IMN_NAME))
+    let parent = ld(w, n + IMN_PARENT)
+    if parent == 0 {
+        let root = ld(w, n + IMN_ROOT)
+        for i in 0..p.dirs.len() {
+            if p.kinds[i] == root { return true }
+            // The image was made with the library before the site directory.
+            if p.kinds[i] < root { continue }
+            if p.kinds[i] == IMR_SITE && root == 0 {
+                if image_probe(p.dirs[i], name) { return false }
+                continue
+            }
+            if image_path_has(mut p, i, name, false) { return false }
+        }
+        return false
+    }
+    let m = ldv(w, imd_node(w, dir, parent - 1) + IMN_MODULE)
+    let at = path_dirname(str_text(w, file))
+    if str_text(w, file).ends_with("/__init__.py") { at = path_dirname(at) }
+    let path = image_attr(w, mut t, m, "__path__")
+    defer decref(w, mut t, path)
+    is_exact(w, path, T_LIST) && list_len(w, path.bits) == 1
+        && is_exact(w, list_get(w, path.bits, 0), T_STR)
+        && str_is(w, list_get(w, path.bits, 0).bits, at)
+}
+
+fn image_probe(dir: str, tail: str) -> bool needs { Sys } {
+    let found = Found { kind: FOUND_NONE, source: "", pyc: "", dirs: [] }
+    find_in_dir(dir, tail, mut found)
+}
+
+fn imd_is_unchanged(w: World, n: u64) -> bool needs { Sys } {
+    let file = ld(w, n + IMN_FILE)
+    if file == 0 { return true }
+    let stamp: [u64; 7] = [0u64; 7]
+    if !img_stamp(str_text(w, file), mut stamp) { return false }
+    for i in 0..7u64 { if ld(w, n + IMN_STAMP + i) != stamp[i] { return false } }
+    true
+}
+
+/// The library that a built-in module needs in this process too.
+fn image_library(name: str) -> Option<OptLib> {
+    match name {
+        "zlib" => .Some(.Zlib),
+        "_bz2" => .Some(.Bz2),
+        "_lzma" => .Some(.Lzma),
+        "pyexpat" => .Some(.Expat),
+        "_sqlite3" => .Some(.Sqlite3),
+        "_curses" | "_curses_panel" => .Some(.Curses),
+        "_ssl" => .Some(.Ssl),
+        "_hashlib" => .Some(.Crypto),
+        _ => .None,
+    }
+}
+
+/// Modules that start importlib when they are imported.
+fn image_wants_importlib(name: str) -> bool {
+    name == "importlib" || name.starts_with("importlib.") || name == "zipimport"
+        || name == "pkgutil" || name == "runpy" || name == "site"
+}
+
+/// Checks node `i` and all it imports. Changes nothing. A mark is 0 for a
+/// node that is not reached, 1 when it is planned and 2 when it is done.
+fn imd_plan(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>,
+    mut p: ImagePath) -> bool needs { Sys } {
+    if marks[i] != 0u8 { return true }
+    marks[i] = 1u8
+    let n = imd_node(w, dir, i)
+    let key = ldv(w, n + IMN_NAME)
+    let name = str_text(w, key.bits)
+    let mods = ld(w, G_SYS_MODULES)
+    let m = ld(w, n + IMN_MODULE)
+    let state = ld(w, n + IMN_STATE)
+    if state == IMS_PUBLIC {
+        if m == 0 { return true }
+        let e = dict_find_str(w, mods, key.bits, str_hash(w, key.bits))
+        return e != 0 && ld(w, e + E_VALUE) == m
+    }
+    if (m != 0 || state == IMS_MISSING) && dict_has_str(w, mods, key) { return false }
+    if state == IMS_MISSING {
+        // It must still be missing. Inside a package that was checked.
+        if ld(w, n + IMN_PARENT) == 0 {
+            for d in 0..p.dirs.len() {
+                if p.kinds[d] <= IMR_SITE { continue }
+                if image_path_has(mut p, d, name, true) { return false }
+            }
+        }
+    } else {
+        let parent = ld(w, n + IMN_PARENT)
+        if parent != 0 && !imd_plan(w, mut t, dir, parent - 1, mut marks, mut p) { return false }
+        if !imd_is_unchanged(w, n) { return false }
+        if m != 0 && !imd_is_found(w, mut t, dir, i, mut p) { return false }
+        if image_library(name) is .Some(lib) {
+            if !OptLibHost.load(lib) { return false }
+        }
+        if image_wants_importlib(name) && ld(w, G_IMPORTLIB_READY) == 0
+            && !imd_plan(w, mut t, dir, 0, mut marks, mut p) { return false }
+    }
+    let s = ld(w, n + IMN_FIRST)
+    while s != 0 {
+        let at = imd_step(w, dir, s)
+        let kind = ld(w, at)
+        if kind == IMK_IMPORT
+            && !imd_plan(w, mut t, dir, ld(w, at + 1), mut marks, mut p) { return false }
+        if kind == IMK_ALIAS && dict_has_str(w, mods, ldv(w, at + 1)) { return false }
+        s = ld(w, at + 3)
+    }
+    true
+}
+
+/// Repeats the steps of node `i`. They were all checked before.
+fn imd_commit(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>)
+    needs { Sys } {
+    if marks[i] != 1u8 { return }
+    let n = imd_node(w, dir, i)
+    let parent = ld(w, n + IMN_PARENT)
+    if parent != 0 { imd_commit(w, mut t, dir, parent - 1, mut marks) }
+    // The body of the package may import this module.
+    if marks[i] != 1u8 { return }
+    marks[i] = 2u8
+    if ld(w, n + IMN_STATE) == IMS_PUBLIC { return }
+    let missing = ld(w, n + IMN_STATE) == IMS_MISSING
+    if i != 0 && image_wants_importlib(str_text(w, ld(w, n + IMN_NAME))) {
+        importlib_ensure_bootstrapped(w, mut t)
+    }
+    // importlib puts a module at the end of sys.modules when it is complete.
+    let moves = ld(w, G_IMPORTLIB_GCD) != 0
+    if !missing { st(w, n + IMN_STATE, IMS_PUBLIC) }
+    let mods = ld(w, G_SYS_MODULES)
+    let m = ldv(w, n + IMN_MODULE)
+    if m.bits != 0 { dict_set_str(w, mut t, mods, ldv(w, n + IMN_NAME), m) }
+    let s = ld(w, n + IMN_FIRST)
+    while s != 0 {
+        let at = imd_step(w, dir, s)
+        let a = ld(w, at + 1)
+        let b = ldv(w, at + 2)
+        match ld(w, at) {
+            IMK_IMPORT => imd_commit(w, mut t, dir, a, mut marks),
+            IMK_ALIAS => dict_set_str(w, mut t, mods, ptr(a), b),
+            IMK_HOOK => image_add_hook(w, mut t, a, b),
+            IMK_BIND => imd_bind(w, mut t, dir, a, i, m),
+            IMK_SYS => dict_set_str(w, mut t, ld(w, G_SYS_DICT), ptr(a), b),
+            IMK_BUILTINS => dict_set_str(w, mut t, ld(w, G_BUILTINS), ptr(a), b),
+            IMK_BOOT => dict_set_str(w, mut t, ld(w, dir + IMD_BOOT), ptr(a), b),
+            _ => dict_set_str(w, mut t, ld(w, dir + IMD_BOOT + 1), ptr(a), b),
+        }
+        s = ld(w, at + 3)
+    }
+    if moves && m.bits != 0 {
+        let _ = dict_del_str(w, mut t, mods, ldv(w, n + IMN_NAME))
+        dict_set_str(w, mut t, mods, ldv(w, n + IMN_NAME), m)
+    }
+    if ld(w, n + IMN_FINALIZE) != 0 { st(w, G_FINALIZE_NEEDED, 1) }
+    if m.bits != 0 && !missing {
+        let name = str_text(w, ld(w, n + IMN_NAME))
+        try { image_renew(w, mut t, dir, name, m)? } catch {
+            PyErr { .. } => err_clear(w, mut t)
+        }
+    }
+}
+
+fn image_add_hook(w: World, mut t: Thread, which: u64, item: Val) needs { Sys } {
+    let l = if which == 0 { atexit_ensure_list(w, mut t) }
+        else if which < IML_CODECS {
+            atfork_ensure_list(w, mut t, G_ATFORK_BEFORE + which - 1)
+        } else {
+            if which == IML_CODECS {
+                // Makes the registry. `encodings` is in sys.modules already.
+                let _ = try { codec_registry_ensure(w, mut t)? } catch {
+                    PyErr { .. } => { err_clear(w, mut t); 0 }
+                }
+            }
+            imd_list(w, mut t, which)
+        }
+    if l != 0 { list_append(w, mut t, l, item) }
+}
+
+/// Gives a stored module what belongs to this process.
+fn image_renew(w: World, mut t: Thread, dir: u64, name: str, m: Val)
+    needs { Sys } fails { PyErr } {
+    if name == "posix" {
+        // `os.environ` reads this very dict.
+        let old = image_attr(w, mut t, m, "environ")
+        defer decref(w, mut t, old)
+        let now = posix_build_environ(w, mut t)?
+        defer decref(w, mut t, now)
+        if !is_exact(w, old, T_DICT) { return }
+        dict_clear(w, mut t, old.bits)
+        for i in 0..dict_nentries(w, now.bits) {
+            let e = dict_entry_at(w, now.bits, i)
+            if e != 0 { dict_set(w, mut t, old.bits, ldv(w, e + E_KEY), ldv(w, e + E_VALUE))? }
+        }
+    } else if name == "threading" {
+        let main = image_attr(w, mut t, m, "_main_thread")
+        defer decref(w, mut t, main)
+        if main.bits != 0 {
+            let id = int_from_i64(w, mut t, FcntlHost.gettid())
+            defer decref(w, mut t, id)
+            let k = intern_new(w, mut t, "_native_id")
+            defer decref(w, mut t, k)
+            obj_setattr(w, mut t, main, k, id)?
+        }
+        if t.sentinel_lock.bits == 0 {
+            t.sentinel_lock = newref(w, t, ldv(w, dir + IMD_SENTINEL))
+        }
+    } else if name == "random" {
+        let inst = image_attr(w, mut t, m, "_inst")
+        defer decref(w, mut t, inst)
+        if inst.bits == 0 { return }
+        let r = call_method0(w, mut t, inst, S_SEED)?
+        decref(w, mut t, r)
+    } else if name == "logging" {
+        let now = time_time(w, mut t, NULL)
+        let d = module_dict(w, mut t, m.bits)
+        dict_put_text(w, mut t, d, "_startTime", now)
+    }
+}
+
+/// Whether the import hooks are those that the image has. Before importlib
+/// runs there are none, and `import_module` starts it if that changes.
+fn imd_hooks_are_own(w: World, mut t: Thread, dir: u64) -> bool needs { Sys } {
+    let imp = dict_get_str(w, t, ld(w, G_BUILTINS), nm(w, SD_IMPORT))
+    decref(w, mut t, imp)
+    if imp.bits != ld(w, dir + IMD_IMPORT) { return false }
+    if ld(w, G_IMPORTLIB_READY) == 0 { return true }
+    for which in [IML_META_PATH, IML_PATH_HOOKS] {
+        let l = imd_list(w, mut t, which)
+        if l == 0 { return false }
+        let i: u64 = 0
+        let s = ld(w, imd_node(w, dir, 0) + IMN_FIRST)
+        while s != 0 {
+            let at = imd_step(w, dir, s)
+            if ld(w, at) == IMK_HOOK && ld(w, at + 1) == which {
+                if i >= list_len(w, l) || list_get(w, l, i) != ldv(w, at + 2) { return false }
+                i += 1
+            }
+            s = ld(w, at + 3)
+        }
+        if i != list_len(w, l) { return false }
+    }
+    true
+}
+
+/// Puts the stored module `name`, and all that it imported, into
+/// `sys.modules`. False when there is none or when a normal import could
+/// give something else. Then nothing changed.
+pub fn image_publish(w: World, mut t: Thread, name: str) -> bool needs { Sys } {
+    let dir = ld(w, G_IMAGE_DIR)
+    if dir == 0 || !image_world_is_plain(w, t) { return false }
+    let i = imd_find(w, mut t, dir, name)
+    if i < 2 || ld(w, imd_node(w, dir, i - 1) + IMN_STATE) != IMS_LOADED
+        || !imd_hooks_are_own(w, mut t, dir) { return false }
+    imd_run(w, mut t, dir, i - 1)
+}
+
+/// Plans and commits the import of node `i`.
+fn imd_run(w: World, mut t: Thread, dir: u64, i: u64) -> bool needs { Sys } {
+    let p = image_path_open(w, mut t, dir)
+    let marks = [0u8 for _ in 0..ld(w, dir + IMD_COUNT)]
+    if !imd_plan(w, mut t, dir, i, mut marks, mut p) { return false }
+    imd_commit(w, mut t, dir, i, mut marks)
+    true
+}
+
+/// Starts importlib from the image, in place of running its source. The
+/// caller holds the lock and has put empty hook lists into `sys`.
+pub fn image_publish_importlib(w: World, mut t: Thread) -> bool needs { Sys } {
+    let dir = ld(w, G_IMAGE_DIR)
+    if dir == 0 || !image_world_is_plain(w, t)
+        || ld(w, imd_node(w, dir, 0) + IMN_STATE) != IMS_LOADED { return false }
+    if !imd_run(w, mut t, dir, 0) { return false }
+    image_adopt_natives(w, mut t, dir)
+    st_rel(w, G_IMPORTLIB_REPR, ld(w, dir + IMD_REPR))
+    st_rel(w, G_IMPORTLIB_GCD, ld(w, dir + IMD_GCD))
+    true
+}
+
+/// importlib gives each built-in module that it finds a loader. Stored ones
+/// have it. Repeat this only when there are others.
+fn image_adopt_natives(w: World, mut t: Thread, dir: u64) needs { Sys } {
+    let mods = ld(w, G_SYS_MODULES)
+    let names = native_module_names()
+    let other = false
+    for i in 0..dict_nentries(w, mods) {
+        let e = dict_entry_at(w, mods, i)
+        if e == 0 { continue }
+        let key = ldv(w, e + E_KEY)
+        let m = ldv(w, e + E_VALUE)
+        if is_exact(w, m, T_MODULE) && !is_immortal(w, m.bits)
+            && is_exact(w, key, T_STR) && names.contains(str_text(w, key.bits)) {
+            other = true
+        }
+    }
+    if !other { return }
+    try {
+        let boot = import_module(w, mut t, "_frozen_importlib")?
+        defer decref(w, mut t, boot)
+        let imp = import_module(w, mut t, "_imp")?
+        defer decref(w, mut t, imp)
+        let setup = image_attr(w, mut t, boot, "_setup")
+        defer decref(w, mut t, setup)
+        let r = call2(w, mut t, setup, ldv(w, G_SYS_MOD), imp)?
+        decref(w, mut t, r)
+    } catch { PyErr { .. } => err_clear(w, mut t) }
 }

@@ -1,0 +1,387 @@
+/// Heap image files: their format, the checks on them and the system calls.
+/// `image.blood` decides what is saved and when.
+///
+/// The heap is one Blood array of atomic words, and safe Blood has no way to
+/// ask for its address. `img_base` finds it by question and answer: see
+/// `bp_img_base` in `src/ffi/fcntl_shim.c`.
+///
+/// A file is a header page, then the heap. The heap starts at the offset
+/// that its address had in a page, so that the kernel can map it.
+namespace bpython
+
+shareable extern service ImageRaw {
+    fn base(n0: u64, n1: u64, bytes: u64) -> u64 = "bp_img_base"
+    fn clear(base: u64, bytes: u64) -> i32
+        fails { std.os.Errno } = "bp_img_clear"
+    fn map(fd: i32, base: u64, off: u64, bytes: u64) -> i32
+        fails { std.os.Errno } = "bp_img_map"
+    fn write(fd: i32, base: u64, off: u64, bytes: u64) -> i32
+        fails { std.os.Errno } = "bp_img_write"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "bp_img_close"
+    fn sync(fd: i32) -> i32 fails { std.os.Errno } = "bp_img_sync"
+}
+
+/// System calls for image files. `Sys` has the layer. A test can provide one
+/// that never maps.
+pub shareable service ImageHost default ImageHost.Live {
+    /// Whether this host can map an image over the heap.
+    fn available() -> bool
+    /// The address of the heap that holds the two words, or 0.
+    fn base(n0: u64, n1: u64, bytes: u64) -> u64
+    /// Zero pages in place of `bytes` bytes of the heap.
+    fn clear(base: u64, bytes: u64) -> bool
+    /// The file copy-on-write over the heap. False leaves the heap zero.
+    fn map(fd: i32, base: u64, off: u64, bytes: u64) -> bool
+    /// The heap into the file.
+    fn write(fd: i32, base: u64, off: u64, bytes: u64) -> bool
+    fn sync(fd: i32) -> bool
+    fn close(fd: i32)
+}
+
+pub layer ImageHost.Live : ImageHost needs { ImageRaw } {
+    fn available() -> bool { true }
+    fn base(n0: u64, n1: u64, bytes: u64) -> u64 { ImageRaw.base(n0, n1, bytes) }
+    fn clear(base: u64, bytes: u64) -> bool {
+        try { ImageRaw.clear(base, bytes)? == 0 } catch { std.os.Errno { .. } => false }
+    }
+    fn map(fd: i32, base: u64, off: u64, bytes: u64) -> bool {
+        try { ImageRaw.map(fd, base, off, bytes)? == 0 } catch { std.os.Errno { .. } => false }
+    }
+    fn write(fd: i32, base: u64, off: u64, bytes: u64) -> bool {
+        try { ImageRaw.write(fd, base, off, bytes)? == 0 } catch { std.os.Errno { .. } => false }
+    }
+    fn sync(fd: i32) -> bool {
+        try { ImageRaw.sync(fd)? == 0 } catch { std.os.Errno { .. } => false }
+    }
+    fn close(fd: i32) {
+        let _ = try { ImageRaw.close(fd)? } catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+// ---- the address of the heap ---------------------------------------------
+
+// Heap words that nothing else uses. See `bp_img_base`.
+const IMG_ASK0: u64 = 6
+const IMG_ASK1: u64 = 7
+const IMG_ANSWER: u64 = 16
+
+/// The address of word 0 of the heap, or 0 when it cannot be proved.
+pub fn img_base(w: World) -> u64 needs { Sys, ImageHost } {
+    let raw = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => return 0,
+    }
+    let bytes: [u8] = raw.view_of()
+    if bytes.len() < 16 { return 0 }
+    // The low bit keeps both words from being zero, like unused memory.
+    let n0 = std.bytes.load_u64_le(bytes, 0) | 1
+    let n1 = std.bytes.load_u64_le(bytes, 8) | 1
+    st_rel(w, IMG_ASK0, n0)
+    st_rel(w, IMG_ASK1, n1)
+    let base = ImageHost.base(n0, n1, w.mem.len() * 8)
+    let proved = base != 0 && base % 8 == 0
+        && ld_acq(w, IMG_ANSWER) == n0 ^ (n1 ^ std.u64.MAX)
+    st_rel(w, IMG_ASK0, 0)
+    st_rel(w, IMG_ASK1, 0)
+    st_rel(w, IMG_ANSWER, 0)
+    if proved { base } else { 0 }
+}
+
+// ---- the header ----------------------------------------------------------
+
+/// Change it with the format, the heap layout or what an image holds.
+pub const IMAGE_VERSION: u64 = 1
+const IMAGE_MAGIC: u64 = 0x0A47_4D49_5950_4289   // "\x89BPYIMG\n"
+/// The header's page. No host has larger pages.
+pub const IMAGE_PAGE: u64 = 65_536
+/// An image ends on a page, so that the first new object does not copy one.
+pub const IMAGE_GRAIN: u64 = 8_192
+const IMAGE_HEAD_WORDS: u64 = 20
+const IMAGE_HEAD_BYTES: u64 = IMAGE_HEAD_WORDS * 8
+
+/// A stored hash seed, and all else that should change now and then, is used
+/// for one day.
+pub const IMAGE_MAX_AGE: i64 = 86_400_000_000_000
+/// How long a builder may work before another one takes its place.
+const IMAGE_BUILD_NS: i64 = 60_000_000_000
+/// An image with pytest that did not help is not replaced sooner.
+pub const IMAGE_RETRY_NS: i64 = 600_000_000_000
+/// Image files that stay in the directory.
+const IMAGE_KEEP: u64 = 8
+
+/// What the file says about the heap in it, and the saved registers.
+@derive(Eq)
+pub struct ImageHeader {
+    pub key: ImageKey
+    pub words: u64
+    /// Where the heap starts in the file.
+    pub off: u64
+    pub created: i64
+    pub asp: u64
+    pub aend: u64
+    pub state_node: u64
+    pub locals_dict: u64
+    pub context: u64
+    /// Of the heap. Checked on request only, as it reads every page.
+    pub sum: u64
+}
+
+pub fn image_header_bytes(h: ImageHeader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(IMAGE_HEAD_BYTES)
+    for v in [IMAGE_MAGIC, IMAGE_VERSION, IMAGE_PAGE, h.key.build, h.key.stdlib,
+        h.key.flags, h.key.sites, h.key.uid, h.key.layer, h.words, h.off,
+        h.created.to_u64(), h.asp, h.aend, h.state_node, h.locals_dict,
+        h.context, h.sum, 0] {
+        out.push_u64_le(v)
+    }
+    let sum = img_head_sum(out.view_of())
+    out.push_u64_le(sum)
+    out
+}
+
+fn img_head_sum(bytes: [u8]) -> u64 {
+    bpyc_hash_bytes(bytes, IMAGE_MAGIC, IMAGE_VERSION).0
+}
+
+/// What this start expects of an image.
+pub struct ImageWant {
+    pub key: ImageKey
+    pub now: i64
+    pub file_bytes: u64
+    pub heap_words: u64
+}
+
+/// The header, or `.None` for a file that does not fit this start. Trusts no
+/// field: a wrong one must never reach the heap.
+pub fn image_header_parse(bytes: [u8], want: ImageWant) -> Option<ImageHeader> {
+    if bytes.len() < IMAGE_HEAD_BYTES { return .None }
+    let f: Vec<u64> = [std.bytes.load_u64_le(bytes, i * 8) for i in 0..IMAGE_HEAD_WORDS]
+    let sum_at = IMAGE_HEAD_BYTES - 8
+    if f[0] != IMAGE_MAGIC || f[1] != IMAGE_VERSION || f[2] != IMAGE_PAGE
+        || f[11] > std.i64.MAX.to_u64() || f[18] != 0 || f[19] != img_head_sum(bytes[0..sum_at]) { return .None }
+    let key = ImageKey {
+        build: f[3], stdlib: f[4], flags: f[5], sites: f[6], uid: f[7], layer: f[8],
+    }
+    if key != want.key { return .None }
+    let h = ImageHeader {
+        key, words: f[9], off: f[10], created: f[11].to_i64(), asp: f[12],
+        aend: f[13], state_node: f[14], locals_dict: f[15], context: f[16],
+        sum: f[17],
+    }
+    if h.words <= HEAP_BASE || h.words > want.heap_words
+        || h.words % IMAGE_GRAIN != 0 { return .None }
+    if h.off < IMAGE_PAGE || h.off >= 2 * IMAGE_PAGE || h.off % 8 != 0
+        || want.file_bytes != h.off + h.words * 8 { return .None }
+    // A clock that went back makes the age unknown.
+    if h.created > want.now || h.created < 0
+        || want.now - h.created > IMAGE_MAX_AGE { return .None }
+    for at in [h.asp, h.aend, h.state_node, h.locals_dict, h.context] {
+        if at >= h.words { return .None }
+    }
+    if h.asp < HEAP_BASE || h.aend != h.asp + ARG_STACK_WORDS
+        || h.state_node < HEAP_BASE { return .None }
+    .Some(h)
+}
+
+/// Mixes the first `words` words of the heap.
+@overflow(wrap)
+pub fn image_sum(w: World, words: u64) -> u64 {
+    let m: [std.sync.Atomic<u64>] = w.mem.view_of()
+    let a: u64 = words
+    let b: u64 = IMAGE_MAGIC
+    for i in 0..words {
+        a = (a ^ m[i].load(.Relaxed)) * 0x9E37_79B9_7F4A_7C15
+        b += a ^ (a >> 29)
+    }
+    b
+}
+
+// ---- files ---------------------------------------------------------------
+
+/// Mode, owner, size and change time of an open file or a path.
+fn img_stat(path: str, fd: i32) -> [i64; 13] needs { Sys } {
+    let st: [i64; 13] = [0i64; 13]
+    let _ = try {
+        if fd >= 0i32 { PosixExtHost.fstat(fd, mut st)? } else {
+            PosixExtHost.stat_at(-100i32, std.bytes.of_str(path).view_of(),
+                0i32, mut st)?
+        }
+    } catch { std.os.Errno { .. } => 0i32 }
+    st
+}
+
+/// Whether only this user can read and write what `st` describes.
+fn img_is_private(st: [i64], kind: i64) -> bool needs { Sys } {
+    (st[0] & 0o170000) == kind && (st[0] & 0o077) == 0
+        && st[4] == FcntlHost.geteuid().to_i64()
+}
+
+/// An image is code. It must come from a directory that no one else can
+/// write, and that is no link.
+pub fn image_dir_is_private(dir: str) -> bool needs { Sys } {
+    dir.len() > 0 && img_is_private(img_stat(dir, -1i32), 0o040000)
+}
+
+pub fn image_dir_make(dir: str) -> bool needs { Sys } {
+    if image_dir_is_private(dir) { return true }
+    std.sys.Fs.make_dir_all(path_dirname(dir)) ?? ()
+    std.sys.Fs.create_dir_mode(dir, 0o700u32) ?? ()
+    image_dir_is_private(dir)
+}
+
+/// Nanoseconds since the file changed. The largest number when there is none.
+pub fn image_file_age(path: str) -> i64 needs { Sys } {
+    let st = img_stat(path, -1i32)
+    if st[0] == 0 { return std.i64.MAX }
+    let age = std.sys.Clock.wall().ns - (st[9] * 1_000_000_000 + st[10])
+    if age < 0 { std.i64.MAX } else { age }
+}
+
+pub fn image_unlink(path: str) needs { Sys } { std.sys.Fs.remove(path) ?? () }
+
+/// A new private file, or -1 when it exists. One that a dead process left
+/// makes room for the next start.
+pub fn image_create(path: str) -> i32 needs { Sys } {
+    // O_RDWR | O_CREAT | O_EXCL
+    let how = if FcntlHost.is_darwin() != 0 { 0xA02i32 } else { 0xC2i32 }
+    try {
+        PosixExtHost.openat(-100i32, std.bytes.of_str(path).view_of(), how,
+            0o600u32)?
+    } catch {
+        std.os.Errno { .. } => {
+            let age = image_file_age(path)
+            if age > IMAGE_BUILD_NS && age != std.i64.MAX { image_unlink(path) }
+            -1i32
+        }
+    }
+}
+
+/// Puts the finished file in place. Readers see the old file or the new one.
+pub fn image_rename(from: str, to: str) -> bool needs { Sys } {
+    try {
+        std.sys.Fs.rename(from, to)?  // bsynth-ok: synced by image_write, checked by image_header_parse
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens the image at `path` for `key`. The descriptor is -1 when there is
+/// none that fits.
+pub fn image_open(w: World, path: str, key: ImageKey) -> (i32, ImageHeader)
+    needs { Sys, ImageHost } {
+    let none = ImageHeader {
+        key, words: 0, off: 0, created: 0, asp: 0, aend: 0, state_node: 0,
+        locals_dict: 0, context: 0, sum: 0,
+    }
+    let fd = try {
+        PosixExtHost.openat(-100i32, std.bytes.of_str(path).view_of(), 0i32, 0u32)?
+    } catch { std.os.Errno { .. } => return (-1i32, none) }
+    let st = img_stat("", fd)
+    let buf: [u8; 160] = [0u8; 160]
+    let got = try { FcntlHost.read(fd, mut buf)? } catch {
+        std.os.Errno { .. } => 0i64
+    }
+    if img_is_private(st, 0o100000) && got == IMAGE_HEAD_BYTES.to_i64() {
+        let want = ImageWant {
+            key, now: std.sys.Clock.wall().ns, file_bytes: st[6].to_u64(),
+            heap_words: w.mem.len(),
+        }
+        if image_header_parse(buf, want) is .Some(h) { return (fd, h) }
+    }
+    ImageHost.close(fd)
+    (-1i32, none)
+}
+
+/// Maps an opened image over the heap at `base`. On false the heap is zero.
+pub fn image_map(w: World, fd: i32, base: u64, h: ImageHeader, check: bool)
+    -> bool needs { Sys, ImageHost } {
+    let page = FcntlHost.pagesize().to_u64()
+    if base == 0 || page == 0 || h.off % page != base % page { return false }
+    if !ImageHost.map(fd, base, h.off, h.words * 8) { return false }
+    if ld(w, G_HEAP_TOP) == h.words && (!check || image_sum(w, h.words) == h.sum) {
+        return true
+    }
+    if !ImageHost.clear(base, h.words * 8) { fatal("the heap image cannot be removed") }
+    false
+}
+
+/// Writes the header and the heap to a new file and waits for the disk.
+pub fn image_write(fd: i32, base: u64, h: ImageHeader) -> bool
+    needs { Sys, ImageHost } {
+    let head = image_header_bytes(h)
+    let put = try { FcntlHost.write(fd, head.view_of())? } catch {
+        std.os.Errno { .. } => 0i64
+    }
+    put == IMAGE_HEAD_BYTES.to_i64()
+        && ImageHost.write(fd, base, h.off, h.words * 8) && ImageHost.sync(fd)
+}
+
+/// Removes expired files and all but the newest images.
+pub fn image_prune(dir: str) needs { Sys } {
+    let live: Vec<(i64, str)> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        // Only names that `image.blood` gives.
+        if !e.name.starts_with("v") || e.kind != std.sys.FileKind.File { continue }
+        let image = e.name.ends_with(".img")
+        if !image && !e.name.ends_with(".img.skip") && !e.name.ends_with(".img.tmp") {
+            continue
+        }
+        let path = path_join(dir, e.name)
+        let age = image_file_age(path)
+        if age == std.i64.MAX { continue }
+        if age > IMAGE_MAX_AGE { image_unlink(path) } else if image {
+            live.push((age, path))
+        }
+    }
+    if live.len() <= IMAGE_KEEP { return }
+    live.sort()
+    for i in IMAGE_KEEP..live.len() { image_unlink(live[i].1) }
+}
+
+/// Runs a child that makes an image and waits for its end. It gets this
+/// process's environment and `extra`, and no open files.
+pub fn image_run_builder(w: World, exe: str, args: [str], extra: str)
+    needs { Sys, ImageHost } {
+    let exec_p = std.bytes.Bytes.new()
+    exec_p.push_str(exe)
+    exec_p.push_byte(0u8)
+    let argv = std.bytes.Bytes.new()
+    for a in args {
+        argv.push_str(a)
+        argv.push_byte(0u8)
+    }
+    let env = std.bytes.Bytes.new()
+    let envc: u64 = 1
+    for e in world_env_entries_bytes(w) {
+        env.push_bytes(e.key.view_of())
+        env.push_byte('=')
+        env.push_bytes(e.value.view_of())
+        env.push_byte(0u8)
+        envc += 1
+    }
+    env.push_str(extra)
+    env.push_byte(0u8)
+    let null = try {
+        PosixExtHost.openat(-100i32, std.bytes.of_str("/dev/null").view_of(),
+            2i32, 0u32)?
+    } catch { std.os.Errno { .. } => return }
+    defer ImageHost.close(null)
+    let io = null.to_i64()
+    let fds10: [i64; 10] = [io, -1, -1, io, -1, io, -1, -1, 1, 1]
+    let opts8: [i64; 8] = [0, -1, 0, 0, 0, 0, 0, -1]
+    let no_cwd: [u8; 0] = []
+    let keep: [i32; 0] = []
+    let groups: [u32; 0] = []
+    let pid = try {
+        PosixExtHost.fork_exec(exec_p.view_of(), 1i32, argv.view_of(),
+            args.len().to_i32(), 1i32, env.view_of(), envc.to_i32(), 0i32,
+            no_cwd, fds10, opts8, keep, groups)?
+    } catch { std.os.Errno { .. } => return }
+    let status: [i32; 1] = [0i32]
+    loop {
+        let again = try {
+            let _ = PosixExtHost.waitpid(pid, 0i32, mut status)?
+            false
+        } catch { std.os.Errno { code } => code == 4i32 }
+        if !again { return }
+    }
+}
