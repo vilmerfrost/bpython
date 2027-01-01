@@ -9,8 +9,7 @@ remaining work; this document describes what exists today.
 - **Safe Blood core, isolated C11 FFI shims.** The VM, compiler, allocator,
   garbage collector, and pure-compute modules use safe Blood with no
   `std.Unsafe`. Thin C11 shims in `src/ffi/` cover the rest:
-  1. *Compiled in:* generated CJK multibyte codec tables and POSIX syscalls
-     not yet exposed by `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix`
+  1. *Compiled in:* POSIX syscalls not yet exposed by `std.sys` (`fcntl`, OS `mmap(2)`, `resource`, `posix`
      `*at`/fork/`posix_spawn*`/xattr/stat/uid/gid/sched/pty/eventfd/sendfile/exec
      ops, async-signal-safe `_posixsubprocess`, `pwd`/`grp`, `termios`,
      `syslog`, `locale`, `signal`, `time`, `_posixshmem`,
@@ -239,8 +238,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `optlib.h`, `optlib_syms.h` | `OptLibHost` | Loads group 2 libraries at run time; one `load` per library |
 | `glibc_compat.c` | none | Old `fmod`/`hypot` symbol versions on Linux |
 | `fcntl_shim.c` | `FcntlHost` | `fcntl`, `ioctl`, `flock`, `resource` (`prlimit`), POSIX fd/process/affinity ops, `signal` timers, waits, and masks |
-| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/fork/`posix_spawn*`/xattr/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, async-signal-safe `_posixsubprocess`, OS `mmap(2)`, `_posixshmem`, `_multiprocessing` POSIX semaphores, `time` POSIX clocks/`tzset`, `AF_UNIX`/`SCM_RIGHTS`/in-place `connect(2)`, and `libm` special functions |
-| `cjk_codecs_shim.c` | `CjkRaw` | `_multibytecodec` and `_codecs_{cn,hk,iso2022,jp,kr,tw}` state machines over generated `cjk_tables.h` |
+| `posix_ext_shim.c` | `PosixExtHost` | `pwd`/`grp`, `termios`, `syslog`, `locale`, `posix` `*at`/fork/`posix_spawn*`/xattr/statvfs/chown/sched/pty/eventfd/sendfile/exec ops, async-signal-safe `_posixsubprocess`, OS `mmap(2)`, `_posixshmem`, `_multiprocessing` POSIX semaphores, `time` POSIX clocks/`tzset`, `AF_UNIX`/`SCM_RIGHTS`/in-place `connect(2)` |
 | `zlib_shim.c` | `ZlibHost` | `libz` streaming compression, decompression, and CRC32/Adler-32 |
 | `bz2_shim.c` | `Bz2Host` | `libbz2` streaming compression |
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
@@ -251,6 +249,28 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `curses_shim.c` | `CursesHost` | `libncursesw`/`libpanelw` terminal and panel UI (`_curses`, `_curses_panel`) |
 | `dlopen_dbm_shim.c` | `DbmHost` | Runtime `dlopen` bridge to `libgdbm` (`_gdbm`) and `libgdbm_compat` (`_dbm`) |
 | `dlopen_readline_shim.c` | `ReadlineHost` | Runtime `dlopen` bridge to `libreadline`/`libedit` (`readline` + `input()` PTY hook) |
+
+A shim holds only what Blood cannot do: calls that `std` has no binding for,
+structs whose layout only the C headers know, callbacks from a C library, and
+code that runs in a forked child. The layer of its host does the rest.
+`src/modules/posix_host.blood` is the largest one. It checks arguments, ends
+paths with a NUL, packs socket addresses and reads directories. Calls that only
+Linux has are declared with `@target(os: "linux")`, and `posix_consts.blood`
+has the constants of both systems. Many functions in `posix_ext_shim.c` only
+pass their arguments to libc. They are there because `ffi.symbols` in
+`package.blood` allows `bp_*` names alone.
+
+`_dbm` and `_gdbm` share one table of `dlopen` symbols and one implementation
+in `dbm_mod.blood`. The lock of the Python object guards each database.
+
+### CJK codecs
+
+The 24 CJK codecs have no C. `src/modules/cjk_engine.blood` has the state
+machines behind `_multibytecodec` and `_codecs_{cn,hk,iso2022,jp,kr,tw}`. It
+reads the tables from `src/modules/cjk_pack.blood`, which
+`tools/gen_cjk.py` writes from CPython 3.12. The tables are tries with 32 slots
+to a node, kept as text with 3 characters for a slot, and equal nodes are there
+once. The header of the engine lists where it differs from CPython.
 
 ### Portable binaries
 

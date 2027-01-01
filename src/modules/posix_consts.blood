@@ -1,0 +1,246 @@
+/// Platform constants of `posix`, `termios` and `os.sysconf_names`, with the
+/// values from the macOS 27 and glibc 2.39 headers.
+namespace bpython
+
+/// `termios` on macOS.
+const TERMIOS_MACOS: [(str, i64); 133] = [
+    ("TCSANOW", 0), ("TCSADRAIN", 1), ("TCSAFLUSH", 2), ("TCIFLUSH", 1),
+    ("TCOFLUSH", 2), ("TCIOFLUSH", 3), ("TCOOFF", 1), ("TCOON", 2),
+    ("TCIOFF", 3), ("TCION", 4), ("IGNBRK", 1), ("BRKINT", 2), ("IGNPAR", 4),
+    ("PARMRK", 8), ("INPCK", 16), ("ISTRIP", 32), ("INLCR", 64),
+    ("IGNCR", 128), ("ICRNL", 256), ("IXON", 512), ("IXANY", 2048),
+    ("IXOFF", 1024), ("IMAXBEL", 8192), ("IUTF8", 16384), ("OPOST", 1),
+    ("ONLCR", 2), ("OCRNL", 16), ("ONOCR", 32), ("ONLRET", 64),
+    ("OFILL", 128), ("OFDEL", 131072), ("NLDLY", 768), ("NL0", 0),
+    ("NL1", 256), ("CRDLY", 12288), ("CR0", 0), ("CR1", 4096), ("CR2", 8192),
+    ("CR3", 12288), ("TABDLY", 3076), ("TAB0", 0), ("TAB1", 1024),
+    ("TAB2", 2048), ("TAB3", 4), ("BSDLY", 32768), ("BS0", 0), ("BS1", 32768),
+    ("VTDLY", 65536), ("VT0", 0), ("VT1", 65536), ("FFDLY", 16384),
+    ("FF0", 0), ("FF1", 16384), ("CSIZE", 768), ("CS5", 0), ("CS6", 256),
+    ("CS7", 512), ("CS8", 768), ("CSTOPB", 1024), ("CREAD", 2048),
+    ("PARENB", 4096), ("PARODD", 8192), ("HUPCL", 16384), ("CLOCAL", 32768),
+    ("CRTSCTS", 196608), ("ISIG", 128), ("ICANON", 256), ("ECHO", 8),
+    ("ECHOE", 2), ("ECHOK", 4), ("ECHONL", 16), ("NOFLSH", 2147483648),
+    ("TOSTOP", 4194304), ("ECHOCTL", 64), ("ECHOPRT", 32), ("ECHOKE", 1),
+    ("FLUSHO", 8388608), ("PENDIN", 536870912), ("IEXTEN", 1024),
+    ("VINTR", 8), ("VQUIT", 9), ("VERASE", 3), ("VKILL", 5), ("VEOF", 0),
+    ("VTIME", 17), ("VMIN", 16), ("VSTART", 12), ("VSTOP", 13), ("VSUSP", 10),
+    ("VEOL", 1), ("VREPRINT", 6), ("VDISCARD", 15), ("VWERASE", 4),
+    ("VLNEXT", 14), ("VEOL2", 2), ("NCCS", 20), ("B0", 0), ("B50", 50),
+    ("B75", 75), ("B110", 110), ("B134", 134), ("B150", 150), ("B200", 200),
+    ("B300", 300), ("B600", 600), ("B1200", 1200), ("B1800", 1800),
+    ("B2400", 2400), ("B4800", 4800), ("B9600", 9600), ("B19200", 19200),
+    ("B38400", 38400), ("B57600", 57600), ("B115200", 115200),
+    ("B230400", 230400), ("TIOCGWINSZ", 1074295912),
+    ("TIOCSWINSZ", 2148037735), ("TIOCGPGRP", 1074033783),
+    ("TIOCSPGRP", 2147775606), ("TIOCOUTQ", 1074033779),
+    ("TIOCSTI", 2147578994), ("TIOCMBIS", 2147775596),
+    ("TIOCMBIC", 2147775595), ("TIOCMGET", 1074033770),
+    ("TIOCMSET", 2147775597), ("TIOCNOTTY", 536900721),
+    ("TIOCSCTTY", 536900705), ("FIONREAD", 1074030207),
+    ("FIONBIO", 2147772030), ("FIOCLEX", 536897025), ("FIONCLEX", 536897026),
+    ("TIOCEXCL", 536900621), ("TIOCNXCL", 536900622),
+]
+
+/// `termios` on Linux.
+const TERMIOS_LINUX: [(str, i64); 159] = [
+    ("TCSANOW", 0), ("TCSADRAIN", 1), ("TCSAFLUSH", 2), ("TCIFLUSH", 0),
+    ("TCOFLUSH", 1), ("TCIOFLUSH", 2), ("TCOOFF", 0), ("TCOON", 1),
+    ("TCIOFF", 2), ("TCION", 3), ("IGNBRK", 1), ("BRKINT", 2), ("IGNPAR", 4),
+    ("PARMRK", 8), ("INPCK", 16), ("ISTRIP", 32), ("INLCR", 64),
+    ("IGNCR", 128), ("ICRNL", 256), ("IUCLC", 512), ("IXON", 1024),
+    ("IXANY", 2048), ("IXOFF", 4096), ("IMAXBEL", 8192), ("IUTF8", 16384),
+    ("OPOST", 1), ("OLCUC", 2), ("ONLCR", 4), ("OCRNL", 8), ("ONOCR", 16),
+    ("ONLRET", 32), ("OFILL", 64), ("OFDEL", 128), ("NLDLY", 256), ("NL0", 0),
+    ("NL1", 256), ("CRDLY", 1536), ("CR0", 0), ("CR1", 512), ("CR2", 1024),
+    ("CR3", 1536), ("TABDLY", 6144), ("TAB0", 0), ("TAB1", 2048),
+    ("TAB2", 4096), ("TAB3", 6144), ("BSDLY", 8192), ("BS0", 0),
+    ("BS1", 8192), ("VTDLY", 16384), ("VT0", 0), ("VT1", 16384),
+    ("FFDLY", 32768), ("FF0", 0), ("FF1", 32768), ("CSIZE", 48), ("CS5", 0),
+    ("CS6", 16), ("CS7", 32), ("CS8", 48), ("CSTOPB", 64), ("CREAD", 128),
+    ("PARENB", 256), ("PARODD", 512), ("HUPCL", 1024), ("CLOCAL", 2048),
+    ("CRTSCTS", 2147483648), ("ISIG", 1), ("ICANON", 2), ("XCASE", 4),
+    ("ECHO", 8), ("ECHOE", 16), ("ECHOK", 32), ("ECHONL", 64),
+    ("NOFLSH", 128), ("TOSTOP", 256), ("ECHOCTL", 512), ("ECHOPRT", 1024),
+    ("ECHOKE", 2048), ("FLUSHO", 4096), ("PENDIN", 16384), ("IEXTEN", 32768),
+    ("VINTR", 0), ("VQUIT", 1), ("VERASE", 2), ("VKILL", 3), ("VEOF", 4),
+    ("VTIME", 5), ("VMIN", 6), ("VSWTC", 7), ("VSTART", 8), ("VSTOP", 9),
+    ("VSUSP", 10), ("VEOL", 11), ("VREPRINT", 12), ("VDISCARD", 13),
+    ("VWERASE", 14), ("VLNEXT", 15), ("VEOL2", 16), ("NCCS", 32), ("B0", 0),
+    ("B50", 1), ("B75", 2), ("B110", 3), ("B134", 4), ("B150", 5),
+    ("B200", 6), ("B300", 7), ("B600", 8), ("B1200", 9), ("B1800", 10),
+    ("B2400", 11), ("B4800", 12), ("B9600", 13), ("B19200", 14),
+    ("B38400", 15), ("B57600", 4097), ("B115200", 4098), ("B230400", 4099),
+    ("B460800", 4100), ("B500000", 4101), ("B576000", 4102),
+    ("B921600", 4103), ("B1000000", 4104), ("B1152000", 4105),
+    ("B1500000", 4106), ("B2000000", 4107), ("B2500000", 4108),
+    ("B3000000", 4109), ("B3500000", 4110), ("B4000000", 4111),
+    ("CBAUD", 4111), ("CBAUDEX", 4096), ("TIOCGWINSZ", 21523),
+    ("TIOCSWINSZ", 21524), ("TIOCGPGRP", 21519), ("TIOCSPGRP", 21520),
+    ("TIOCOUTQ", 21521), ("TIOCSTI", 21522), ("TIOCMBIS", 21526),
+    ("TIOCMBIC", 21527), ("TIOCMGET", 21525), ("TIOCMSET", 21528),
+    ("TIOCNOTTY", 21538), ("TIOCSCTTY", 21518), ("FIONREAD", 21531),
+    ("FIONBIO", 21537), ("FIOCLEX", 21585), ("FIONCLEX", 21584),
+    ("TCGETS", 21505), ("TCSETS", 21506), ("TCSETSW", 21507),
+    ("TCSETSF", 21508), ("TCSBRK", 21513), ("TCXONC", 21514),
+    ("TCFLSH", 21515), ("TIOCEXCL", 21516), ("TIOCNXCL", 21517),
+    ("TIOCINQ", 21531),
+]
+
+/// `posix` on macOS.
+const POSIX_MACOS: [(str, i64); 64] = [
+    ("O_SYNC", 128), ("O_DSYNC", 4194304), ("O_ASYNC", 64), ("EX_USAGE", 64),
+    ("EX_DATAERR", 65), ("EX_NOINPUT", 66), ("EX_NOUSER", 67),
+    ("EX_NOHOST", 68), ("EX_UNAVAILABLE", 69), ("EX_SOFTWARE", 70),
+    ("EX_OSERR", 71), ("EX_OSFILE", 72), ("EX_CANTCREAT", 73),
+    ("EX_IOERR", 74), ("EX_TEMPFAIL", 75), ("EX_PROTOCOL", 76),
+    ("EX_NOPERM", 77), ("EX_CONFIG", 78), ("ST_RDONLY", 1), ("ST_NOSUID", 2),
+    ("SCHED_OTHER", 1), ("SCHED_FIFO", 4), ("SCHED_RR", 2), ("SEEK_DATA", 4),
+    ("SEEK_HOLE", 3), ("RTLD_LAZY", 1), ("RTLD_NOW", 2), ("RTLD_GLOBAL", 8),
+    ("RTLD_LOCAL", 4), ("RTLD_NODELETE", 128), ("RTLD_NOLOAD", 16),
+    ("P_ALL", 0), ("P_PID", 1), ("P_PGID", 2), ("P_PIDFD", 3), ("WEXITED", 4),
+    ("WSTOPPED", 8), ("WNOWAIT", 32), ("CLD_EXITED", 1), ("CLD_KILLED", 2),
+    ("CLD_DUMPED", 3), ("CLD_TRAPPED", 4), ("CLD_STOPPED", 5),
+    ("CLD_CONTINUED", 6), ("NGROUPS_MAX", 16), ("TMP_MAX", 308915776),
+    ("O_ACCMODE", 3), ("O_FSYNC", 128), ("O_NDELAY", 4), ("O_NOCTTY", 131072),
+    ("O_NOFOLLOW", 256), ("O_DIRECTORY", 1048576), ("O_CLOEXEC", 16777216),
+    ("PIDFD_NONBLOCK", 4), ("F_LOCK", 1), ("F_TLOCK", 2), ("F_ULOCK", 0),
+    ("F_TEST", 3), ("POSIX_SPAWN_OPEN", 0), ("POSIX_SPAWN_CLOSE", 1),
+    ("POSIX_SPAWN_DUP2", 2), ("XATTR_CREATE", 2), ("XATTR_REPLACE", 4),
+    ("XATTR_SIZE_MAX", 65536),
+]
+
+/// `posix` on Linux for x86_64. `posix_const` corrects it for arm64.
+const POSIX_LINUX: [(str, i64); 132] = [
+    ("O_DIRECT", 16384), ("O_NOATIME", 262144), ("O_PATH", 2097152),
+    ("O_TMPFILE", 4259840), ("O_SYNC", 1052672), ("O_DSYNC", 4096),
+    ("O_ASYNC", 8192), ("O_LARGEFILE", 0), ("EX_USAGE", 64),
+    ("EX_DATAERR", 65), ("EX_NOINPUT", 66), ("EX_NOUSER", 67),
+    ("EX_NOHOST", 68), ("EX_UNAVAILABLE", 69), ("EX_SOFTWARE", 70),
+    ("EX_OSERR", 71), ("EX_OSFILE", 72), ("EX_CANTCREAT", 73),
+    ("EX_IOERR", 74), ("EX_TEMPFAIL", 75), ("EX_PROTOCOL", 76),
+    ("EX_NOPERM", 77), ("EX_CONFIG", 78), ("ST_RDONLY", 1), ("ST_NOSUID", 2),
+    ("ST_NODEV", 4), ("ST_NOEXEC", 8), ("ST_SYNCHRONOUS", 16),
+    ("ST_MANDLOCK", 64), ("ST_WRITE", 128), ("ST_APPEND", 256),
+    ("ST_NOATIME", 1024), ("ST_NODIRATIME", 2048), ("ST_RELATIME", 4096),
+    ("SCHED_OTHER", 0), ("SCHED_FIFO", 1), ("SCHED_RR", 2),
+    ("SCHED_BATCH", 3), ("SCHED_IDLE", 5),
+    ("SCHED_RESET_ON_FORK", 1073741824), ("SEEK_DATA", 3), ("SEEK_HOLE", 4),
+    ("GRND_RANDOM", 2), ("GRND_NONBLOCK", 1), ("RTLD_LAZY", 1),
+    ("RTLD_NOW", 2), ("RTLD_GLOBAL", 256), ("RTLD_LOCAL", 0),
+    ("RTLD_NODELETE", 4096), ("RTLD_NOLOAD", 4), ("RTLD_DEEPBIND", 8),
+    ("POSIX_FADV_NORMAL", 0), ("POSIX_FADV_RANDOM", 1),
+    ("POSIX_FADV_SEQUENTIAL", 2), ("POSIX_FADV_WILLNEED", 3),
+    ("POSIX_FADV_DONTNEED", 4), ("POSIX_FADV_NOREUSE", 5), ("RWF_DSYNC", 2),
+    ("RWF_HIPRI", 1), ("RWF_SYNC", 4), ("RWF_NOWAIT", 8), ("RWF_APPEND", 16),
+    ("P_ALL", 0), ("P_PID", 1), ("P_PGID", 2), ("P_PIDFD", 3), ("WEXITED", 4),
+    ("WSTOPPED", 2), ("WNOWAIT", 16777216), ("CLD_EXITED", 1),
+    ("CLD_KILLED", 2), ("CLD_DUMPED", 3), ("CLD_TRAPPED", 4),
+    ("CLD_STOPPED", 5), ("CLD_CONTINUED", 6), ("NGROUPS_MAX", 65536),
+    ("TMP_MAX", 238328), ("O_ACCMODE", 3), ("O_FSYNC", 1052672),
+    ("O_RSYNC", 1052672), ("O_NDELAY", 2048), ("O_NOCTTY", 256),
+    ("O_NOFOLLOW", 131072), ("O_DIRECTORY", 65536), ("O_CLOEXEC", 524288),
+    ("CLONE_NEWNS", 131072), ("CLONE_NEWCGROUP", 33554432),
+    ("CLONE_NEWUTS", 67108864), ("CLONE_NEWIPC", 134217728),
+    ("CLONE_NEWUSER", 268435456), ("CLONE_NEWPID", 536870912),
+    ("CLONE_NEWNET", 1073741824), ("CLONE_NEWTIME", 128), ("CLONE_FS", 512),
+    ("CLONE_FILES", 1024), ("CLONE_SIGHAND", 2048), ("CLONE_THREAD", 65536),
+    ("CLONE_SYSVSEM", 262144), ("EFD_CLOEXEC", 524288),
+    ("EFD_NONBLOCK", 2048), ("EFD_SEMAPHORE", 1), ("MFD_CLOEXEC", 1),
+    ("MFD_ALLOW_SEALING", 2), ("MFD_HUGETLB", 4), ("MFD_HUGE_SHIFT", 26),
+    ("MFD_HUGE_MASK", 63), ("MFD_HUGE_64KB", 1073741824),
+    ("MFD_HUGE_512KB", 1275068416), ("MFD_HUGE_1MB", 1342177280),
+    ("MFD_HUGE_2MB", 1409286144), ("MFD_HUGE_8MB", 1543503872),
+    ("MFD_HUGE_16MB", 1610612736), ("MFD_HUGE_32MB", 1677721600),
+    ("MFD_HUGE_256MB", 1879048192), ("MFD_HUGE_512MB", 1946157056),
+    ("MFD_HUGE_1GB", 2013265920), ("MFD_HUGE_2GB", 2080374784),
+    ("MFD_HUGE_16GB", 2281701376), ("PIDFD_NONBLOCK", 2048), ("F_LOCK", 1),
+    ("F_TLOCK", 2), ("F_ULOCK", 0), ("F_TEST", 3), ("POSIX_SPAWN_OPEN", 0),
+    ("POSIX_SPAWN_CLOSE", 1), ("POSIX_SPAWN_DUP2", 2), ("SPLICE_F_MOVE", 1),
+    ("SPLICE_F_NONBLOCK", 2), ("SPLICE_F_MORE", 4), ("XATTR_CREATE", 1),
+    ("XATTR_REPLACE", 2), ("XATTR_SIZE_MAX", 65536),
+]
+
+/// `os.sysconf_names` on macOS.
+const SYSCONF_MACOS: [(str, i64); 25] = [
+    ("SC_ARG_MAX", 1), ("SC_CHILD_MAX", 2), ("SC_CLK_TCK", 3),
+    ("SC_NGROUPS_MAX", 4), ("SC_OPEN_MAX", 5), ("SC_STREAM_MAX", 26),
+    ("SC_TZNAME_MAX", 27), ("SC_PAGESIZE", 29), ("SC_PAGE_SIZE", 29),
+    ("SC_IOV_MAX", 56), ("SC_LINE_MAX", 15), ("SC_HOST_NAME_MAX", 72),
+    ("SC_LOGIN_NAME_MAX", 73), ("SC_TTY_NAME_MAX", 101),
+    ("SC_SYMLOOP_MAX", 120), ("SC_GETPW_R_SIZE_MAX", 71),
+    ("SC_GETGR_R_SIZE_MAX", 70), ("SC_THREAD_STACK_MIN", 93),
+    ("SC_NPROCESSORS_CONF", 57), ("SC_NPROCESSORS_ONLN", 58),
+    ("SC_PHYS_PAGES", 200), ("SC_SEM_VALUE_MAX", 50), ("SC_VERSION", 8),
+    ("SC_JOB_CONTROL", 6), ("SC_SAVED_IDS", 7),
+]
+
+/// `os.sysconf_names` on Linux.
+const SYSCONF_LINUX: [(str, i64); 26] = [
+    ("SC_ARG_MAX", 0), ("SC_CHILD_MAX", 1), ("SC_CLK_TCK", 2),
+    ("SC_NGROUPS_MAX", 3), ("SC_OPEN_MAX", 4), ("SC_STREAM_MAX", 5),
+    ("SC_TZNAME_MAX", 6), ("SC_PAGESIZE", 30), ("SC_PAGE_SIZE", 30),
+    ("SC_IOV_MAX", 60), ("SC_LINE_MAX", 43), ("SC_HOST_NAME_MAX", 180),
+    ("SC_LOGIN_NAME_MAX", 71), ("SC_TTY_NAME_MAX", 72),
+    ("SC_SYMLOOP_MAX", 173), ("SC_GETPW_R_SIZE_MAX", 70),
+    ("SC_GETGR_R_SIZE_MAX", 69), ("SC_THREAD_STACK_MIN", 75),
+    ("SC_NPROCESSORS_CONF", 83), ("SC_NPROCESSORS_ONLN", 84),
+    ("SC_PHYS_PAGES", 85), ("SC_AVPHYS_PAGES", 86), ("SC_SEM_VALUE_MAX", 33),
+    ("SC_VERSION", 29), ("SC_JOB_CONTROL", 7), ("SC_SAVED_IDS", 8),
+]
+
+/// Copies the name at `idx` and returns its length and its value.
+fn const_row(tab: [(str, i64)], idx: i32, mut name_buf: [u8]) -> Option<(i32, i64)> {
+    if idx < 0 || idx.to_u64() >= tab.len() { return .None }
+    let (name, val) = tab[idx.to_u64()]
+    .Some((std.slice.copy_bytes(mut name_buf, name).to_i32(), val))
+}
+
+pub fn termios_const(idx: i32, mut name_buf: [u8]) -> Option<(i32, i64)> {
+    if std.os.linux() { const_row(TERMIOS_LINUX, idx, mut name_buf) } else {
+        const_row(TERMIOS_MACOS, idx, mut name_buf)
+    }
+}
+
+pub fn sysconf_const(idx: i32, mut name_buf: [u8]) -> Option<(i32, i64)> {
+    if std.os.linux() { const_row(SYSCONF_LINUX, idx, mut name_buf) } else {
+        const_row(SYSCONF_MACOS, idx, mut name_buf)
+    }
+}
+
+pub fn posix_const(idx: i32, mut name_buf: [u8]) -> Option<(i32, i64)> {
+    if !std.os.linux() { return const_row(POSIX_MACOS, idx, mut name_buf) }
+    let .Some((n, val)) = const_row(POSIX_LINUX, idx, mut name_buf) else {
+        return .None
+    }
+    if host_is_arm64() {
+        val = posix_const_arm64(POSIX_LINUX[idx.to_u64()].0, val)
+    }
+    .Some((n, val))
+}
+
+/// The open flags that Linux numbers differently on arm64.
+fn posix_const_arm64(name: str, val: i64) -> i64 {
+    match name {
+        "O_DIRECTORY" => 0x4000,
+        "O_NOFOLLOW" => 0x8000,
+        "O_DIRECT" => 0x1_0000,
+        "O_LARGEFILE" => 0x2_0000,
+        "O_TMPFILE" => 0x40_4000,
+        _ => val,
+    }
+}
+
+pub fn termios_const_total() -> i32 {
+    if std.os.linux() { 159 } else { 133 }
+}
+pub fn posix_const_total() -> i32 {
+    if std.os.linux() { 132 } else { 64 }
+}
+pub fn sysconf_const_total() -> i32 {
+    if std.os.linux() { 26 } else { 25 }
+}
+
+pub fn host_is_arm64() -> bool {
+    std.os.host_cpu() == std.os.CpuArch.Aarch64
+}

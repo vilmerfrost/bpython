@@ -135,9 +135,8 @@ interpreters:
 - Core VM, compiler, allocator, and GC written in safe Blood with no
   `std.Unsafe`; thin isolated C11 FFI shims under `src/ffi/` split into
   permissive libraries (`libssl`/`libcrypto`, `libsqlite3`, `libexpat`,
-  `libz`, `libbz2`, `liblzma`, `libncursesw`/`libpanelw`, CJK codec
-  tables) that load on first use unless macOS guarantees them,
-  runtime-`dlopen` optional libraries
+  `libz`, `libbz2`, `liblzma`, `libncursesw`/`libpanelw`) that load on
+  first use unless macOS guarantees them, runtime-`dlopen` optional libraries
   (`libgdbm`, `libgdbm_compat`, `libreadline`/`libedit` with zero
   link-time GPL dependency), and OS syscalls (`fcntl`, `mmap`, `resource`,
   `posix`, `_posixsubprocess`, `pwd`/`grp`, `termios`, `syslog`, `locale`,
