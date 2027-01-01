@@ -35,8 +35,10 @@ Continue profiling with `blood profile bpython.main --release --sample
   0.72x, `oop_dispatch` 0.83x; 7-workload compute geomean is currently
   1.01x and `mt_4threads` is 1.48x) and keep `import site` startup ahead
   of CPython (7.99 ms vs 10.46 ms, 1.31x).
-- Evaluate release build flags (`--lto thin`, `--opt 3`, PGO) and reduce
-  per-object lock contention under heavy multi-threaded workloads.
+- Decide whether releases use first-use binding (`tools/gen_lazybind.py`)
+  and PGO (`tools/pgo_train.py`). Both are measured in
+  [experiments.md](experiments.md), and `blood build` uses neither yet.
+- Reduce per-object lock contention under heavy multi-threaded workloads.
 
 ## 3. Code generation and structural cleanup
 

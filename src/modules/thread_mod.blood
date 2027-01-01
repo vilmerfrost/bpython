@@ -1113,6 +1113,16 @@ pub fn py_thread_worker(w: World, move owner: WorldOwner, job: u64)
         }
     }
     decref(w, mut t, res)
+
+    // Lower the count first. Dropping the function can run a weakref callback
+    // or a finalizer, which may tell another thread that this one is done. That
+    // thread must not find it in `_thread._count()`. It also has to happen
+    // before `_set_sentinel()` is released, for threads that wake from
+    // `t.join()`. A fork in this worker made its thread the main one and set
+    // the count to 0, so the survivor has nothing to take back.
+    if !is_main_thread(w, t) {
+        let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
+    }
     decref(w, mut t, func)
     decref(w, mut t, pos)
     decref(w, mut t, kw)
@@ -1127,9 +1137,6 @@ pub fn py_thread_worker(w: World, move owner: WorldOwner, job: u64)
     thread_cleanup_locals(w, mut t)
     drain_trash(w, mut t)
 
-    // Decrement active thread count before releasing `_set_sentinel()` so
-    // threads waking from `t.join()` observe the updated count immediately.
-    let _ = mem_add(w, G_THREAD_COUNT, 0xFFFF_FFFF_FFFF_FFFF)
     if t.sentinel_lock.bits != 0 {
         let sl = t.sentinel_lock
         t.sentinel_lock = NULL

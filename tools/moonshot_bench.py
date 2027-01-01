@@ -6,15 +6,20 @@ limits, so one number for all three hides a slow engine behind a fast start.
 This tool measures each on its own:
 
     cold        whole processes, interleaved: wall time, CPU time, peak RSS,
-                and on macOS retired instructions
+                and on macOS retired instructions and private memory
     in_process  the same bodies and small operations without the start
     idle        in-process rows while one other thread waits on an Event
     worker      one `--btest-worker`: latency, state leaks, memory growth
     c_lines     lines in src/ffi, written by hand or generated
 
+The report starts with a scorecard of these, and has the memory of the cold
+rows in a table of its own. Each table shows CPython next to bpython, and with
+`--compare` also bpython in the saved result.
+
 Usage:
     python3.12 tools/moonshot_bench.py --write tools/moonshot_baseline.json
     python3.12 tools/moonshot_bench.py --compare tools/moonshot_baseline.json
+    python3.12 tools/moonshot_bench.py --bin /path/to/another/bpython
 
 The whole run takes about a minute. `--sections cold,worker` runs a part.
 The pytest row needs pytest, either in the CPython that runs this tool or in
@@ -25,6 +30,7 @@ Instructions do not depend on the load, so judge small changes by them.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -240,18 +246,26 @@ class Engine:
         scale = 1 << 20 if sys.platform == "darwin" else 1 << 10
         return wall, (use.ru_utime + use.ru_stime) * 1e3, use.ru_maxrss / scale
 
-    def instructions(self, *args):
-        """Retired instructions in millions, the fewest of three runs."""
-        best = None
+    def usage(self, *args):
+        """Retired instructions in millions and private memory in MiB.
+
+        The least of three runs. macOS only: `time` prints neither on Linux.
+        """
+        best = {}
         for _ in range(3):
             err = subprocess.run(
                 ["/usr/bin/time", "-l", self.exe, *map(str, args)],
                 env=self.env, check=True, capture_output=True, text=True).stderr
-            got = re.search(r"(\d+)\s+instructions retired", err)
-            if not got:
-                return None
-            best = min(int(got[1]), best or int(got[1]))
-        return round(best / 1e6, 1)
+            for key, text in (("minstr", "instructions retired"),
+                              ("private_mib", "peak memory footprint")):
+                if got := re.search(rf"(\d+)\s+{text}", err):
+                    best[key] = min(int(got[1]), best.get(key, int(got[1])))
+        out = {}
+        if "minstr" in best:
+            out["minstr"] = round(best["minstr"] / 1e6, 1)
+        if "private_mib" in best:
+            out["private_mib"] = round(best["private_mib"] / (1 << 20), 2)
+        return out
 
     def output(self, *args):
         return subprocess.run([self.exe, *map(str, args)], env=self.env,
@@ -295,7 +309,8 @@ def run_cold(engines, tmp, rounds, pytest_site):
         row = rows[name] = {}
         if sys.platform == "darwin":
             for e in engines:
-                row[f"{e.name}_minstr"] = e.instructions(paths[name])
+                row.update((f"{e.name}_{key}", value) for key, value
+                           in e.usage(paths[name]).items())
         for engine, got in by_engine.items():
             wall, cpu, rss = zip(*got)
             row[f"{engine}_ms"] = round(statistics.median(wall), 2)
@@ -442,15 +457,74 @@ def print_table(title, rows, old):
         print(line)
 
 
+def geomean(values):
+    return math.exp(sum(map(math.log, values)) / len(values))
+
+
+def print_scorecard(data, base, titles):
+    """One line per scoreboard, so a loss in one cannot hide in another."""
+    if not titles.keys() & data.keys():
+        return
+    print("\n## Scorecard\n")
+    print("| Scoreboard | Rows faster than CPython | Against CPython |"
+          + (" Against before |" if base else ""))
+    print("|---|---:|---:|" + ("---:|" if base else ""))
+    for key, title in titles.items():
+        rows = {name: row for name, row in data.get(key, {}).items()
+                if "skipped" not in row}
+        if not rows:
+            continue
+        # From the times, as a rounded factor can be 0.
+        ahead = sum(r["bpython_ms"] < r["cpython_ms"] for r in rows.values())
+        line = (f"| {title} | {ahead} of {len(rows)} | "
+                f"{geomean([r['cpython_ms'] / r['bpython_ms'] for r in rows.values()]):.2f}x |")
+        if base:
+            old = base.get(key, {})
+            both = [old[name]["bpython_ms"] / row["bpython_ms"]
+                    for name, row in rows.items()
+                    if "bpython_ms" in old.get(name, {})]
+            line += f" {geomean(both):.2f}x |" if both else " |"
+        print(line)
+    print("\nFactors are geometric means over the rows of a scoreboard.")
+
+
+def print_memory(rows, old):
+    """Peak RSS counts shared pages. Private memory is the cost of one more
+    process."""
+    for key, title in (("private_mib", "Private memory"),
+                       ("peak_rss_mib", "Peak RSS")):
+        rows_now = {name: row for name, row in rows.items()
+                    if f"bpython_{key}" in row}
+        if not rows_now:
+            continue
+        had = {name: old.get(name, {}).get(f"bpython_{key}")
+               for name in rows_now}
+        before = any(had.values())
+        print(f"\n## {title}, cold process, MiB\n")
+        print("| Row | bpython | CPython |" + (" Before |" if before else ""))
+        print("|---|---:|---:|" + ("---:|" if before else ""))
+        for name, row in rows_now.items():
+            line = (f"| {name} | {row[f'bpython_{key}']:.1f} | "
+                    f"{row[f'cpython_{key}']:.1f} |")
+            if before:
+                line += f" {had[name]:.1f} |" if had[name] else " |"
+            print(line)
+
+
 def report(data, base):
     print("# Moonshot scoreboards")
     print("\nSpeedup is CPython time over bpython time. Above 1 is faster.")
+    if base:
+        print(f"\"Before\" is bpython {base['meta']['commit']} in a saved "
+              "result, measured at another time.")
     titles = {"cold": "Cold process, median",
               "in_process": "In process, start excluded, minimum",
               "idle": "One idle thread alive, minimum"}
+    print_scorecard(data, base, titles)
     for key, title in titles.items():
         if key in data:
             print_table(title, data[key], base.get(key))
+    print_memory(data.get("cold", {}), base.get("cold", {}))
     counts = {name: (row.get("bpython_minstr"),
                      base.get("cold", {}).get(name, {}).get("bpython_minstr"))
               for name, row in data.get("cold", {}).items()}
@@ -462,10 +536,11 @@ def report(data, base):
         print("\nSlowdown by the idle thread: " + ", ".join(
             f"{n} {r['bpython_slowdown']}x (CPython {r['cpython_slowdown']}x)"
             for n, r in data["idle"].items()))
-    for key in ("worker", "c_lines"):
+    for key, title in (("worker", "Resident worker, many test files in one process"),
+                       ("c_lines", "Lines of C in src/ffi")):
         if key not in data:
             continue
-        print(f"\n## {key}\n")
+        print(f"\n## {title}\n")
         old = base.get(key, {})
         for name, value in data[key].items():
             if name.endswith("_files"):
@@ -476,7 +551,7 @@ def report(data, base):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--bpython", type=Path, default=ROOT / "bpython")
+    ap.add_argument("--bpython", "--bin", type=Path, default=ROOT / "bpython")
     ap.add_argument("--cpython", default=sys.executable)
     ap.add_argument("--pytest-site", type=Path)
     ap.add_argument("--rounds", type=int, default=15, help="cold launches per row")

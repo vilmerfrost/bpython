@@ -130,6 +130,10 @@ workers it holds the mode, and it changes only under `G_STW_LOCK`:
   thread attach.
 - Once the last worker has finished its final decrefs, allocator flushes and
   detach, the main thread resets the word at a safepoint (`EB_UNLATCH`).
+- `_thread._count()` reads `G_THREAD_COUNT`. An ending worker lowers it
+  before it drops the thread's function and before it releases the join
+  lock. Both can tell another thread that this one is done, and that thread
+  must not find it in the count.
 
 So the mode changes under a thread only at a safepoint or while it is
 detached. Code must ask again after any call that can run Python. Before
@@ -395,6 +399,15 @@ allocation hooks.
 
 Generators, coroutines, and async generators own a suspended heap frame
 and swap `Thread.handled` across resume/suspend boundaries.
+
+`sum()` of a generator, also through a step-1 `islice`, runs natively when
+the way from a `yield` back to it has only int and bool arithmetic on locals.
+After 64 steps `gen_trace` (`src/vm/eval.blood`) records that way with the
+values in the frame and compiles it as a range loop for the loop JIT. A
+branch becomes a guard for the side it took. The native loop stores the
+locals once per pass, so a failed guard, a big int or another type leaves the
+frame as it was at the last `yield`, and the interpreter does that step. It
+also stops for signals and other threads. `BPYTHON_OFF=loops` turns it off.
 
 ## Seams for the performance waves
 

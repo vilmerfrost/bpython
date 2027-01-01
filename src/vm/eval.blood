@@ -321,9 +321,263 @@ pub fn eval_frame_gen(w: World, mut t: Thread, f: u64) -> Val needs { Sys } {
     res
 }
 
+// ---- native generator sums -----------------------------------------------------
+//
+// `sum()` of a generator repeats one path: from the `yield` where the
+// generator stopped to the next stop at the same `yield`. `gen_trace` records
+// that path once, with the values in the frame, as a range plan for the loop
+// JIT. Variable 0 is the sum of the yielded ints.
+//
+// The plan only has int and bool arithmetic on locals, so it has no side
+// effects. A branch becomes a guard for the side it took. The native loop
+// commits all variables at the end of a pass, so when a guard fails, the frame
+// is exactly what it was at the last `yield`. The interpreter then does the
+// next step, whatever that is: a big int, an error or the end.
+
+/// The most instructions on a path from one `yield` to the next.
+const GEN_TRACE_MAX: u64 = 64
+/// The most values on the stack of a path. Guards need one more.
+const GEN_TRACE_STACK: u64 = 8
+/// Steps of one sum before its generator is worth compiling.
+const GEN_HOT: u64 = 64
+/// A native run shorter than this cost more than it saved.
+const GEN_RUN_MIN: i64 = 16
+/// Items to ask for when nothing limits the sum.
+const GEN_RUN_ALL: i64 = 1 << 50
+/// `sum_ints` adds machine words while the total is at most this far from 0.
+const SUM_ACC_MAX: i64 = 4_000_000_000_000_000_000
+
+/// The plan variable for local `slot`, or -1. `now` holds the value of each
+/// variable at this point of the path.
+fn gen_trace_var(w: World, lp: u64, slot: u64, write: bool,
+    mut vars: Vec<JitVarSpec>, mut now: Vec<Val>) -> i64 {
+    for i in 1..vars.len() {
+        if vars[i].slot == slot {
+            if write { vars[i].written = true }
+            return i.to_i64()
+        }
+    }
+    if vars.len() >= JIT_MAX_VARS { return -1 }
+    let v = ldv(w, lp + slot)
+    let ty = jit_val_type(w, v)
+    if !write && ty != JT_INT && ty != JT_BOOL { return -1 }
+    vars.push(JitVarSpec { kind: JIT_VK_FAST, slot, vtype: ty,
+        read_before_write: !write, written: write })
+    now.push(v)
+    (vars.len() - 1).to_i64()
+}
+
+/// Emits a guard that leaves native code unless the bool on top of `sp`
+/// values equals `want`. The sum leaves the immediate range only for the
+/// other bool, and every int sum is checked for that.
+fn gen_trace_guard(mut ir: Vec<JitIr>, sp: u64, want: bool) {
+    ir.push(JitIr { op: JIR_LOAD_CONST, ty: JT_INT, a: 0, sp_before: sp,
+        val: if want { IMM_MIN - 1 } else { IMM_MAX } })
+    ir.push(JitIr { op: JIR_ADD, ty: JT_INT, a: 0, sp_before: sp + 1, val: 0 })
+}
+
+/// Records the path from the `yield` at `stop_pc` back to it. `reject` tells
+/// whether a failure is final or only due to the values of this moment.
+fn gen_trace(w: World, ev: Eval, stop_pc: u64, mut reject: bool)
+    -> Option<JitPlan> {
+    reject = true
+    let vars: Vec<JitVarSpec> = [JitVarSpec { kind: JIT_VK_TEMP, slot: 0,
+        vtype: JT_INT, read_before_write: true, written: true }]
+    let now: Vec<Val> = [imm(0)]
+    let ir: Vec<JitIr> = []
+    // The value that `next()` sends.
+    let stk: Vec<Val> = [NONE]
+    let pc = stop_pc + 1
+    for _ in 0..GEN_TRACE_MAX {
+        let ins = ld(w, ev.instr + pc)
+        let op = ins & 0xFF
+        let arg = ins >> 8
+        let sp = stk.len()
+        pc += 1
+        match op {
+            OP_NOP => {},
+            OP_RESUME => { if arg != 1 { return .None } },
+            OP_POP_TOP => {
+                if sp == 0 { return .None }
+                stk.truncate(sp - 1)
+            },
+            OP_LOAD_FAST | OP_LOAD_FAST_CHECK => {
+                if sp >= GEN_TRACE_STACK { return .None }
+                let i = gen_trace_var(w, ev.lp, arg, false, mut vars, mut now)
+                if i < 0 { reject = false; return .None }
+                let v = now[i.to_u64()]
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: jit_val_type(w, v),
+                    a: i.to_u64(), sp_before: sp, val: 0 })
+                stk.push(v)
+            },
+            OP_STORE_FAST => {
+                if sp == 0 { return .None }
+                let v = stk[sp - 1]
+                let ty = jit_val_type(w, v)
+                if ty != JT_INT && ty != JT_BOOL { return .None }
+                let n = vars.len()
+                let i = gen_trace_var(w, ev.lp, arg, true, mut vars, mut now)
+                if i < 0 { return .None }
+                let k = i.to_u64()
+                if k == n { vars[k].vtype = ty }
+                if vars[k].vtype != ty { reject = false; return .None }
+                now[k] = v
+                ir.push(JitIr { op: JIR_STORE_VAR, ty, a: k, sp_before: sp,
+                    val: 0 })
+                stk.truncate(sp - 1)
+            },
+            OP_LOAD_CONST => {
+                if sp >= GEN_TRACE_STACK { return .None }
+                let v = const_at(w, ev, arg)
+                let ty = jit_val_type(w, v)
+                if ty != JT_INT && ty != JT_BOOL { return .None }
+                ir.push(JitIr { op: JIR_LOAD_CONST, ty, a: 0, sp_before: sp,
+                    val: jit_val_bits(w, v, ty) })
+                stk.push(v)
+            },
+            OP_BINARY_OP | OP_COMPARE_OP => {
+                pc += 1
+                if sp < 2 { return .None }
+                let a = stk[sp - 2]
+                let b = stk[sp - 1]
+                if !a.is_int() || !b.is_int() { reject = false; return .None }
+                let r = NULL
+                if op == OP_COMPARE_OP {
+                    let cmp = arg >> 4
+                    if cmp > CMP_GE { return .None }
+                    r = bool_val(imm_compare(a.int(), b.int(), cmp))
+                    ir.push(JitIr { op: JIR_CMP, ty: JT_BOOL, a: cmp,
+                        sp_before: sp, val: 0 })
+                } else {
+                    let jop = jit_map_int_binop(arg)
+                    if jop == 0 { return .None }
+                    r = imm_binop(a, b, arg)
+                    if !r.is_int() { reject = false; return .None }
+                    ir.push(JitIr { op: jop, ty: JT_INT, a: 0, sp_before: sp,
+                        val: 0 })
+                }
+                stk.truncate(sp - 2)
+                stk.push(r)
+            },
+            OP_POP_JUMP_IF_FALSE | OP_POP_JUMP_IF_TRUE => {
+                if sp == 0 { return .None }
+                let v = stk[sp - 1]
+                stk.truncate(sp - 1)
+                let truth = v.bits == TRUE.bits
+                if v.is_int() {
+                    truth = v.int() != 0
+                    ir.push(JitIr { op: JIR_NOT, ty: JT_INT, a: 0,
+                        sp_before: sp, val: 0 })
+                    gen_trace_guard(mut ir, sp, !truth)
+                } else if truth || v.bits == FALSE.bits {
+                    gen_trace_guard(mut ir, sp, truth)
+                } else {
+                    return .None
+                }
+                if truth == (op == OP_POP_JUMP_IF_TRUE) { pc += arg }
+            },
+            OP_JUMP_FORWARD => { pc += arg },
+            OP_JUMP_BACKWARD | OP_JUMP_BACKWARD_NO_INTERRUPT => { pc -= arg },
+            OP_YIELD_VALUE => {
+                if pc - 1 != stop_pc || sp != 1 { return .None }
+                if !stk[0].is_int() { reject = false; return .None }
+                ir.push(JitIr { op: JIR_LOAD_VAR, ty: JT_INT, a: 0,
+                    sp_before: 1, val: 0 })
+                ir.push(JitIr { op: JIR_ADD, ty: JT_INT, a: 0, sp_before: 2,
+                    val: 0 })
+                ir.push(JitIr { op: JIR_STORE_VAR, ty: JT_INT, a: 0,
+                    sp_before: 1, val: 0 })
+                return .Some(JitPlan { is_while: false, loop_kind: JLK_RANGE,
+                    elem_ty0: JT_INT, elem_ty1: JT_NONE,
+                    needs_builtin_range: false, has_calls: false, vars,
+                    attrs: [], guards: [], ir, exit_pcs: [],
+                    max_stack: GEN_TRACE_STACK + 1, has_globals: false })
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Lets native code run up to `left` steps of the suspended generator in `ev`
+/// and adds what it yields to `acc`. Returns the number of steps, or -1 when
+/// this generator will never run natively. Compiles it only when `hot`.
+fn gen_sum_native(w: World, mut t: Thread, ev: Eval, left: i64, hot: bool,
+    mut acc: i64) -> i64 needs { Sys } {
+    if switched_off(w, OFF_LOOPS) { return -1 }
+    if world_shared(w) { return 0 }
+    let pc = ld(w, ev.f + F_PC)
+    if pc == 0 || pc >= 0x1F_FFFF
+        || (ld(w, ev.instr + pc - 1) & 0xFF) != OP_YIELD_VALUE { return 0 }
+    let code_id = ld(w, ld(w, ev.f + F_CODE) + CODE_ID)
+    if code_id == 0 { return -1 }
+    let key = jit_make_key(code_id, JLK_GEN_YIELD, JT_INT, JT_NONE, pc - 1)
+    let slot = t.jit_index.lookup(key) ?? std.u64.MAX
+    if slot == 0 { return -1 }
+    if slot == std.u64.MAX {
+        if !hot { return 0 }
+        let reject = false
+        let .Some(plan) = gen_trace(w, ev, pc - 1, mut reject) else {
+            if !reject { return 0 }
+            t.jit_index.insert(key, 0)
+            return -1
+        }
+        let .Some(entry) = jit_compile_plan(move plan, code_id, pc - 1, key)
+            else {
+            t.jit_index.insert(key, 0)
+            return -1
+        }
+        slot = jit_cache_insert(mut t, move entry) + 1
+    }
+    let idx = slot - 1
+    let regs: [i64; 12] = [0i64; 12]
+    let nvars = t.jit_cache[idx].vars.len()
+    for k in 1..nvars {
+        let vs = t.jit_cache[idx].vars[k]
+        let v = ldv(w, ev.lp + vs.slot)
+        let ty = jit_val_type(w, v)
+        if vs.read_before_write {
+            if ty != vs.vtype { return 0 }
+            regs[k] = jit_val_bits(w, v, ty)
+        } else if v.bits != 0 && ty == JT_NONE {
+            // Overwriting an object may free it and run Python code.
+            return 0
+        }
+    }
+    let fn_addr = t.jit_cache[idx].fn_addr
+    let aux: [i64; 7] = [0, 0, left, 0, 0, 0, 0]
+    while aux[2] > 0 && acc >= -SUM_ACC_MAX && acc <= SUM_ACC_MAX {
+        aux[3] = JIT_BATCH_ITERS
+        let rc = jit_host_call(fn_addr, mut regs, mut aux)
+        acc += regs[0]
+        regs[0] = 0
+        if rc != 0 { break }
+        if ld(w, G_SIG_PUMP_STARTED) == 0 && is_main_thread(w, t)
+            && FcntlHost.peek_shim_signals() != 0 {
+            let _ = mem_or(w, G_EVAL_BREAKER, EB_SIGNAL)
+        }
+        // The next step in the interpreter does what is due.
+        if ld(w, G_EVAL_BREAKER) != 0 { break }
+    }
+    let ran = left - aux[2]
+    if ran == 0 { return 0 }
+    // No written variable held an object, so there is nothing to release.
+    for k in 1..nvars {
+        let vs = t.jit_cache[idx].vars[k]
+        if !vs.written { continue }
+        stv(w, ev.lp + vs.slot, if vs.vtype == JT_BOOL {
+            bool_val(regs[k] != 0)
+        } else {
+            imm(regs[k])
+        })
+    }
+    ran
+}
+
 /// Drives a suspended generator (optionally wrapped in a step-1 `islice`)
 /// directly inside `sum()` with a single `try/catch` and a reused `Eval`
-/// struct, returning `(new_acc, stopper_or_NULL, done)`.
+/// struct, returning `(new_acc, stopper_or_NULL, done)`. Int generators run
+/// in native code, see `gen_trace`.
 pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
     start_acc: i64) -> (i64, Val, bool) needs { Sys } fails { PyErr } {
     let g = gen.bits
@@ -344,10 +598,15 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
     defer leave(mut t)
     let stopper = NULL
     let done = false
+    // Native code gets its next chance at step `native_at`.
+    let steps: u64 = 0
+    let native_at: u64 = 1
+    let misses: u64 = 0
     loop {
         let exc_hit = false
         let cont = try {
             loop {
+                let left = GEN_RUN_ALL
                 if islice_addr != 0 {
                     let stop = ldi(w, islice_addr + ISL_STOP)
                     let cnt = ldi(w, islice_addr + ISL_CNT)
@@ -361,12 +620,43 @@ pub fn eval_sum_gen_ints(w: World, mut t: Thread, gen: Val, islice_addr: u64,
                         || ldi(w, islice_addr + ISL_STEP) != 1 {
                         break
                     }
+                    if stop != -1 {
+                        left = stop - cnt
+                    } else if cnt > SUM_ACC_MAX {
+                        left = 0
+                    }
                 }
                 if ld(w, g + GEN_FRAME) != f
                     || ld(w, f + F_STATE) != FS_SUSPENDED
                     || ld(w, g + GEN_EXC) != 0
                     || t.tracing != 0 || ld(w, G_MON_ACTIVE) != 0 {
                     break
+                }
+                steps += 1
+                if steps >= native_at {
+                    let ran = gen_sum_native(w, mut t, ev, left,
+                        steps >= GEN_HOT, mut acc)
+                    if ran < 0 {
+                        native_at = std.u64.MAX
+                    } else if ran >= GEN_RUN_MIN {
+                        misses = 0
+                        // The step that stopped native code comes first.
+                        native_at = steps + 2
+                    } else if steps < GEN_HOT {
+                        native_at = GEN_HOT
+                    } else {
+                        if misses < 16 { misses += 1 }
+                        native_at = steps + (2u64 << misses)
+                    }
+                    if ran > 0 {
+                        if islice_addr != 0 {
+                            sti(w, islice_addr + ISL_CNT,
+                                ldi(w, islice_addr + ISL_CNT) + ran)
+                            sti(w, islice_addr + ISL_NEXT,
+                                ldi(w, islice_addr + ISL_NEXT) + ran)
+                        }
+                        continue
+                    }
                 }
                 ev.pc = ld(w, f + F_PC)
                 ev.sp = ld(w, f + F_SP)

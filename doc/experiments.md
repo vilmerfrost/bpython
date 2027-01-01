@@ -964,3 +964,39 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
 - **Conclusion:** the loop was the cost for calls and attributes.
   `list.append` and `dict.get` are about two times faster, and paired with
   attached-thread mode (`L07`) an idle background thread keeps `run_core` active.
+
+## Native generator sums, first-use binding and a profile-guided build (2027-01-01)
+
+- **Hypothesis:** `sum()` of a generator enters the interpreter loop once per
+  `yield`, and that costs more than the work. The loader binds 360 library
+  symbols at each start, and a run uses few of them.
+- **Method:** macOS `arm64`, CPython 3.12.15, pytest 9.2, other work on the
+  host. Starts are medians of 41 interleaved rounds. The binaries differ only
+  in the named change.
+- **Generator sums:** `gen_trace` records the way from a `yield` back to it
+  and gives it to the range loop compiler. The `generator` row went from
+  5.98 ms to 0.24 ms (CPython 6.8). The other rows stay within noise.
+- **First-use binding (`tools/gen_lazybind.py`):** 360 symbols bound at start
+  become 39. The rest are variables, memory functions, what the lookup needs
+  and what signal handlers call.
+
+  | Start | Normal | First-use binding | Instructions |
+  |---|---:|---:|---:|
+  | `pass` | 3.07 ms | 2.34 ms | 35.0M to 18.2M |
+  | 7 imports | 3.99 ms | 3.26 ms | 41.3M to 24.5M |
+  | `import pytest` | 6.99 ms | 5.87 ms | 68.1M to 51.6M |
+
+  `test_subprocess`, `test_os`, `test_posix`, `test_threading` and the
+  portability checks give the same results as the normal build.
+- **Profile-guided build (`tools/pgo_train.py`), separate runs:** `re` went
+  from 18.4 to 13.8 ms, `sqlite_execute` from 9.8 to 8.5 ms and f-strings from
+  2.5 to 2.2 ms. Starts with an image do not change. Starts without one that
+  import modules retire 8% fewer instructions.
+- **Bug found:** an ending thread dropped its function before it left
+  `_thread._count()`, so `test_thread.test__count` could fail. It is rare: 300
+  runs of the old binary did not show it. A weakref callback that stays busy
+  after its signal shows it every time: 20 of 20 before, 0 of 20 after.
+- **Trap:** a shell starts background jobs with SIGINT ignored, and Python
+  keeps that. Signal tests then fail for no reason of their own.
+- **Conclusion:** both special builds are worth a decision for releases. A
+  release with both was not built or measured.

@@ -1,0 +1,140 @@
+/// Tests for sums of int generators in native code (`gen_trace`).
+///
+/// `tests/test_gen_sum.py` compares many more generators with CPython. These
+/// tests prove what that one cannot see: that native code ran, and that the
+/// interpreter alone gives the same answer.
+namespace bpython
+
+/// Runs `src` and returns the repr of its `OUT` and the number of generators
+/// with native code.
+priv fn gen_sum_eval(src: str, off: u64) -> (str, u64)
+    needs { Sys } fails { PyErr } {
+    let w = test_world()
+    switches_set(w, off)
+    let t = test_thread(w)
+    defer Thread.release(move t)
+    defer jit_flush_thread(mut t)
+    builtins_init(w, mut t)
+    let co = compile_str(w, mut t, src, "<gen-sum>", PARSE_EXEC, 0, 0)?
+    defer decref(w, mut t, co)
+    let g = dict_new(w, mut t)
+    defer decref(w, mut t, g)
+    let r = eval_code(w, mut t, co, g, g)?
+    decref(w, mut t, r)
+    let k = str_new(w, mut t, "OUT")
+    defer decref(w, mut t, k)
+    let v = dict_get(w, mut t, g.bits, k)?
+    let s = obj_repr(w, mut t, v)?
+    defer decref(w, mut t, s)
+    let native: u64 = 0
+    for e in t.jit_cache {
+        if e.key == jit_make_key(e.code_id, JLK_GEN_YIELD, JT_INT, JT_NONE,
+            e.loop_pc) { native += 1 }
+    }
+    (str_text(w, s.bits), native)
+}
+
+/// Checks that all switches give `want` and that `native` generators have
+/// native code, unless the switch for it is off.
+priv fn gen_sum_law(src: str, want: str, native: u64)
+    needs { Sys } fails { PyErr } {
+    let n = if jit_host_arch() == 0 { 0 } else { native }
+    for off in [0u64, OFF_CORE, OFF_LOOPS, OFF_LOOPS | OFF_CORE] {
+        let (got, ran) = gen_sum_eval(src, off)?
+        assert got == want
+        assert ran == if (off & OFF_LOOPS) != 0 { 0 } else { n }
+    }
+}
+
+test "generator sums run natively" {
+    provide { Sys } {
+        let src = r#"
+def gen():
+    i = 0
+    while True:
+        yield i * 2 + 1
+        i += 1
+def upto(n):
+    i = 0
+    while i < n:
+        t = i % 7
+        yield t - i
+        i += 1
+import itertools
+g = gen()
+OUT = (sum(itertools.islice(g, 2000)), next(g), sum(upto(1000)))
+"#
+        gen_sum_law(src, "(4000000, 4001, -496503)", 2)?
+    }
+}
+
+test "generator sums leave native code at each guard" {
+    provide { Sys } {
+        // A local and the total leave the immediate range, a branch turns
+        // and a yielded value stops being an int.
+        let src = r#"
+import itertools
+def local():
+    i = (1 << 50) - 300
+    while True:
+        yield i & 1
+        i += 1
+def total():
+    i = 1 << 49
+    while True:
+        yield i
+        i += 1
+def turn():
+    i = 0
+    while True:
+        yield i if i != 500 else 0.5
+        i += 1
+OUT = (sum(itertools.islice(local(), 1000)),
+       sum(itertools.islice(total(), 1000)) - 1000 * (1 << 49),
+       sum(itertools.islice(turn(), 1000)))
+"#
+        gen_sum_law(src, "(500, 499500, 499000.5)", 3)?
+    }
+}
+
+test "generators without a plain int path stay in the interpreter" {
+    provide { Sys } {
+        let src = r#"
+def two():
+    i = 0
+    while i < 400:
+        yield i
+        yield 1
+        i += 1
+def calls():
+    i = 0
+    while i < 400:
+        yield abs(i)
+        i += 1
+def keeps():
+    i = 0
+    while i < 400:
+        x = yield i
+        i += 1
+def over():
+    for i in range(400):
+        yield i
+OUT = (sum(two()), sum(calls()), sum(keeps()), sum(over()))
+"#
+        gen_sum_law(src, "(80200, 79800, 79800, 79800)", 0)?
+    }
+}
+
+test "a short generator sum compiles nothing" {
+    provide { Sys } {
+        let src = r#"
+def upto(n):
+    i = 0
+    while i < n:
+        yield i
+        i += 1
+OUT = [sum(upto(60)) for _ in range(5)]
+"#
+        gen_sum_law(src, "[1770, 1770, 1770, 1770, 1770]", 0)?
+    }
+}

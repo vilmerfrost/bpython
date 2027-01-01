@@ -538,6 +538,7 @@ test_gen_adv
 test_gen_exc_info
 test_gen_return
 test_gen_return2
+test_gen_sum
 test_gen_throw_signature
 test_gen_yield_from_asyncgen
 test_generator_close_on_drop
@@ -1179,6 +1180,7 @@ test_system_exit_status
 test_termios
 test_thread_basic
 test_thread_biased_lock
+test_thread_count_exit
 test_thread_fork_safety
 test_thread_gc_stw
 test_thread_global_writer
