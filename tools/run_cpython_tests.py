@@ -487,6 +487,7 @@ def main() -> int:
     gate.add_argument("--write-baseline", type=Path, metavar="FILE",
                       help="store the results of this run in FILE")
     args = ap.parse_args()
+    args.bpython = args.bpython.resolve()
     if not args.bpython.exists():
         ap.error(f"missing {args.bpython}; run `blood build --release -o bpython`")
     base = None
