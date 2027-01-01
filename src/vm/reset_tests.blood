@@ -254,6 +254,24 @@ test "os audit: each kind of state has its reason" {
     }
 }
 
+test "os audit: only what the kernel fills of a signal action counts" {
+    for darwin in [true, false] {
+        let words: [u64; 18] = [5u64; 18]
+        let base = oa_signal_rest(words, darwin)
+        for i in 1..18u64 {
+            words[i] = 6
+            let counts = i == 1 || (i == 17 && !darwin)
+            assert (oa_signal_rest(words, darwin) != base) == counts
+            words[i] = 5
+        }
+        // The default action and an ignored signal have neither.
+        for none in [0u64, 1] {
+            words[0] = none
+            assert oa_signal_rest(words, darwin) == 0
+        }
+    }
+}
+
 test "os audit: a run that leaves something in the kernel ends the worker" {
     provide { Sys } {
         let w = rt_world("")

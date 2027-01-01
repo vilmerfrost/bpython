@@ -12,9 +12,8 @@ const OA_BUF_BYTES: u64 = 16_384
 const OA_FDINFO_BYTES: u64 = 8
 /// Descriptors whose file is compared too, not only their number.
 const OA_MARKS: u64 = 64
-/// Words of `struct sigaction` that count: 2 on macOS, 18 on Linux.
-const OA_SIG_WORDS_MAC: u64 = 2
-const OA_SIG_WORDS_LINUX: u64 = 18
+/// Words of `struct sigaction` up to its flags on Linux. macOS has 2.
+const OA_SIG_WORDS: u64 = 18
 const OA_ENV_MAX: u64 = 1 << 20
 
 /// Addresses of libc functions and scratch memory, found once.
@@ -150,24 +149,29 @@ fn oa_marks(fds: [u64]) -> Vec<i64> needs { Sys } {
 
 fn oa_nsig(p: OsProbe) -> u64 { if p.darwin { 32 } else { 65 } }
 
-@overflow(wrap)
 fn oa_signals(p: OsProbe) -> Vec<u64> needs { Sys } {
     let out: Vec<u64> = []
-    let words = if p.darwin { OA_SIG_WORDS_MAC } else { OA_SIG_WORDS_LINUX }
+    let words: [u64; 18] = [0u64; 18]
     for sig in 1..oa_nsig(p) {
-        for i in 0..words { PosixExtHost.raw_st_u64(p.buf + i * 8, 0) }
+        for i in 0..OA_SIG_WORDS { PosixExtHost.raw_st_u64(p.buf + i * 8, 0) }
         let _ = BextHost.ffi_call9(p.sigaction, 3, sig, 0, p.buf, 0, 0, 0, 0, 0, 0)
-        let handler = PosixExtHost.raw_ld_u64(p.buf)
-        out.push(handler)
-        let h: u64 = 0
-        // SIG_DFL and SIG_IGN have no mask, and macOS reports other flags once
-        // somebody has set one of them.
-        for i in 1..(if handler > 1 { words } else { 1 }) {
-            h = (h ^ PosixExtHost.raw_ld_u64(p.buf + i * 8)) * 0x9E37_79B9_7F4A_7C15
-        }
-        out.push(h)
+        for i in 0..OA_SIG_WORDS { words[i] = PosixExtHost.raw_ld_u64(p.buf + i * 8) }
+        out.push(words[0])
+        out.push(oa_signal_rest(words, p.darwin))
     }
     out
+}
+
+/// A hash of the mask and the flags in a `struct sigaction`. The mask of glibc
+/// has 16 words. The kernel fills the first, which holds all 64 signals, and
+/// glibc copies the others from its stack, where they are different each time.
+@overflow(wrap)
+pub fn oa_signal_rest(words: [u64], darwin: bool) -> u64 {
+    // SIG_DFL and SIG_IGN have no mask, and macOS reports other flags once
+    // somebody has set one of them.
+    if words[0] <= 1 { return 0 }
+    let h = words[1] * 0x9E37_79B9_7F4A_7C15
+    if darwin { h } else { (h ^ words[17]) * 0x9E37_79B9_7F4A_7C15 }
 }
 
 fn oa_sigmask(p: OsProbe) -> u64 needs { Sys } {

@@ -3,7 +3,9 @@
 namespace bpython
 
 const IT_NOW: i64 = 1_700_000_000_000_000_000
-const IT_HEAP: u64 = 1 << 22
+/// 64 MiB. glibc may put a block of 32 MiB or less between small ones, where
+/// `img_base` does not look: the heap of the interpreter is much larger.
+const IT_HEAP: u64 = 1 << 23
 
 priv fn it_key(seed: u64) -> ImageKey {
     ImageKey {
@@ -150,6 +152,14 @@ test "image header: another format, page, size, place or age is refused" {
     assert !it_accepts(image_header_bytes(h).view_of(), want)
 }
 
+priv fn it_world() -> World { World.new_with_env(IT_HEAP, std.sys.EnvMap.empty()) }
+
+priv fn it_thread(w: World) -> Thread needs { Sys } {
+    let t = Thread.new(1)
+    runtime_init(w, mut t, IT_HEAP, 7)
+    move t
+}
+
 /// Saves a fresh heap to `path`. Returns its header.
 priv fn it_save(w: World, t: Thread, path: str) -> ImageHeader needs { Sys } {
     let base = img_base(w)
@@ -195,11 +205,11 @@ test "image file: a heap comes back whole, a damaged one not at all" {
         let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("a.img")?
-        let from = test_world()
-        let t = test_thread(from)
+        let from = it_world()
+        let t = it_thread(from)
         defer Thread.release(move t)
         let h = it_save(from, t, path)
-        let w = test_world()
+        let w = it_world()
         assert it_load(w, path, h, true) == (true, true)
         assert it_is_zero(w, h.words)
         let (other, _) = image_open(w, path, it_key(2))
@@ -232,11 +242,11 @@ test "image file: a heap at another place in its page is refused" {
         let temp = std.r#test.TempDir.new_in("/tmp", "bpyimage")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("a.img")?
-        let from = test_world()
-        let t = test_thread(from)
+        let from = it_world()
+        let t = it_thread(from)
         defer Thread.release(move t)
         let h = it_save(from, t, path)
-        let w = test_world()
+        let w = it_world()
         let (fd, got) = image_open(w, path, h.key)
         assert fd >= 0i32
         defer ImageHost.close(fd)

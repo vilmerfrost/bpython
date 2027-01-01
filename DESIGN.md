@@ -566,7 +566,11 @@ kernel's state when a heap is saved and after each run, and compares working
 directory, umask, open descriptors and the files behind them, signal
 handlers and mask, timers, resource limits, priority, child processes and
 threads. It puts the environment, the locale and the time zone back itself.
-Any other difference is a `Retire` with its reason. The audit does not see
+Any other difference is a `Retire` with its reason. Of a signal action only
+the handler, the first word of the mask and the flags count
+(`oa_signal_rest`): glibc fills the rest of the mask from its stack, and a
+worker that compared it would replace itself after every run. The audit does
+not see
 process groups, user ids, terminal modes, or memory and global state inside
 native libraries.
 
