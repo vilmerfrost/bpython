@@ -41,6 +41,7 @@ python3.12 tools/gen_unicodedata.py --check
 python3.12 tools/gen_float_cases.py --check
 python3.12 tools/gen_optlib.py --check
 python3.12 tools/gen_codec_vectors.py --check
+python3.12 tools/gen_cjk.py --check
 python3.12 tools/check_str_cases.py
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only src/ffi/*.c
 ```

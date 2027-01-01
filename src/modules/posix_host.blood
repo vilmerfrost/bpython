@@ -1,0 +1,1580 @@
+/// The live `PosixExtHost`. It checks arguments, ends paths with a NUL, packs
+/// socket addresses and walks directories; the system calls are in
+/// `src/ffi/posix_ext_shim.c`.
+///
+/// Calls that only Linux has are declared for that target alone. Their methods
+/// fail with `ENOSYS` elsewhere.
+namespace bpython
+
+shareable extern service PosixExtRaw {
+    fn getpw(@ptr name: Option<[u8]>, uid: u32, mut tmp: [u8], mut out: [u8]) -> i32
+        fails { std.os.Errno } = "bp_getpw"
+    fn getgr(@ptr name: Option<[u8]>, gid: u32, mut tmp: [u8], mut out: [u8]) -> i32
+        fails { std.os.Errno } = "bp_getgr"
+    fn getpwall(mut out: [u8]) -> i32 = "bp_getpwall"
+    fn getgrall(mut out: [u8]) -> i32 = "bp_getgrall"
+    fn openlog(@ptr ident: [u8], opt: i32, facility: i32) = "bp_openlog"
+    fn closelog() = "bp_closelog"
+    fn syslog(pri: i32, @ptr msg: [u8]) = "bp_syslog"
+    fn setlogmask(mask: i32) -> i32 = "bp_setlogmask"
+
+    fn tcgetattr(fd: i32, @ptr mut flags6: [u64], @ptr mut cc: [u8]) -> i32
+        fails { std.os.Errno } = "bp_tcgetattr"
+    fn tcsetattr(fd: i32, when: i32, @ptr flags6: [u64], cc: [u8]) -> i32
+        fails { std.os.Errno } = "bp_tcsetattr"
+    fn tcdrain(fd: i32) -> i32 fails { std.os.Errno } = "bp_tcdrain"
+    fn tcflush(fd: i32, queue: i32) -> i32 fails { std.os.Errno } = "bp_tcflush"
+    fn tcflow(fd: i32, action: i32) -> i32 fails { std.os.Errno } = "bp_tcflow"
+    fn tcsendbreak(fd: i32, len: i32) -> i32 fails { std.os.Errno } = "bp_tcsendbreak"
+    fn tcgetpgrp(fd: i32) -> i32 fails { std.os.Errno } = "bp_tcgetpgrp"
+    fn tcsetpgrp(fd: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bp_tcsetpgrp"
+    fn isatty(fd: i32) -> i32 = "bp_isatty"
+    fn ttyname(fd: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bp_ttyname"
+    fn winsize(fd: i32, set: i32, @ptr mut ws4: [u16]) -> i32
+        fails { std.os.Errno } = "bp_winsize"
+    fn openpty(@ptr mut out2: [i32]) -> i32 fails { std.os.Errno } = "bp_openpty"
+    fn login_tty(fd: i32) -> i32 fails { std.os.Errno } = "bp_login_tty"
+
+    fn uname(mut out: [u8]) -> i32 fails { std.os.Errno } = "bp_uname"
+    fn statvfs(@ptr path: Option<[u8]>, fd: i32, @ptr mut out11: [i64]) -> i32
+        fails { std.os.Errno } = "bp_statvfs"
+    fn getloadavg(@ptr mut out3: [f64]) -> i32 fails { std.os.Errno } = "bp_getloadavg"
+    fn times(@ptr mut out5: [i64]) -> i32 fails { std.os.Errno } = "bp_times"
+    fn sysconf(name: i32, mut out: i64) -> i32 fails { std.os.Errno } = "bp_sysconf"
+    fn pathconf(@ptr path: [u8], name: i32, mut out: i64) -> i32
+        fails { std.os.Errno } = "bp_pathconf"
+    fn fpathconf(fd: i32, name: i32, mut out: i64) -> i32
+        fails { std.os.Errno } = "bp_fpathconf"
+    fn nice(inc: i32, mut out: i64) -> i32 fails { std.os.Errno } = "bp_nice"
+    fn confstr(name: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bp_confstr"
+
+    fn clock_gettime(clk: i32, @ptr mut ts: [i64]) -> i32
+        fails { std.os.Errno } = "bp_clock_gettime"
+    fn clock_getres(clk: i32, @ptr mut ts: [i64]) -> i32
+        fails { std.os.Errno } = "bp_clock_getres"
+    fn clock_settime(clk: i32, @ptr ts: [i64]) -> i32
+        fails { std.os.Errno } = "bp_clock_settime"
+    fn tzset_info(@ptr mut out3: [i64], mut names: [u8]) -> i32 = "bp_tzset_info"
+    fn localtime_off(secs: i64, @ptr mut out2: [i64], mut zone: [u8]) -> i32
+        fails { std.os.Errno } = "bp_localtime_off"
+    fn setlocale(cat: i32, @ptr val: Option<[u8]>, mut out: [u8]) -> i32 = "bp_setlocale"
+    fn localeconv(mut strs: [u8], @ptr mut ints8: [i32]) -> i32 = "bp_localeconv"
+    fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bp_strcoll"
+    fn strxfrm(@ptr s: [u8], mut out: [u8]) -> i64 = "bp_strxfrm"
+
+    fn stat(dirfd: i32, @ptr path: Option<[u8]>, flags: i32, @ptr mut out16: [i64]) -> i32
+        fails { std.os.Errno } = "bp_stat"
+    fn openat(d: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32
+        fails { std.os.Errno } = "bp_openat"
+    fn unlinkat(d: i32, @ptr path: [u8], flags: i32) -> i32
+        fails { std.os.Errno } = "bp_unlinkat"
+    fn mkdirat(d: i32, @ptr path: [u8], mode: u32) -> i32
+        fails { std.os.Errno } = "bp_mkdirat"
+    fn mkfifoat(d: i32, @ptr path: [u8], mode: u32) -> i32
+        fails { std.os.Errno } = "bp_mkfifoat"
+    fn mknodat(d: i32, @ptr path: [u8], mode: u32, dev: u64) -> i32
+        fails { std.os.Errno } = "bp_mknodat"
+    fn renameat(od: i32, @ptr from: [u8], nd: i32, @ptr to: [u8]) -> i32
+        fails { std.os.Errno } = "bp_renameat"
+    fn linkat(od: i32, @ptr from: [u8], nd: i32, @ptr to: [u8], flags: i32) -> i32
+        fails { std.os.Errno } = "bp_linkat"
+    fn symlinkat(@ptr target: [u8], d: i32, @ptr path: [u8]) -> i32
+        fails { std.os.Errno } = "bp_symlinkat"
+    fn readlinkat(d: i32, @ptr path: [u8], mut out: [u8]) -> i32
+        fails { std.os.Errno } = "bp_readlinkat"
+    fn faccessat(d: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 = "bp_faccessat"
+    fn fchmodat(d: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32
+        fails { std.os.Errno } = "bp_fchmodat"
+    fn fchownat(d: i32, @ptr path: [u8], uid: u32, gid: u32, flags: i32) -> i32
+        fails { std.os.Errno } = "bp_fchownat"
+    fn utimensat(d: i32, @ptr path: [u8], @ptr ts2: Option<[i64]>, flags: i32) -> i32
+        fails { std.os.Errno } = "bp_utimensat"
+    fn futimens(fd: i32, @ptr ts2: Option<[i64]>) -> i32
+        fails { std.os.Errno } = "bp_futimens"
+    fn chroot(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bp_chroot"
+    fn getcwd(mut out: [u8]) -> i32 fails { std.os.Errno } = "bp_getcwd"
+    fn umask(mask: u32) -> u32 = "bp_umask"
+    fn sync() = "bp_sync"
+    fn lockf(fd: i32, cmd: i32, len: i64) -> i32
+        fails { std.os.Errno } = "bp_posix_lockf"
+    fn sendfile(out_fd: i32, in_fd: i32, @ptr off: Option<[i64]>, count: u64) -> i64
+        fails { std.os.Errno } = "bp_sendfile"
+    fn listxattr(how: i32, fd: i32, @ptr path: [u8], mut out: [u8]) -> i64
+        fails { std.os.Errno } = "bp_listxattr"
+    fn getxattr(how: i32, fd: i32, @ptr path: [u8], @ptr name: [u8], mut out: [u8]) -> i64
+        fails { std.os.Errno } = "bp_getxattr"
+    fn setxattr(how: i32, fd: i32, @ptr path: [u8], @ptr name: [u8], val: [u8],
+        flags: i32) -> i32 fails { std.os.Errno } = "bp_setxattr"
+    fn removexattr(how: i32, fd: i32, @ptr path: [u8], @ptr name: [u8]) -> i32
+        fails { std.os.Errno } = "bp_removexattr"
+
+    fn getgroups(mut out: [u32]) -> i32 fails { std.os.Errno } = "bp_getgroups"
+    fn setgroups(ids: [u32]) -> i32 fails { std.os.Errno } = "bp_setgroups"
+    fn initgroups(@ptr user: [u8], gid: u32) -> i32
+        fails { std.os.Errno } = "bp_initgroups"
+    fn getgrouplist(@ptr user: [u8], gid: u32, @ptr mut out: [u32], mut n: i32) -> i32
+        = "bp_getgrouplist"
+    fn getlogin(mut out: [u8]) -> i32 fails { std.os.Errno } = "bp_getlogin"
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "bp_setuid"
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "bp_setgid"
+    fn seteuid(uid: u32) -> i32 fails { std.os.Errno } = "bp_seteuid"
+    fn setegid(gid: u32) -> i32 fails { std.os.Errno } = "bp_setegid"
+    fn setreuid(r: u32, e: u32) -> i32 fails { std.os.Errno } = "bp_setreuid"
+    fn setregid(r: u32, e: u32) -> i32 fails { std.os.Errno } = "bp_setregid"
+    fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bp_setpgid"
+    fn killpg(pgid: i32, sig: i32) -> i32 fails { std.os.Errno } = "bp_killpg"
+    fn setsid() -> i32 fails { std.os.Errno } = "bp_setsid"
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "bp_getsid"
+    fn sched_prio_min(policy: i32) -> i32 fails { std.os.Errno } = "bp_sched_prio_min"
+    fn sched_prio_max(policy: i32) -> i32 fails { std.os.Errno } = "bp_sched_prio_max"
+    fn sched_yield() -> i32 fails { std.os.Errno } = "bp_sched_yield"
+
+    @target(os: "linux")
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "bp_unshare"
+    @target(os: "linux")
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "bp_setns"
+    @target(os: "linux")
+    fn getresuid(@ptr mut out3: [u32]) -> i32 fails { std.os.Errno } = "bp_getresuid"
+    @target(os: "linux")
+    fn getresgid(@ptr mut out3: [u32]) -> i32 fails { std.os.Errno } = "bp_getresgid"
+    @target(os: "linux")
+    fn setresuid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } = "bp_setresuid"
+    @target(os: "linux")
+    fn setresgid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } = "bp_setresgid"
+    @target(os: "linux")
+    fn memfd_create(@ptr name: [u8], flags: u32) -> i32
+        fails { std.os.Errno } = "bp_memfd_create"
+    @target(os: "linux")
+    fn getrandom(mut out: [u8], flags: u32) -> i64 fails { std.os.Errno } = "bp_getrandom"
+    @target(os: "linux")
+    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32
+        fails { std.os.Errno } = "bp_posix_fadvise"
+    @target(os: "linux")
+    fn posix_fallocate(fd: i32, off: i64, len: i64) -> i32
+        fails { std.os.Errno } = "bp_posix_fallocate"
+    @target(os: "linux")
+    fn preadv2(fd: i32, mut buf: [u8], off: i64, flags: i32) -> i64
+        fails { std.os.Errno } = "bp_preadv2"
+    @target(os: "linux")
+    fn pwritev2(fd: i32, buf: [u8], off: i64, flags: i32) -> i64
+        fails { std.os.Errno } = "bp_pwritev2"
+    @target(os: "linux")
+    fn copy_file_range(src: i32, @ptr src_off: Option<[i64]>, dst: i32,
+        @ptr dst_off: Option<[i64]>, n: u64) -> i64
+        fails { std.os.Errno } = "bp_copy_file_range"
+    @target(os: "linux")
+    fn splice(src: i32, @ptr src_off: Option<[i64]>, dst: i32,
+        @ptr dst_off: Option<[i64]>, n: u64, flags: u32) -> i64
+        fails { std.os.Errno } = "bp_splice"
+    @target(os: "linux")
+    fn sched_getscheduler(pid: i32) -> i32 fails { std.os.Errno } = "bp_sched_getscheduler"
+    @target(os: "linux")
+    fn sched_setscheduler(pid: i32, policy: i32, prio: i32) -> i32
+        fails { std.os.Errno } = "bp_sched_setscheduler"
+    @target(os: "linux")
+    fn sem_getvalue(h: u64, mut out: i32) -> i32 fails { std.os.Errno } = "bp_sem_getvalue"
+    @target(os: "linux")
+    fn sem_timedwait(h: u64, @ptr ts: [i64]) -> i32
+        fails { std.os.Errno } = "bp_sem_timedwait"
+    @target(os: "linux")
+    fn os_mremap(addr: u64, old_len: u64, new_len: u64) -> i64
+        fails { std.os.Errno } = "bp_os_mremap"
+    @target(os: "linux")
+    fn eventfd(value: u32, flags: i32) -> i32 fails { std.os.Errno } = "bp_eventfd"
+    @target(os: "linux")
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "bp_epoll_create1"
+    @target(os: "linux")
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, events: u32) -> i32
+        fails { std.os.Errno } = "bp_epoll_ctl"
+    @target(os: "linux")
+    fn epoll_wait(ep: i32, @ptr mut fds: [i32], @ptr mut events: [u32], n: i32,
+        timeout_ms: i32) -> i32 fails { std.os.Errno } = "bp_epoll_wait"
+
+    fn pipe2(@ptr mut out2: [i32], flags: i32) -> i32 fails { std.os.Errno } = "bp_pipe2"
+    fn inet_pton(fam: i32, @ptr s: [u8], @ptr mut out: [u8]) -> i32 = "bp_inet_pton"
+    fn inet_ntop(fam: i32, @ptr src: [u8], mut out: [u8]) -> i32 = "bp_inet_ntop"
+    fn bind(fd: i32, @ptr sa: [u8], len: u32) -> i32 fails { std.os.Errno } = "bp_bind"
+    fn connect(fd: i32, @ptr sa: [u8], len: u32) -> i32
+        fails { std.os.Errno } = "bp_connect"
+    fn sockname(fd: i32, peer: i32, mut sa: [u8]) -> i32
+        fails { std.os.Errno } = "bp_sockname"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr val: Option<[u8]>, len: u32) -> i32
+        fails { std.os.Errno } = "bp_setsockopt"
+    fn getsockopt(fd: i32, level: i32, name: i32, mut val: [u8]) -> i32
+        fails { std.os.Errno } = "bp_getsockopt"
+    fn sendto(fd: i32, buf: [u8], flags: i32, @ptr sa: [u8], salen: u32) -> i64
+        fails { std.os.Errno } = "bp_sendto"
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "bp_recv"
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut sa: [u8], mut salen: i32) -> i64
+        fails { std.os.Errno } = "bp_recvfrom"
+    fn sendmsg(fd: i32, data: [u8], hdr: [i32], anc: [u8], flags: i32, @ptr sa: [u8],
+        salen: u32) -> i64 fails { std.os.Errno } = "bp_sendmsg"
+    fn recvmsg(fd: i32, mut data: [u8], anc_size: i32, flags: i32, mut hdr: [i32],
+        mut anc: [u8], mut sa: [u8], @ptr mut counts4: [i32]) -> i64
+        fails { std.os.Errno } = "bp_recvmsg"
+    fn select(nfds: i32, @ptr mut sets48: [u64], us: i64) -> i32
+        fails { std.os.Errno } = "bp_select"
+    fn poll(mut fds: [u64], timeout_ms: i32) -> i32 fails { std.os.Errno } = "bp_poll"
+
+    fn shm_open(@ptr name: [u8], flags: i32, mode: u32) -> i32
+        fails { std.os.Errno } = "bp_shm_open"
+    fn shm_unlink(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "bp_shm_unlink"
+    fn sem_open(@ptr name: [u8], value: i64, mut out: u64) -> i32
+        fails { std.os.Errno } = "bp_sem_open"
+    fn sem_unlink(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "bp_sem_unlink"
+    fn sem_close(h: u64) -> i32 = "bp_sem_close"
+    fn sem_wait(h: u64) -> i32 fails { std.os.Errno } = "bp_sem_wait"
+    fn sem_trywait(h: u64) -> i32 fails { std.os.Errno } = "bp_sem_trywait"
+    fn sem_post(h: u64) -> i32 fails { std.os.Errno } = "bp_sem_post"
+
+    fn os_mmap(len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> i64
+        fails { std.os.Errno } = "bp_os_mmap"
+    fn os_munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "bp_os_munmap"
+    fn os_msync(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "bp_os_msync"
+    fn os_madvise(addr: u64, len: u64, advice: i32) -> i32
+        fails { std.os.Errno } = "bp_os_madvise"
+    fn mmap_get_byte(addr: u64, i: u64) -> u8 = "bp_mmap_get_byte"
+    fn mmap_set_byte(addr: u64, i: u64, val: u8) = "bp_mmap_set_byte"
+    fn raw_ld_u64(addr: u64) -> u64 = "bp_raw_ld_u64"
+    fn raw_st_u64(addr: u64, val: u64) = "bp_raw_st_u64"
+    fn mmap_read(addr: u64, mut dst: [u8]) = "bp_mmap_read"
+    fn mmap_write(addr: u64, src: [u8]) = "bp_mmap_write"
+    fn mmap_move(dst: u64, src: u64, len: u64) = "bp_mmap_move"
+    fn mmap_find(addr: u64, len: u64, needle: [u8], last: i32) -> i64 = "bp_mmap_find"
+
+    fn execve(fd: i32, @ptr path: Option<[u8]>, args: [u8], argc: i32, envs: [u8],
+        envc: i32) -> i32 fails { std.os.Errno } = "bp_execve"
+    fn posix_spawn(@ptr path: [u8], args: [u8], argc: i32, envs: [u8], envc: i32,
+        ops: [i64], paths: [u8], @ptr opts: [i64]) -> i32
+        fails { std.os.Errno } = "bp_posix_spawn"
+    fn fork() -> i32 fails { std.os.Errno } = "bp_fork"
+    fn waitpid(pid: i32, opts: i32, mut status: i32) -> i32
+        fails { std.os.Errno } = "bp_waitpid"
+    fn wait4(pid: i32, opts: i32, mut status: i32, @ptr mut out18: [i64]) -> i32
+        fails { std.os.Errno } = "bp_wait4"
+    fn waitid(kind: i32, id: i32, opts: i32, @ptr mut out5: [i64]) -> i32
+        fails { std.os.Errno } = "bp_waitid"
+    fn system(@ptr cmd: [u8]) -> i32 fails { std.os.Errno } = "bp_system"
+    fn exit_raw(code: i32) = "bp_exit_raw"
+    fn abort() = "bp_abort"
+    fn closerange(lo: i32, hi: i32) = "bp_closerange"
+    fn child_setup(@ptr cwd: Option<[u8]>, @ptr fds10: [i64], @ptr opts8: [i64],
+        keep: [i32], groups: [u32]) -> i32 = "bp_child_setup"
+    fn child_close_fds(close_fds: i32, errfd: i32, keep: [i32]) = "bp_child_close_fds"
+    fn child_exec(exe: [u8], nexe: i32, args: [u8], argc: i32, envs: [u8], envc: i32,
+        errfd: i32) = "bp_child_exec"
+    fn fork_exec(exe: [u8], nexe: i32, args: [u8], argc: i32, envs: [u8], envc: i32,
+        @ptr cwd: Option<[u8]>, @ptr fds10: [i64], @ptr opts8: [i64], keep: [i32],
+        groups: [u32]) -> i32 fails { std.os.Errno } = "bp_fork_exec"
+}
+
+const HOST_F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+const HOST_AT_SYMLINK_FOLLOW: i32 = if std.os.linux() { 1024 } else { 64 }
+const HOST_AT_EACCESS: i32 = if std.os.linux() { 512 } else { 16 }
+const HOST_SOL_SOCKET: i32 = if std.os.linux() { 1 } else { 65535 }
+const HOST_SO_TYPE: i32 = if std.os.linux() { 3 } else { 4104 }
+const HOST_SO_ERROR: i32 = if std.os.linux() { 4 } else { 4103 }
+const HOST_AF_UNIX: i32 = 1
+const HOST_AF_INET: i32 = 2
+const HOST_AF_INET6: i32 = if std.os.linux() { 10 } else { 30 }
+/// The size of `sun_path`. It starts at byte 2 of the address.
+const HOST_SUN_PATH: u64 = if std.os.linux() { 108 } else { 104 }
+const HOST_CMSG_HDR: i64 = if std.os.linux() { 16 } else { 12 }
+const HOST_CMSG_ALIGN: i64 = if std.os.linux() { 8 } else { 4 }
+
+fn os_err(code: i32) -> std.os.Errno { std.os.Errno { code } }
+
+/// `s` and a NUL.
+fn cstr_z(s: [u8]) -> std.bytes.Bytes {
+    let z = std.bytes.Bytes.with_capacity(s.len() + 1)
+    z.push_bytes(s)
+    z.push_byte(0)
+    z
+}
+
+/// As `cstr_z`, but C has to see all of `s`.
+fn name_z(s: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if std.bytes.find_byte(s, 0, s.len(), 0) < s.len() {
+        fail os_err(std.os.EINVAL)
+    }
+    cstr_z(s)
+}
+
+fn path_z(s: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if s.len() == 0 { fail os_err(std.os.ENOENT) }
+    name_z(s)?
+}
+
+/// Callers write -100 for the working directory on every system.
+fn host_dirfd(d: i32) -> i32 { if d == -100 { std.os.AT_FDCWD } else { d } }
+
+fn link_flag(follow: i32) -> i32 {
+    if follow != 0 { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }
+}
+
+fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+fn i32_bytes(v: i32) -> [u8; 4] {
+    let u = v.cast_unsigned()
+    [(u & 0xFF).to_u8(), ((u >> 8) & 0xFF).to_u8(), ((u >> 16) & 0xFF).to_u8(),
+        (u >> 24).to_u8()]
+}
+
+/// The length of the C string in `b`.
+fn cstr_len(b: [u8]) -> u64 { std.bytes.find_byte(b, 0, b.len(), 0) }
+
+/// Copies the C string in `src`, which has to fit.
+fn put_cstr(src: [u8], mut out: [u8]) -> i32 fails { std.os.Errno } {
+    let n = cstr_len(src)
+    if n > out.len() { fail os_err(std.os.ERANGE) }
+    std.slice.copy_bytes(mut out, src[0..n]).to_i32()
+}
+
+/// Two `struct timespec`, for the calls that set file times.
+fn time_pair(a_sec: i64, a_nsec: i64, m_sec: i64, m_nsec: i64) -> [i64; 4] {
+    [a_sec, a_nsec, m_sec, m_nsec]
+}
+
+// ---- socket addresses --------------------------------------------------
+
+fn sa_family(fam: i32, mut sa: [u8]) {
+    // macOS has the length in byte 0. The kernel fills it in.
+    sa[if std.os.linux() { 0u64 } else { 1u64 }] = fam.to_u8()
+}
+
+/// Packs a path or an abstract name. A path that fills `sun_path` has no NUL,
+/// which only `full_ok` allows.
+fn sa_unix(name: [u8], full_ok: bool, mut sa: [u8]) -> u32 fails { std.os.Errno } {
+    let n = name.len()
+    let abstract_name = n > 0 && name[0] == 0
+    if n > HOST_SUN_PATH || (n == HOST_SUN_PATH && !abstract_name && !full_ok) {
+        fail os_err(std.os.EINVAL)
+    }
+    sa_family(HOST_AF_UNIX, mut sa)
+    for i in 0..n { sa[2 + i] = name[i] }
+    (2 + n).to_u32() + (if !abstract_name && n < HOST_SUN_PATH { 1u32 } else { 0u32 })
+}
+
+/// Packs an address into `sa` and returns its length, 0 if there is none.
+fn sa_pack(fam: i32, host: [u8], port: i32, scope: u32, mut sa: [u8]) -> u32
+    needs { PosixExtRaw } fails { std.os.Errno } {
+    if host.len() == 0 { return 0 }
+    if fam == HOST_AF_UNIX { return sa_unix(host, true, mut sa)? }
+    if fam != HOST_AF_INET && fam != HOST_AF_INET6 { return 0 }
+    let bin: [u8; 16] = [0; 16]
+    if PosixExtRaw.inet_pton(fam, name_z(host)?, mut bin) != 1 {
+        fail os_err(std.os.EINVAL)
+    }
+    sa_family(fam, mut sa)
+    sa[2] = ((port >> 8) & 0xFF).to_u8()
+    sa[3] = (port & 0xFF).to_u8()
+    if fam == HOST_AF_INET {
+        for i in 0..4u64 { sa[4 + i] = bin[i] }
+        return 16
+    }
+    for i in 0..16u64 { sa[8 + i] = bin[i] }
+    let sc = i32_bytes(scope.cast_signed())
+    for i in 0..4u64 { sa[24 + i] = sc[i] }
+    28
+}
+
+/// Writes the host or the path of an address to `out` and returns its length.
+/// `meta4` gets the family, the port, the flow info and the scope.
+fn sa_parse(sa: [u8], salen: i32, mut out: [u8], mut meta4: [i32]) -> i32
+    needs { PosixExtRaw } {
+    let n = std.num.min(salen.to_u64(), sa.len())
+    let fam = sa[if std.os.linux() { 0u64 } else { 1u64 }].to_i32()
+    for i in 0..4u64 { meta4[i] = 0 }
+    if fam == HOST_AF_UNIX {
+        meta4[0] = fam
+        if n <= 2 { return 0 }
+        let name = sa[2..n]
+        let len = if name[0] == 0 { name.len() } else { cstr_len(name) }
+        return std.slice.copy_bytes(mut out, name[0..len]).to_i32()
+    }
+    let v6 = fam == HOST_AF_INET6 && n >= 28
+    if !v6 && !(fam == HOST_AF_INET && n >= 16) { return 0 }
+    meta4[0] = fam
+    meta4[1] = (sa[2].to_i32() << 8) | sa[3].to_i32()
+    if v6 {
+        meta4[2] = ((sa[4].to_u32() << 24) | (sa[5].to_u32() << 16)
+            | (sa[6].to_u32() << 8) | sa[7].to_u32()).cast_signed()
+        meta4[3] = u32_at(sa, 24).cast_signed()
+    }
+    let txt: [u8; 64] = [0; 64]
+    if PosixExtRaw.inet_ntop(fam, if v6 { sa[8..24] } else { sa[4..8] }, mut txt) != 0 {
+        return -1
+    }
+    std.slice.copy_bytes(mut out, txt[0..cstr_len(txt)]).to_i32()
+}
+
+/// A `struct pollfd`.
+fn poll_entry(fd: i32, events: i32) -> u64 {
+    fd.cast_unsigned().to_u64() | ((events & 0xFFFF).to_u64() << 32)
+}
+
+/// Waits until `fd` has finished connecting and returns the error of that, or 0.
+fn connect_wait(fd: i32, timeout_ms: i32) -> i32
+    needs { PosixExtRaw } fails { std.os.Errno } {
+    let pollout = 4i32
+    let p: [u64; 1] = [poll_entry(fd, pollout)]
+    if PosixExtRaw.poll(mut p, timeout_ms)? == 0 { return std.os.ETIMEDOUT }
+    let b: [u8; 4] = [0; 4]
+    PosixExtRaw.getsockopt(fd, HOST_SOL_SOCKET, HOST_SO_ERROR, mut b)?
+    u32_at(b, 0).cast_signed()
+}
+
+/// Connects `fd`. Without a time limit (`timeout_ms` < 0) it waits. With 0 it
+/// leaves `fd` non-blocking and answers 115 for a connection under way.
+fn connect_ip(fd: i32, fam: i32, host: [u8], port: i32, scope: u32, timeout_ms: i32)
+    -> i32 needs { PosixExtRaw, std.os.Libc } fails { std.os.Errno } {
+    if host.len() == 0 { fail os_err(std.os.EINVAL) }
+    if fam != HOST_AF_INET && fam != HOST_AF_INET6 {
+        fail os_err(std.os.EAFNOSUPPORT)
+    }
+    let sa: [u8; 128] = [0; 128]
+    let len = sa_pack(fam, host, port, scope, mut sa)?
+    let fl = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? -1
+    let switched = timeout_ms >= 0 && fl >= 0 && fl & std.os.O_NONBLOCK == 0
+    if switched {
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, fl | std.os.O_NONBLOCK) ?? -1
+    }
+    let code = try {
+        PosixExtRaw.connect(fd, sa, len)?
+    } catch { std.os.Errno { code } => code }
+    if timeout_ms == 0 {
+        if code == std.os.EINPROGRESS { return 115 }
+    } else {
+        if code == std.os.EINPROGRESS || code == std.os.EALREADY {
+            code = try { connect_wait(fd, timeout_ms)? } catch {
+                std.os.Errno { code: e } => e
+            }
+        }
+        if switched { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, fl) ?? -1 }
+    }
+    if code != 0 { fail os_err(code) }
+    0
+}
+
+// ---- directories -------------------------------------------------------
+
+fn dir_open(path: [u8], fd: i32) -> std.os.DirFd
+    needs { PosixExtRaw, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    if fd < 0 {
+        let _ = path_z(path)?
+        return std.os.DirFd.open_dir_bytes(path)?
+    }
+    let st: [i64; 16] = [0; 16]
+    PosixExtRaw.stat(fd, .None, 0, mut st)?
+    if st[0] & 0xF000 != 0x4000 { fail os_err(std.os.ENOTDIR) }
+    let copy = std.os.Libc.fcntl(fd, HOST_F_DUPFD_CLOEXEC, 0)?
+    let _ = std.os.FdAtSys.lseek(copy, 0, 0) ?? 0
+    std.os.DirFd.from_raw(copy)
+}
+
+/// Lists `path`, or `fd` if it is not negative. Names that fit go to `out`, each
+/// with a NUL, and their kinds to `kinds`: 1 file, 2 directory, 3 link, 4 other,
+/// 0 unknown. Returns the bytes needed for all names and how many there are.
+fn dir_read(path: [u8], fd: i32, mut out: [u8], mut kinds: [u8]) -> (u64, u64)
+    needs { PosixExtRaw, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    let dir = dir_open(path, fd)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let total: u64 = 0
+    let count: u64 = 0
+    loop {
+        let .Some(e) = cur.next(dir, mut buf, 32768)? else { break }
+        let end = pos + e.name_len + 1
+        if end <= out.len() {
+            for i in 0..e.name_len { out[pos + i] = buf.byte(e.name_off + i) }
+            out[end - 1] = 0
+            pos = end
+        }
+        if count < kinds.len() {
+            kinds[count] = match e.dtype {
+                8 => 1u8,
+                4 => 2u8,
+                10 => 3u8,
+                0 => 0u8,
+                _ => 4u8,
+            }
+        }
+        total += e.name_len + 1
+        count += 1
+    }
+    (total, count)
+}
+
+// ---- other helpers -----------------------------------------------------
+
+/// Gives both ends of a macOS pipe what `pipe2` would.
+fn pipe_flags(fds: [i32], flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    for fd in fds {
+        if flags & std.os.O_CLOEXEC != 0 {
+            std.os.Libc.fcntl(fd, std.os.F_SETFD, 1)?
+        }
+        if flags & std.os.O_NONBLOCK != 0 {
+            let fl = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+            std.os.Libc.fcntl(fd, std.os.F_SETFL, fl | std.os.O_NONBLOCK)?
+        }
+    }
+}
+
+/// macOS has no `sem_timedwait`, so look again every millisecond.
+fn sem_wait_until(h: u64, timeout_ns: i64)
+    needs { PosixExtRaw, std.sys.SleepSys } fails { std.os.Errno } {
+    let monotonic = 6i32
+    let ts: [i64; 2] = [0, 0]
+    PosixExtRaw.clock_gettime(monotonic, mut ts)?
+    let start = ts[0] * 1_000_000_000 + ts[1]
+    loop {
+        let code = try { PosixExtRaw.sem_trywait(h)? } catch {
+            std.os.Errno { code: e } => e
+        }
+        if code == 0 { return }
+        if code != std.os.EAGAIN { fail os_err(code) }
+        PosixExtRaw.clock_gettime(monotonic, mut ts)?
+        let left = timeout_ns - (ts[0] * 1_000_000_000 + ts[1] - start)
+        if left <= 0 { fail os_err(std.os.ETIMEDOUT) }
+        let us = if left > 1_000_000 { 1000i64 } else { (left + 999) / 1000 }
+        if std.sys.SleepSys.usleep(us.to_i32()) != 0 { fail os_err(std.os.EINTR) }
+    }
+}
+
+fn check_sem(h: u64) fails { std.os.Errno } {
+    if h == 0 { fail os_err(std.os.EINVAL) }
+}
+
+/// Splits the ids off a packed passwd record and returns the length.
+fn take_ids(n: i32, rec: [u8], mut ids: [u32]) -> i32 {
+    if n > 0 {
+        ids[0] = u32_at(rec, 0)
+        ids[1] = u32_at(rec, 4)
+    }
+    n
+}
+
+pub layer PosixExtHost.Live: PosixExtHost
+    needs { PosixExtRaw, std.os.Libc, std.os.FdAtSys, std.os.RandomSys, std.sys.FsSys,
+        std.sys.SleepSys } {
+    /// The ids go to `ids` and stay in the first 8 bytes of `out`.
+    fn getpwuid(uid: u32, mut out: [u8], mut ids: [u32]) -> i32 fails { std.os.Errno } {
+        let tmp = std.Vec.zeroed_u8(out.len())
+        let n = PosixExtRaw.getpw(.None, uid, mut tmp, mut out)?
+        take_ids(n, out, mut ids)
+    }
+    fn getpwnam(name: [u8], mut out: [u8], mut ids: [u32]) -> i32 fails { std.os.Errno } {
+        let tmp = std.Vec.zeroed_u8(out.len())
+        let z = cstr_z(name)
+        let n = PosixExtRaw.getpw(.Some(z.view_of()), 0, mut tmp, mut out)?
+        take_ids(n, out, mut ids)
+    }
+    fn getpwall(mut out: [u8]) -> i32 { PosixExtRaw.getpwall(mut out) }
+    fn getgrgid(gid: u32, mut out: [u8]) -> i32 fails { std.os.Errno } {
+        let tmp = std.Vec.zeroed_u8(out.len())
+        PosixExtRaw.getgr(.None, gid, mut tmp, mut out)?
+    }
+    fn getgrnam(name: [u8], mut out: [u8]) -> i32 fails { std.os.Errno } {
+        let tmp = std.Vec.zeroed_u8(out.len())
+        let z = cstr_z(name)
+        PosixExtRaw.getgr(.Some(z.view_of()), 0, mut tmp, mut out)?
+    }
+    fn getgrall(mut out: [u8]) -> i32 { PosixExtRaw.getgrall(mut out) }
+    fn openlog(ident: [u8], logopt: i32, facility: i32) {
+        PosixExtRaw.openlog(cstr_z(ident), logopt, facility)
+    }
+    fn syslog(pri: i32, msg: [u8]) { PosixExtRaw.syslog(pri, cstr_z(msg)) }
+    fn closelog() { PosixExtRaw.closelog() }
+    fn setlogmask(maskpri: i32) -> i32 { PosixExtRaw.setlogmask(maskpri) }
+
+    fn tcgetattr(fd: i32, mut flags6: [u64], mut cc: [u8]) -> i32 fails { std.os.Errno } {
+        let f: [u64; 6] = [0; 6]
+        let c: [u8; 32] = [0; 32]
+        let n = PosixExtRaw.tcgetattr(fd, mut f, mut c)?
+        std.slice.copy_from(mut flags6, f)
+        std.slice.copy_bytes(mut cc, c[0..n.to_u64()])
+        n
+    }
+    fn tcsetattr(fd: i32, when: i32, flags6: [u64], cc: [u8]) -> i32
+        fails { std.os.Errno } {
+        if flags6.len() < 6 { fail os_err(std.os.EINVAL) }
+        PosixExtRaw.tcsetattr(fd, when, flags6, cc)?
+    }
+    fn tcdrain(fd: i32) -> i32 fails { std.os.Errno } { PosixExtRaw.tcdrain(fd)? }
+    fn tcflush(fd: i32, queue: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.tcflush(fd, queue)?
+    }
+    fn tcflow(fd: i32, action: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.tcflow(fd, action)?
+    }
+    fn tcsendbreak(fd: i32, duration: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.tcsendbreak(fd, duration)?
+    }
+    fn tcgetwinsize(fd: i32, mut out2: [i32]) -> i32 fails { std.os.Errno } {
+        let ws: [u16; 4] = [0; 4]
+        PosixExtRaw.winsize(fd, 0, mut ws)?
+        out2[0] = ws[0].to_i32()
+        out2[1] = ws[1].to_i32()
+        0
+    }
+    fn tcsetwinsize(fd: i32, rows: i32, cols: i32) -> i32 fails { std.os.Errno } {
+        let ws: [u16; 4] = [(rows & 0xFFFF).to_u16(), (cols & 0xFFFF).to_u16(), 0, 0]
+        PosixExtRaw.winsize(fd, 1, mut ws)?
+    }
+    fn termios_const_count() -> i32 { termios_const_total() }
+    fn termios_const_get(idx: i32, mut name_buf: [u8], mut val_out: [i64]) -> i32 {
+        let .Some((n, v)) = termios_const(idx, mut name_buf) else { return -1 }
+        val_out[0] = v
+        n
+    }
+    fn openpty(mut out2: [i32]) -> i32 fails { std.os.Errno } {
+        let fds: [i32; 2] = [-1, -1]
+        PosixExtRaw.openpty(mut fds)?
+        std.slice.copy_from(mut out2, fds)
+        0
+    }
+    fn umask(mask: u32) -> u32 { PosixExtRaw.umask(mask) }
+    fn uname(mut out: [u8]) -> i32 fails { std.os.Errno } {
+        let b: [u8; 2048] = [0; 2048]
+        PosixExtRaw.uname(mut b)?
+        let width: u64 = if std.os.linux() { 65 } else { 256 }
+        let pos: u64 = 0
+        for i in 0..5u64 {
+            let field = b[i * width..(i + 1) * width]
+            let n = cstr_len(field)
+            if pos + n + 1 > out.len() { fail os_err(std.os.ERANGE) }
+            for k in 0..n { out[pos + k] = field[k] }
+            out[pos + n] = 0
+            pos += n + 1
+        }
+        pos.to_i32()
+    }
+    fn statvfs_path(path: [u8], mut out11: [i64]) -> i32 fails { std.os.Errno } {
+        let v: [i64; 11] = [0; 11]
+        let z = path_z(path)?
+        PosixExtRaw.statvfs(.Some(z.view_of()), -1, mut v)?
+        std.slice.copy_from(mut out11, v)
+        0
+    }
+    fn statvfs_fd(fd: i32, mut out11: [i64]) -> i32 fails { std.os.Errno } {
+        let v: [i64; 11] = [0; 11]
+        PosixExtRaw.statvfs(.None, fd, mut v)?
+        std.slice.copy_from(mut out11, v)
+        0
+    }
+    fn getloadavg(mut out3: [f64]) -> i32 fails { std.os.Errno } {
+        if out3.len() < 3 { fail os_err(std.os.EINVAL) }
+        PosixExtRaw.getloadavg(mut out3)?
+    }
+    fn getgroups(mut out: [u32]) -> i32 fails { std.os.Errno } {
+        let none: [u32; 0] = []
+        let n = PosixExtRaw.getgroups(mut none)?
+        if n == 0 || out.len() < n.to_u64() { return n }
+        PosixExtRaw.getgroups(mut out)?
+    }
+    fn ttyname(fd: i32, mut out: [u8]) -> i32 fails { std.os.Errno } {
+        let b: [u8; 256] = [0; 256]
+        PosixExtRaw.ttyname(fd, mut b)?
+        put_cstr(b, mut out)?
+    }
+    fn times(mut out5: [f64]) -> i32 fails { std.os.Errno } {
+        let ticks: [i64; 5] = [0; 5]
+        PosixExtRaw.times(mut ticks)?
+        let hz: i64 = 0
+        PosixExtRaw.sysconf(if std.os.linux() { 2 } else { 3 }, mut hz)?
+        for i in 0..5u64 { out5[i] = ticks[i].to_f64() / hz.to_f64() }
+        0
+    }
+    fn posix_const_count() -> i32 { posix_const_total() }
+    fn posix_const_get(idx: i32, mut name_buf: [u8], mut val_out: [i64]) -> i32 {
+        let .Some((n, v)) = posix_const(idx, mut name_buf) else { return -1 }
+        val_out[0] = v
+        n
+    }
+
+    fn utimensat(dirfd: i32, path: [u8], has_times: i32, a_sec: i64,
+        a_nsec: i64, m_sec: i64, m_nsec: i64, follow: i32) -> i32
+        fails { std.os.Errno } {
+        let ts = time_pair(a_sec, a_nsec, m_sec, m_nsec)
+        PosixExtRaw.utimensat(host_dirfd(dirfd), path_z(path)?,
+            if has_times != 0 { .Some(ts[0..4]) } else { .None }, link_flag(follow))?
+    }
+    fn futimens(fd: i32, has_times: i32, a_sec: i64, a_nsec: i64,
+        m_sec: i64, m_nsec: i64) -> i32 fails { std.os.Errno } {
+        let ts = time_pair(a_sec, a_nsec, m_sec, m_nsec)
+        PosixExtRaw.futimens(fd, if has_times != 0 { .Some(ts[0..4]) } else { .None })?
+    }
+    fn chown(dirfd: i32, path: [u8], uid: i64, gid: i64, follow: i32) -> i32
+        fails { std.os.Errno } {
+        if uid < -1 || uid > 0xFFFF_FFFF || gid < -1 || gid > 0xFFFF_FFFF {
+            fail os_err(std.os.EINVAL)
+        }
+        PosixExtRaw.fchownat(host_dirfd(dirfd), path_z(path)?,
+            (uid & 0xFFFF_FFFF).to_u32(), (gid & 0xFFFF_FFFF).to_u32(),
+            link_flag(follow))?
+    }
+    fn isatty(fd: i32) -> i32 { PosixExtRaw.isatty(fd) }
+    fn clock_gettime(clk_id: i32, mut out2: [i64]) -> i32 fails { std.os.Errno } {
+        let ts: [i64; 2] = [0, 0]
+        PosixExtRaw.clock_gettime(clk_id, mut ts)?
+        std.slice.copy_from(mut out2, ts)
+        0
+    }
+    fn clock_getres(clk_id: i32, mut out2: [i64]) -> i32 fails { std.os.Errno } {
+        let ts: [i64; 2] = [0, 0]
+        PosixExtRaw.clock_getres(clk_id, mut ts)?
+        std.slice.copy_from(mut out2, ts)
+        0
+    }
+    fn clock_settime(clk_id: i32, sec: i64, nsec: i64) -> i32 fails { std.os.Errno } {
+        let ts: [i64; 2] = [sec, nsec]
+        PosixExtRaw.clock_settime(clk_id, ts)?
+    }
+
+    fn sock_info(fd: i32, mut out3: [i32]) -> i32 fails { std.os.Errno } {
+        let b: [u8; 4] = [0; 4]
+        PosixExtRaw.getsockopt(fd, HOST_SOL_SOCKET, HOST_SO_TYPE, mut b)?
+        out3[1] = u32_at(b, 0).cast_signed()
+        if std.os.linux() {
+            let so_protocol = 38i32
+            let so_domain = 39i32
+            PosixExtRaw.getsockopt(fd, HOST_SOL_SOCKET, so_domain, mut b)?
+            out3[0] = u32_at(b, 0).cast_signed()
+            let got = PosixExtRaw.getsockopt(fd, HOST_SOL_SOCKET, so_protocol, mut b) ?? -1
+            out3[2] = if got < 0 { 0 } else { u32_at(b, 0).cast_signed() }
+        } else {
+            let sa: [u8; 128] = [0; 128]
+            let _ = PosixExtRaw.sockname(fd, 0, mut sa) ?? -1
+            out3[0] = if sa[1] != 0 { sa[1].to_i32() } else { HOST_AF_INET }
+            out3[2] = 0
+        }
+        0
+    }
+    fn unix_socket(stype: i32) -> i32 fails { std.os.Errno } {
+        if std.os.linux() {
+            return std.os.Libc.socket(HOST_AF_UNIX, stype | std.os.O_CLOEXEC, 0)?
+        }
+        let fd = std.os.Libc.socket(HOST_AF_UNIX, stype, 0)?
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, 1) ?? -1
+        fd
+    }
+    fn unix_bind(fd: i32, addr: [u8]) -> i32 fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let len = sa_unix(addr, false, mut sa)?
+        // Linux picks a name for an address without a path.
+        PosixExtRaw.bind(fd, sa, if addr.len() == 0 { 2 } else { len })?
+    }
+    fn unix_connect(fd: i32, addr: [u8]) -> i32 fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let len = sa_unix(addr, false, mut sa)?
+        PosixExtRaw.connect(fd, sa, len)?
+    }
+    fn unix_listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } {
+        std.os.Libc.listen(fd, backlog)?
+    }
+    fn unix_getsockname(fd: i32, mut out: [u8]) -> i32 fails { std.os.Errno } {
+        // A shorter `sa` keeps the kernel from reporting more than a sockaddr_un.
+        let sa: [u8; 110] = [0; 110]
+        let n = PosixExtRaw.sockname(fd, 0, mut sa)?
+        sa_family(HOST_AF_UNIX, mut sa)
+        let meta: [i32; 4] = [0; 4]
+        sa_parse(sa[0..HOST_SUN_PATH + 2], n, mut out, mut meta)
+    }
+
+    fn stat_at(dirfd: i32, path: [u8], follow: i32, mut out13: [i64]) -> i32
+        fails { std.os.Errno } {
+        let st: [i64; 16] = [0; 16]
+        let z = path_z(path)?
+        PosixExtRaw.stat(host_dirfd(dirfd), .Some(z.view_of()), link_flag(follow), mut st)?
+        std.slice.copy_from(mut out13, st)
+        0
+    }
+    fn fstat(fd: i32, mut out13: [i64]) -> i32 fails { std.os.Errno } {
+        let st: [i64; 16] = [0; 16]
+        PosixExtRaw.stat(fd, .None, 0, mut st)?
+        std.slice.copy_from(mut out13, st)
+        0
+    }
+    fn tzset_info(mut out3: [i64], mut names: [u8]) -> i32 {
+        let v: [i64; 3] = [0; 3]
+        let n = PosixExtRaw.tzset_info(mut v, mut names)
+        std.slice.copy_from(mut out3, v)
+        n
+    }
+    fn localtime_off(secs: i64, mut out2: [i64], mut zbuf: [u8]) -> i32
+        fails { std.os.Errno } {
+        let v: [i64; 2] = [0; 2]
+        let n = PosixExtRaw.localtime_off(secs, mut v, mut zbuf)?
+        std.slice.copy_from(mut out2, v)
+        n
+    }
+    fn char_is_signed() -> i32 { if std.os.linux() && host_is_arm64() { 0 } else { 1 } }
+    fn fchmodat(dirfd: i32, path: [u8], mode: u32, follow: i32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.fchmodat(host_dirfd(dirfd), path_z(path)?, mode, link_flag(follow))?
+    }
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        std.sys.FsSys.fchmod(fd, mode)?
+    }
+    fn listdir(path: [u8], fd: i32, mut out: [u8], mut need_out: [u64]) -> i32
+        fails { std.os.Errno } {
+        let kinds: [u8; 0] = []
+        let (total, _) = dir_read(path, fd, mut out, mut kinds)?
+        need_out[0] = total
+        0
+    }
+    fn getcwd(mut out: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.getcwd(mut out)?
+        cstr_len(out).to_i32()
+    }
+
+    fn locale_consts(mut out: [i32]) -> i32 {
+        // LC_CTYPE, NUMERIC, TIME, COLLATE, MONETARY, MESSAGES, ALL and CHAR_MAX.
+        let v: [i32; 8] = if std.os.linux() { [0, 1, 2, 3, 4, 5, 6, 127] } else {
+            [2, 4, 5, 1, 3, 6, 0, 127]
+        }
+        if std.os.linux() && host_is_arm64() { v[7] = 255 }
+        std.slice.copy_from(mut out, v).to_i32()
+    }
+    fn setlocale(cat: i32, has_val: i32, val: [u8], mut out: [u8]) -> i32 {
+        if has_val == 0 { return PosixExtRaw.setlocale(cat, .None, mut out) }
+        if cstr_len(val) < val.len() { return -2 }
+        let z = cstr_z(val)
+        PosixExtRaw.setlocale(cat, .Some(z.view_of()), mut out)
+    }
+    fn localeconv(mut str_out: [u8], mut int_out: [i32]) -> i32 {
+        let v: [i32; 8] = [0; 8]
+        let n = PosixExtRaw.localeconv(mut str_out, mut v)
+        std.slice.copy_from(mut int_out, v)
+        n
+    }
+    fn strcoll(a: [u8], b: [u8]) -> i32 { PosixExtRaw.strcoll(cstr_z(a), cstr_z(b)) }
+    fn strxfrm(a: [u8], mut out: [u8]) -> i32 {
+        let need = PosixExtRaw.strxfrm(cstr_z(a), mut out)
+        if need < 0 || need > 0x7FFF_FFFF { -1 } else { need.to_i32() }
+    }
+
+    fn openat(dirfd: i32, path: [u8], flags: i32, mode: u32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.openat(host_dirfd(dirfd), path_z(path)?, flags | std.os.O_CLOEXEC,
+            mode)?
+    }
+    fn unlinkat(dirfd: i32, path: [u8], is_dir: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.unlinkat(host_dirfd(dirfd), path_z(path)?,
+            if is_dir != 0 { std.os.AT_REMOVEDIR } else { 0 })?
+    }
+    fn mkdirat(dirfd: i32, path: [u8], mode: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.mkdirat(host_dirfd(dirfd), path_z(path)?, mode)?
+    }
+    fn renameat(odfd: i32, op: [u8], ndfd: i32, np: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.renameat(host_dirfd(odfd), path_z(op)?, host_dirfd(ndfd), path_z(np)?)?
+    }
+    fn linkat(odfd: i32, op: [u8], ndfd: i32, np: [u8], follow: i32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.linkat(host_dirfd(odfd), path_z(op)?, host_dirfd(ndfd), path_z(np)?,
+            if follow != 0 { HOST_AT_SYMLINK_FOLLOW } else { 0 })?
+    }
+    fn symlinkat(target: [u8], dirfd: i32, lp: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.symlinkat(path_z(target)?, host_dirfd(dirfd), path_z(lp)?)?
+    }
+    fn readlinkat(dirfd: i32, path: [u8], mut out: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.readlinkat(host_dirfd(dirfd), path_z(path)?, mut out)?
+    }
+    fn faccessat(dirfd: i32, path: [u8], mode: i32, eff_ids: i32, follow: i32) -> i32 {
+        let z = path_z(path) ?? std.bytes.Bytes.new()
+        if z.len() == 0 { return 0 }
+        let flags = link_flag(follow) | (if eff_ids != 0 { HOST_AT_EACCESS } else { 0 })
+        if PosixExtRaw.faccessat(host_dirfd(dirfd), z, mode, flags) == 0 { 1 } else { 0 }
+    }
+    fn mkfifoat(dirfd: i32, path: [u8], mode: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.mkfifoat(host_dirfd(dirfd), path_z(path)?, mode)?
+    }
+    fn mknodat(dirfd: i32, path: [u8], mode: u32, dev: u64) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.mknodat(host_dirfd(dirfd), path_z(path)?, mode, dev)?
+    }
+    fn scandir(path: [u8], fd: i32, mut out: [u8], mut kinds: [u8],
+        mut need_out: [u64]) -> i32 fails { std.os.Errno } {
+        let (total, count) = dir_read(path, fd, mut out, mut kinds)?
+        need_out[0] = total
+        need_out[1] = count
+        0
+    }
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.unshare(flags)?
+    }
+    fn setns(fd: i32, nstype: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.setns(fd, nstype)?
+    }
+    fn tcsetpgrp(fd: i32, pgid: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.tcsetpgrp(fd, pgid)?
+    }
+    fn tcgetpgrp(fd: i32) -> i32 fails { std.os.Errno } { PosixExtRaw.tcgetpgrp(fd)? }
+
+    fn makedev(maj: i64, min: i64) -> i64 {
+        if maj == -1 && min == -1 { return -1 }
+        let a = (maj & 0xFFFF_FFFF).to_u64()
+        let b = (min & 0xFFFF_FFFF).to_u64()
+        if std.os.linux() {
+            return (((a & 0xFFFF_F000) << 32) | ((a & 0xFFF) << 8)
+                | ((b & 0xFFFF_FF00) << 12) | (b & 0xFF)).cast_signed()
+        }
+        // dev_t is signed here.
+        (((a & 0xFF) << 24) | b).to_u32().cast_signed().to_i64()
+    }
+    fn major(dev: i64) -> i64 {
+        if dev == -1 { return -1 }
+        if std.os.linux() { ((dev >> 32) & 0xFFFF_F000) | ((dev >> 8) & 0xFFF) } else {
+            (dev >> 24) & 0xFF
+        }
+    }
+    fn minor(dev: i64) -> i64 {
+        if dev == -1 { return -1 }
+        if std.os.linux() { ((dev >> 12) & 0xFFFF_FF00) | (dev & 0xFF) } else {
+            dev & 0xFF_FFFF
+        }
+    }
+
+    fn eventfd(initval: u32, flags: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.eventfd(initval, flags)?
+    }
+    fn eventfd_read(fd: i32, mut out1: [u64]) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let b: [u8; 8] = [0; 8]
+        if std.os.Libc.read(fd, mut b)? != 8 { fail os_err(std.os.EINVAL) }
+        out1[0] = u32_at(b, 0).to_u64() | (u32_at(b, 4).to_u64() << 32)
+        0
+    }
+    fn eventfd_write(fd: i32, val: u64) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let b: [u8; 8] = [0; 8]
+        for i in 0..8u64 { b[i] = ((val >> (i * 8)) & 0xFF).to_u8() }
+        std.os.Libc.write(fd, b)?
+        0
+    }
+    fn pathconf_path(path: [u8], name: i32, mut out1: [i64]) -> i32
+        fails { std.os.Errno } {
+        let v: i64 = 0
+        PosixExtRaw.pathconf(path_z(path)?, name, mut v)?
+        out1[0] = v
+        0
+    }
+    fn fpathconf(fd: i32, name: i32, mut out1: [i64]) -> i32 fails { std.os.Errno } {
+        let v: i64 = 0
+        PosixExtRaw.fpathconf(fd, name, mut v)?
+        out1[0] = v
+        0
+    }
+    fn sendfile(out_fd: i32, in_fd: i32, has_off: i32, off: i64, count: u64,
+        mut out1: [i64]) -> i32 fails { std.os.Errno } {
+        // macOS needs an offset and does not move the one of `in_fd`.
+        let moves = !std.os.linux() && has_off == 0
+        let at: [i64; 1] = [if moves { std.os.FdAtSys.lseek(in_fd, 0, 1)? } else { off }]
+        loop {
+            let pos: Option<[i64]> = if moves || has_off != 0 { .Some(at[0..1]) } else {
+                .None
+            }
+            let n = try { PosixExtRaw.sendfile(out_fd, in_fd, pos, count)? } catch {
+                std.os.Errno { code } if code == std.os.EINTR => continue,
+                _ => ?,
+            }
+            if moves && n > 0 { let _ = std.os.FdAtSys.lseek(in_fd, at[0] + n, 0) ?? 0 }
+            out1[0] = n
+            return 0
+        }
+    }
+
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } { PosixExtRaw.setuid(uid)? }
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } { PosixExtRaw.setgid(gid)? }
+    fn execve(is_fd: i32, fd: i32, path: [u8], argv_p: [u8], argc: i32,
+        has_env: i32, env_p: [u8], envc: i32) -> i32 fails { std.os.Errno } {
+        let n_env = if has_env != 0 { envc } else { -1 }
+        if is_fd != 0 {
+            return PosixExtRaw.execve(fd, .None, argv_p, argc, env_p, n_env)?
+        }
+        let z = path_z(path)?
+        PosixExtRaw.execve(-1, .Some(z.view_of()), argv_p, argc, env_p, n_env)?
+    }
+    fn spawnve(mode: i32, path: [u8], argv_p: [u8], argc: i32, has_env: i32,
+        env_p: [u8], envc: i32, mut out1: [i64]) -> i32 fails { std.os.Errno } {
+        let p_nowait = 1i32
+        let opts: [i64; 13] = [0; 13]
+        let ops: [i64; 0] = []
+        let paths: [u8; 0] = []
+        let pid = PosixExtRaw.posix_spawn(path_z(path)?, argv_p, argc, env_p,
+            if has_env != 0 { envc } else { -1 }, ops, paths, opts)?
+        out1[0] = pid.to_i64()
+        if mode == p_nowait{ return 0 }
+        let status: i32 = 0
+        loop {
+            let _ = try { PosixExtRaw.waitpid(pid, 0, mut status)? } catch {
+                std.os.Errno { code } if code == std.os.EINTR => continue,
+                _ => ?,
+            }
+            break
+        }
+        let sig = status & 0x7F
+        out1[0] = (if sig == 0 { (status >> 8) & 0xFF } else { -sig }).to_i64()
+        0
+    }
+    fn fork() -> i32 fails { std.os.Errno } { PosixExtRaw.fork()? }
+    fn forkpty(mut out_fd: [i32]) -> i32 fails { std.os.Errno } {
+        let pty: [i32; 2] = [-1, -1]
+        PosixExtRaw.openpty(mut pty)?
+        let pid = try { PosixExtRaw.fork()? } catch { e => {
+            std.sys.close_raw(pty[0])
+            std.sys.close_raw(pty[1])
+            fail e
+        } }
+        if pid == 0 {
+            std.sys.close_raw(pty[0])
+            let _ = PosixExtRaw.login_tty(pty[1]) ?? -1
+            // A terminal that already was a standard descriptor is not a copy.
+            if pty[1] < 3 { let _ = std.os.Libc.fcntl(pty[1], std.os.F_SETFD, 0) ?? -1 }
+            out_fd[0] = -1
+            return 0
+        }
+        std.sys.close_raw(pty[1])
+        out_fd[0] = pty[0]
+        pid
+    }
+    fn waitpid(pid: i32, opts: i32, mut out_status: [i32]) -> i32
+        fails { std.os.Errno } {
+        let st: i32 = 0
+        let rc = PosixExtRaw.waitpid(pid, opts, mut st)?
+        out_status[0] = st
+        rc
+    }
+    fn getresuid(mut out3: [u32]) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let v: [u32; 3] = [0; 3]
+        PosixExtRaw.getresuid(mut v)?
+        std.slice.copy_from(mut out3, v)
+        0
+    }
+    fn getresgid(mut out3: [u32]) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let v: [u32; 3] = [0; 3]
+        PosixExtRaw.getresgid(mut v)?
+        std.slice.copy_from(mut out3, v)
+        0
+    }
+    fn setresuid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.setresuid(r, e, s)?
+    }
+    fn setresgid(r: u32, e: u32, s: u32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.setresgid(r, e, s)?
+    }
+    fn setreuid(r: u32, e: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.setreuid(r, e)?
+    }
+    fn setregid(r: u32, e: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.setregid(r, e)?
+    }
+    fn seteuid(e: u32) -> i32 fails { std.os.Errno } { PosixExtRaw.seteuid(e)? }
+    fn setegid(e: u32) -> i32 fails { std.os.Errno } { PosixExtRaw.setegid(e)? }
+    fn getgrouplist(user: [u8], gid: u32, mut out: [u32], mut need1: [i32]) -> i32
+        fails { std.os.Errno } {
+        let cap = std.num.min(out.len(), 65536).to_i32()
+        let n = cap
+        let rc = PosixExtRaw.getgrouplist(path_z(user)?, gid, mut out, mut n)
+        if rc < 0 && n <= cap { fail os_err(std.os.EINVAL) }
+        need1[0] = if rc < 0 { n } else { 0 }
+        if rc < 0 { 0 } else { n }
+    }
+    fn setpgid(pid: i32, pgrp: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.setpgid(pid, pgrp)?
+    }
+    fn killpg(pgid: i32, sig: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.killpg(pgid, sig)?
+    }
+    fn chroot(path: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.chroot(path_z(path)?)?
+    }
+    fn ctermid(mut out: [u8]) -> i32 {
+        std.slice.copy_bytes(mut out, "/dev/tty").to_i32()
+    }
+    fn getlogin(mut out: [u8]) -> i32 fails { std.os.Errno } {
+        let b: [u8; 256] = [0; 256]
+        PosixExtRaw.getlogin(mut b)?
+        std.slice.copy_bytes(mut out, b[0..cstr_len(b)]).to_i32()
+    }
+    fn system(cmd: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.system(name_z(cmd)?)?
+    }
+    fn closerange(fd_low: i32, fd_high: i32) { PosixExtRaw.closerange(fd_low, fd_high) }
+    fn lockf(fd: i32, cmd: i32, len: i64) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.lockf(fd, cmd, len)?
+    }
+    fn getrandom(mut out: [u8], flags: u32) -> i64 fails { std.os.Errno } {
+        if std.os.linux() { return PosixExtRaw.getrandom(mut out, flags)? }
+        // getentropy gives at most 256 bytes.
+        let chunk: [u8; 256] = [0; 256]
+        let done: u64 = 0
+        while done < out.len() {
+            let n = std.num.min(out.len() - done, 256)
+            std.os.RandomSys.getentropy(mut chunk)?
+            for i in 0..n { out[done + i] = chunk[i] }
+            done += n
+        }
+        done.to_i64()
+    }
+    fn memfd_create(name: [u8], flags: u32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.memfd_create(name_z(name)?, flags)?
+    }
+    fn preadv_buf(fd: i32, mut buf: [u8], has_off: i32, off: i64, flags: i32) -> i64
+        fails { std.os.Errno } {
+        if has_off == 0 { return std.os.Libc.read(fd, mut buf)? }
+        if flags == 0 { return std.os.Libc.pread(fd, mut buf, off)? }
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.preadv2(fd, mut buf, off, flags)?
+    }
+    fn pwritev_buf(fd: i32, buf: [u8], has_off: i32, off: i64, flags: i32) -> i64
+        fails { std.os.Errno } {
+        if has_off == 0 { return std.os.Libc.write(fd, buf)? }
+        if flags == 0 { return std.os.FdAtSys.pwrite(fd, buf, off)? }
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.pwritev2(fd, buf, off, flags)?
+    }
+    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32
+        fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.posix_fadvise(fd, off, len, advice)?
+    }
+    fn posix_fallocate(fd: i32, off: i64, len: i64) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.posix_fallocate(fd, off, len)?
+    }
+    fn copy_file_range(src: i32, dst: i32, count: u64, has_os: i32, os: i64,
+        has_od: i32, od: i64) -> i64 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let at: [i64; 2] = [os, od]
+        PosixExtRaw.copy_file_range(src, if has_os != 0 { .Some(at[0..1]) } else { .None },
+            dst, if has_od != 0 { .Some(at[1..2]) } else { .None }, count)?
+    }
+    fn splice(src: i32, dst: i32, count: u64, has_os: i32, os: i64,
+        has_od: i32, od: i64, flags: u32) -> i64 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let at: [i64; 2] = [os, od]
+        PosixExtRaw.splice(src, if has_os != 0 { .Some(at[0..1]) } else { .None },
+            dst, if has_od != 0 { .Some(at[1..2]) } else { .None }, count, flags)?
+    }
+    fn confstr(name: i32, mut out: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.confstr(name, mut out)?
+    }
+    fn waitid(idtype: i32, id: i32, opts: i32, mut out5: [i64]) -> i32
+        fails { std.os.Errno } {
+        let v: [i64; 5] = [0; 5]
+        let rc = PosixExtRaw.waitid(idtype, id, opts, mut v)?
+        std.slice.copy_from(mut out5, v)
+        rc
+    }
+    fn wait4(pid: i32, opts: i32, mut out_st: [i32], mut out18: [i64]) -> i32
+        fails { std.os.Errno } {
+        let st: i32 = 0
+        let v: [i64; 18] = [0; 18]
+        let rc = PosixExtRaw.wait4(pid, opts, mut st, mut v)?
+        out_st[0] = st
+        std.slice.copy_from(mut out18, v)
+        rc
+    }
+
+    fn listxattr(is_fd: i32, fd: i32, path: [u8], follow: i32, mut out: [u8]) -> i64
+        fails { std.os.Errno } {
+        PosixExtRaw.listxattr(xattr_how(is_fd, follow), fd, xattr_path(is_fd, path)?,
+            mut out)?
+    }
+    fn getxattr(is_fd: i32, fd: i32, path: [u8], attr: [u8], follow: i32,
+        mut out: [u8]) -> i64 fails { std.os.Errno } {
+        PosixExtRaw.getxattr(xattr_how(is_fd, follow), fd, xattr_path(is_fd, path)?,
+            path_z(attr)?, mut out)?
+    }
+    fn setxattr(is_fd: i32, fd: i32, path: [u8], attr: [u8], val: [u8],
+        flags: i32, follow: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.setxattr(xattr_how(is_fd, follow), fd, xattr_path(is_fd, path)?,
+            path_z(attr)?, val, flags)?
+    }
+    fn removexattr(is_fd: i32, fd: i32, path: [u8], attr: [u8], follow: i32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.removexattr(xattr_how(is_fd, follow), fd, xattr_path(is_fd, path)?,
+            path_z(attr)?)?
+    }
+
+    fn posix_spawn_full(path: [u8], argv_p: [u8], argc: i32, env_p: [u8],
+        envc: i32, fa_ops: [i64], fa_paths: [u8], opts: [i64]) -> i32
+        fails { std.os.Errno } {
+        if opts.len() < 13 || envc < 0 { fail os_err(std.os.EINVAL) }
+        PosixExtRaw.posix_spawn(path_z(path)?, argv_p, argc, env_p, envc, fa_ops,
+            fa_paths, opts)?
+    }
+    fn sched_getscheduler(pid: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.sched_getscheduler(pid)?
+    }
+    fn sched_setscheduler(pid: i32, policy: i32, prio: i32) -> i32
+        fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.sched_setscheduler(pid, policy, prio)?
+    }
+    fn sched_get_priority_min(policy: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.sched_prio_min(policy)?
+    }
+    fn sched_get_priority_max(policy: i32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.sched_prio_max(policy)?
+    }
+    fn sched_yield() -> i32 fails { std.os.Errno } { PosixExtRaw.sched_yield()? }
+    fn pipe2(flags: i32, mut out2: [i32]) -> i32 fails { std.os.Errno } {
+        let fds: [i32; 2] = [-1, -1]
+        if !std.os.linux() && flags & ~(std.os.O_CLOEXEC | std.os.O_NONBLOCK) != 0 {
+            fail os_err(std.os.EINVAL)
+        }
+        PosixExtRaw.pipe2(mut fds, flags)?
+        if !std.os.linux() {
+            try { pipe_flags(fds, flags)? } catch { e => {
+                std.sys.close_raw(fds[0])
+                std.sys.close_raw(fds[1])
+                fail e
+            } }
+        }
+        std.slice.copy_from(mut out2, fds)
+        0
+    }
+    fn nice(inc: i32, mut out1: [i32]) -> i32 fails { std.os.Errno } {
+        let v: i64 = 0
+        PosixExtRaw.nice(inc, mut v)?
+        out1[0] = v.to_i32()
+        0
+    }
+    fn sync() { PosixExtRaw.sync() }
+
+    fn fork_exec(exec_p: [u8], nexec: i32, argv_p: [u8], argc: i32,
+        has_env: i32, env_p: [u8], envc: i32, has_cwd: i32, cwd_p: [u8],
+        fds10: [i64], opts8: [i64], keep: [i32], groups: [u32]) -> i32
+        fails { std.os.Errno } {
+        if fds10.len() < 10 || opts8.len() < 8 { fail os_err(std.os.EINVAL) }
+        let z = if has_cwd != 0 { path_z(cwd_p)? } else { std.bytes.Bytes.new() }
+        PosixExtRaw.fork_exec(exec_p, nexec, argv_p, argc, env_p,
+            if has_env != 0 { envc } else { -1 },
+            if has_cwd != 0 { .Some(z.view_of()) } else { .None },
+            fds10, opts8, keep, groups)?
+    }
+    fn fork_exec_child_setup(has_cwd: i32, cwd_p: [u8], fds10: [i64],
+        opts8: [i64], keep: [i32], groups: [u32]) -> i32 {
+        if fds10.len() < 10 || opts8.len() < 8 { return -2 }
+        let z = cstr_z(cwd_p)
+        PosixExtRaw.child_setup(if has_cwd != 0 { .Some(z.view_of()) } else { .None },
+            fds10, opts8, keep, groups)
+    }
+    fn fork_exec_child_exec(exec_p: [u8], nexec: i32, argv_p: [u8], argc: i32,
+        has_env: i32, env_p: [u8], envc: i32, errpipe_write: i32) {
+        PosixExtRaw.child_exec(exec_p, nexec, argv_p, argc, env_p,
+            if has_env != 0 { envc } else { -1 }, errpipe_write)
+    }
+    fn fork_exec_child_close_fds(close_fds: i32, errpipe_write: i32, keep: [i32]) {
+        PosixExtRaw.child_close_fds(close_fds, errpipe_write, keep)
+    }
+    fn exit_raw(code: i32) { PosixExtRaw.exit_raw(code) }
+    fn abort() { PosixExtRaw.abort() }
+
+    fn cmsg_len(len: i64) -> i64 { HOST_CMSG_HDR + len }
+    fn cmsg_space(len: i64) -> i64 {
+        HOST_CMSG_HDR + ((len + HOST_CMSG_ALIGN - 1) & -HOST_CMSG_ALIGN)
+    }
+    fn sendmsg(fd: i32, data: [u8], anc_hdr: [i32], anc_data: [u8],
+        flags: i32, addr_fam: i32, addr_bytes: [u8], addr_port: i32,
+        addr_scope: u32) -> i64 fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let len = sa_pack(addr_fam, addr_bytes, addr_port, addr_scope, mut sa)?
+        PosixExtRaw.sendmsg(fd, data, anc_hdr, anc_data, flags, sa, len)?
+    }
+    fn recvmsg(fd: i32, mut data: [u8], ancbufsize: i32, flags: i32,
+        mut out_flags: [i32], mut anc_hdr_out: [i32], mut anc_data_out: [u8],
+        mut out_counts3: [i32], mut addr_buf: [u8], mut addr_meta4: [i32])
+        -> i64 fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let c: [i32; 4] = [0; 4]
+        let n = PosixExtRaw.recvmsg(fd, mut data, ancbufsize, flags, mut anc_hdr_out,
+            mut anc_data_out, mut sa, mut c)?
+        out_flags[0] = c[3]
+        out_counts3[0] = c[0]
+        out_counts3[1] = c[1]
+        let alen = sa_parse(sa, c[2], mut addr_buf, mut addr_meta4)
+        out_counts3[2] = if alen > 0 { alen } else { 0 }
+        n
+    }
+
+    fn shm_open(path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.shm_open(path_z(path)?, flags, mode)?
+    }
+    fn shm_unlink(path: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.shm_unlink(path_z(path)?)?
+    }
+    fn sem_open_create(name: [u8], initval: u32, mut out1: [u64]) -> i32
+        fails { std.os.Errno } {
+        let h: u64 = 0
+        PosixExtRaw.sem_open(path_z(name)?, initval.to_i64(), mut h)?
+        out1[0] = h
+        0
+    }
+    fn sem_open_existing(name: [u8], mut out1: [u64]) -> i32 fails { std.os.Errno } {
+        let h: u64 = 0
+        PosixExtRaw.sem_open(path_z(name)?, -1, mut h)?
+        out1[0] = h
+        0
+    }
+    fn sem_unlink(name: [u8]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.sem_unlink(path_z(name)?)?
+    }
+    fn sem_close(handle: u64) {
+        if handle != 0 { let _ = PosixExtRaw.sem_close(handle) }
+    }
+    fn sem_wait(handle: u64) -> i32 fails { std.os.Errno } {
+        check_sem(handle)?
+        PosixExtRaw.sem_wait(handle)?
+    }
+    fn sem_trywait(handle: u64) -> i32 fails { std.os.Errno } {
+        check_sem(handle)?
+        PosixExtRaw.sem_trywait(handle)?
+    }
+    fn sem_timedwait(handle: u64, timeout_ns: i64) -> i32 fails { std.os.Errno } {
+        check_sem(handle)?
+        if !std.os.linux() {
+            sem_wait_until(handle, timeout_ns)?
+            return 0
+        }
+        let realtime = 0i32
+        let ts: [i64; 2] = [0, 0]
+        PosixExtRaw.clock_gettime(realtime, mut ts)?
+        if timeout_ns > 0 {
+            let ns = ts[1] + timeout_ns % 1_000_000_000
+            ts[0] += timeout_ns / 1_000_000_000 + ns / 1_000_000_000
+            ts[1] = ns % 1_000_000_000
+        }
+        PosixExtRaw.sem_timedwait(handle, ts)?
+    }
+    fn sem_post(handle: u64) -> i32 fails { std.os.Errno } {
+        check_sem(handle)?
+        PosixExtRaw.sem_post(handle)?
+    }
+    fn sem_getvalue(handle: u64, mut out1: [i32]) -> i32 fails { std.os.Errno } {
+        check_sem(handle)?
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let v: i32 = 0
+        PosixExtRaw.sem_getvalue(handle, mut v)?
+        out1[0] = v
+        0
+    }
+    fn sysconf_count() -> i32 { sysconf_const_total() }
+    fn sysconf_get(idx: i32, mut nbuf: [u8], mut vout: [i32]) -> i32 {
+        let .Some((n, v)) = sysconf_const(idx, mut nbuf) else { return -1 }
+        vout[0] = v.to_i32()
+        n
+    }
+    fn sysconf(name: i32, mut out1: [i64]) -> i32 fails { std.os.Errno } {
+        let v: i64 = 0
+        PosixExtRaw.sysconf(name, mut v)?
+        out1[0] = v
+        0
+    }
+
+    fn os_mmap(length: u64, prot: i32, flags: i32, fd: i32, offset: i64,
+        mut addr_out: [u64]) -> i32 fails { std.os.Errno } {
+        addr_out[0] = PosixExtRaw.os_mmap(length, prot, flags, fd, offset)?.to_u64()
+        0
+    }
+    fn os_munmap(addr: u64, length: u64) -> i32 fails { std.os.Errno } {
+        if addr == 0 || length == 0 { return 0 }
+        PosixExtRaw.os_munmap(addr, length)?
+    }
+    fn os_mremap(addr: u64, old_len: u64, new_len: u64, mut addr_out: [u64]) -> i32
+        fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        addr_out[0] = PosixExtRaw.os_mremap(addr, old_len, new_len)?.to_u64()
+        0
+    }
+    fn os_msync(addr: u64, off: u64, length: u64) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.os_msync(addr + off, length)?
+    }
+    fn os_madvise(addr: u64, off: u64, length: u64, advice: i32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.os_madvise(addr + off, length, advice)?
+    }
+    fn mmap_get_byte(addr: u64, idx: u64) -> u8 { PosixExtRaw.mmap_get_byte(addr, idx) }
+    fn mmap_set_byte(addr: u64, idx: u64, val: u8) {
+        PosixExtRaw.mmap_set_byte(addr, idx, val)
+    }
+    fn raw_ld_u64(addr: u64) -> u64 { PosixExtRaw.raw_ld_u64(addr) }
+    fn raw_st_u64(addr: u64, val: u64) { PosixExtRaw.raw_st_u64(addr, val) }
+    fn mmap_read(addr: u64, off: u64, mut dst: [u8]) {
+        if dst.len() > 0 { PosixExtRaw.mmap_read(addr + off, mut dst) }
+    }
+    fn mmap_write(addr: u64, off: u64, src: [u8]) {
+        if src.len() > 0 { PosixExtRaw.mmap_write(addr + off, src) }
+    }
+    fn mmap_move(addr: u64, dest: u64, src: u64, cnt: u64) {
+        if cnt > 0 { PosixExtRaw.mmap_move(addr + dest, addr + src, cnt) }
+    }
+    fn mmap_readline_end(addr: u64, pos: u64, total: u64) -> u64 {
+        if pos >= total { return pos }
+        let at = PosixExtRaw.mmap_find(addr + pos, total - pos, "\n", 0)
+        if at < 0 { total } else { pos + at.to_u64() + 1 }
+    }
+    fn mmap_find(addr: u64, start: u64, stop: u64, needle: [u8], rev: i32) -> i64 {
+        if needle.len() == 0 { return (if rev != 0 { stop } else { start }).to_i64() }
+        if start > stop || needle.len() > stop - start { return -1 }
+        let at = PosixExtRaw.mmap_find(addr + start, stop - start, needle, rev)
+        if at < 0 { -1 } else { start.to_i64() + at }
+    }
+
+    fn sock_getpeername(fd: i32, mut addr_buf: [u8], mut meta4: [i32]) -> i32
+        fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let n = PosixExtRaw.sockname(fd, 1, mut sa)?
+        sa_parse(sa, n, mut addr_buf, mut meta4)
+    }
+    fn sock_getsockname(fd: i32, mut addr_buf: [u8], mut meta4: [i32]) -> i32
+        fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let n = PosixExtRaw.sockname(fd, 0, mut sa)?
+        sa_parse(sa, n, mut addr_buf, mut meta4)
+    }
+    fn sock_connect_ip(fd: i32, family: i32, host: [u8], port: i32,
+        scope_id: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } {
+        connect_ip(fd, family, host, port, scope_id, timeout_ms)?
+    }
+    fn sock_setsockopt_int(fd: i32, level: i32, optname: i32, val: i32) -> i32
+        fails { std.os.Errno } {
+        let b = i32_bytes(val)
+        PosixExtRaw.setsockopt(fd, level, optname, .Some(b[0..4]), 4)?
+    }
+    fn sock_setsockopt_bytes(fd: i32, level: i32, optname: i32, data: [u8]) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.setsockopt(fd, level, optname, .Some(data), data.len().to_u32())?
+    }
+    fn sock_setsockopt_null(fd: i32, level: i32, optname: i32, optlen: u32) -> i32
+        fails { std.os.Errno } {
+        PosixExtRaw.setsockopt(fd, level, optname, .None, optlen)?
+    }
+    fn sock_getsockopt_int(fd: i32, level: i32, optname: i32, mut out1: [i32]) -> i32
+        fails { std.os.Errno } {
+        let b: [u8; 4] = [0; 4]
+        PosixExtRaw.getsockopt(fd, level, optname, mut b)?
+        out1[0] = u32_at(b, 0).cast_signed()
+        0
+    }
+    fn sock_getsockopt_bytes(fd: i32, level: i32, optname: i32, mut buf: [u8]) -> i32
+        fails { std.os.Errno } {
+        let n = PosixExtRaw.getsockopt(fd, level, optname, mut buf)?
+        std.num.min(n.to_u64(), buf.len()).to_i32()
+    }
+    fn sock_send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } {
+        let sa: [u8; 1] = [0]
+        PosixExtRaw.sendto(fd, buf, flags, sa, 0)?
+    }
+    fn sock_recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } {
+        PosixExtRaw.recv(fd, mut buf, flags)?
+    }
+    fn sock_sendto(fd: i32, buf: [u8], flags: i32, addr_fam: i32,
+        addr_bytes: [u8], addr_port: i32, addr_scope: u32) -> i64
+        fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let len = sa_pack(addr_fam, addr_bytes, addr_port, addr_scope, mut sa)?
+        if len == 0 { fail os_err(std.os.EINVAL) }
+        PosixExtRaw.sendto(fd, buf, flags, sa, len)?
+    }
+    fn sock_recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr_buf: [u8],
+        mut meta4: [i32], mut alen_out: [i32]) -> i64 fails { std.os.Errno } {
+        let sa: [u8; 128] = [0; 128]
+        let salen: i32 = 0
+        let n = PosixExtRaw.recvfrom(fd, mut buf, flags, mut sa, mut salen)?
+        alen_out[0] = sa_parse(sa, salen, mut addr_buf, mut meta4)
+        n
+    }
+
+    fn setsid() -> i32 fails { std.os.Errno } { PosixExtRaw.setsid()? }
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } { PosixExtRaw.getsid(pid)? }
+    fn setpgrp() -> i32 fails { std.os.Errno } { PosixExtRaw.setpgid(0, 0)? }
+    fn setgroups(groups: [u32]) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.setgroups(groups)?
+    }
+    fn initgroups(user: [u8], gid: u32) -> i32 fails { std.os.Errno } {
+        PosixExtRaw.initgroups(name_z(user)?, gid)?
+    }
+    fn login_tty(fd: i32) -> i32 fails { std.os.Errno } { PosixExtRaw.login_tty(fd)? }
+
+    /// A mask has 1 for read, 2 for write and 4 for errors.
+    fn select_fds(fds: [i32], want: [u8], mut got: [u8], timeout_us: i64) -> i32
+        fails { std.os.Errno } {
+        let n = std.num.min(fds.len(), std.num.min(want.len(), got.len()))
+        let sets: [u64; 48] = [0; 48]
+        let most: i32 = -1
+        for i in 0..n {
+            if fds[i] < 0 || fds[i] >= 1024 { fail os_err(std.os.ERANGE) }
+            most = if fds[i] > most { fds[i] } else { most }
+            let fd = fds[i].to_u64()
+            for k in 0..3u64 {
+                if (want[i] >> k.to_u8()) & 1 != 0 {
+                    sets[k * 16 + fd / 64] = sets[k * 16 + fd / 64] | (1u64 << (fd % 64))
+                }
+            }
+            got[i] = 0
+        }
+        let rc = PosixExtRaw.select(most + 1, mut sets, timeout_us)?
+        if rc == 0 { return 0 }
+        for i in 0..n {
+            let fd = fds[i].to_u64()
+            for k in 0..3u64 {
+                let bit = ((sets[k * 16 + fd / 64] >> (fd % 64)) & 1).to_u8()
+                got[i] = got[i] | ((bit << k.to_u8()) & want[i])
+            }
+        }
+        rc
+    }
+    fn poll_fds(fds: [i32], events: [i16], mut revents: [i16], timeout_ms: i32) -> i32
+        fails { std.os.Errno } {
+        let n = std.num.min(fds.len(), std.num.min(events.len(), revents.len()))
+        let p: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { p.push(poll_entry(fds[i], events[i].to_i32())) }
+        let rc = PosixExtRaw.poll(mut p, timeout_ms)?
+        for i in 0..n {
+            let r = (p[i] >> 48).to_i32()
+            revents[i] = (if r > 0x7FFF { r - 0x1_0000 } else { r }).to_i16()
+        }
+        rc
+    }
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.epoll_create1(flags)?
+    }
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32) -> i32
+        fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        PosixExtRaw.epoll_ctl(epfd, op, fd, events)?
+    }
+    fn epoll_wait(epfd: i32, mut out_fds: [i32], mut out_events: [u32],
+        timeout_ms: i32) -> i32 fails { std.os.Errno } {
+        if !std.os.linux() { fail os_err(std.os.ENOSYS) }
+        let n = std.num.min(out_fds.len(), out_events.len())
+        if n == 0 || n > 0x7FFF_FFFF { fail os_err(std.os.EINVAL) }
+        PosixExtRaw.epoll_wait(epfd, mut out_fds, mut out_events, n.to_i32(), timeout_ms)?
+    }
+}
+
+fn xattr_how(is_fd: i32, follow: i32) -> i32 {
+    if is_fd != 0 { 2 } else if follow != 0 { 0 } else { 1 }
+}
+
+fn xattr_path(is_fd: i32, path: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    if is_fd != 0 { cstr_z("") } else { path_z(path)? }
+}

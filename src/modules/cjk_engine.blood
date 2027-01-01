@@ -1,0 +1,894 @@
+/// The CJK codec state machines behind `_multibytecodec`. They read
+/// `cjk_pack.blood` and keep no state of their own: the caller holds one `u64`
+/// per stream.
+///
+/// Valid input converts as in CPython 3.12, with these gaps:
+///
+/// - `big5hkscs` has no code for the four pairs with a combining character
+///   (0x8862, 0x8864, 0x88A3 and 0x88A5).
+/// - `euc_kr` has no syllables that take 8 bytes.
+/// - `shift_jisx0213` and `shift_jis_2004` read 0x815F and 0x81B0 as the
+///   fullwidth characters, not as `\` and `~`.
+///
+/// For malformed input the length and the reason of an error can differ, and
+/// the ISO-2022 decoders reject unknown escapes where CPython passes some
+/// through.
+///
+/// The state of `hz` is bit 0, set inside `~{`. The ISO-2022 codecs use
+///
+///     bits  0..8   G0 set
+///     bits  8..16  G1 set, 0 for none
+///     bits 16..24  G2 set, 0 for the default
+///     bits 24..32  flags: 1 after shift out, 2 after `ESC N`
+///
+/// The JIS X 0213 encoders keep a base character in bits 32..64 until they
+/// see whether a combining one follows.
+namespace bpython
+
+const CJK_ID_GB2312: i32 = 0
+const CJK_ID_GBK: i32 = 1
+const CJK_ID_GB18030: i32 = 2
+const CJK_ID_HZ: i32 = 3
+const CJK_ID_CP932: i32 = 4
+const CJK_ID_SHIFT_JIS: i32 = 5
+const CJK_ID_SHIFT_JIS_2004: i32 = 6
+const CJK_ID_SHIFT_JISX0213: i32 = 7
+const CJK_ID_EUC_JP: i32 = 8
+const CJK_ID_EUC_JIS_2004: i32 = 9
+const CJK_ID_EUC_JISX0213: i32 = 10
+const CJK_ID_CP949: i32 = 11
+const CJK_ID_EUC_KR: i32 = 12
+const CJK_ID_JOHAB: i32 = 13
+const CJK_ID_BIG5: i32 = 14
+const CJK_ID_CP950: i32 = 15
+const CJK_ID_BIG5HKSCS: i32 = 16
+const CJK_ID_ISO2022_KR: i32 = 17
+const CJK_ID_ISO2022_JP: i32 = 18
+const CJK_ID_ISO2022_JP_2: i32 = 20
+const CJK_ID_ISO2022_JP_2004: i32 = 21
+const CJK_ID_ISO2022_JP_3: i32 = 22
+const CJK_ID_ISO2022_JP_EXT: i32 = 23
+
+/// Codec names by number, and the `_codecs_*` module of each.
+pub const CJK_NAMES: [str; 24] = [
+    "gb2312", "gbk", "gb18030", "hz", "cp932", "shift_jis", "shift_jis_2004",
+    "shift_jisx0213", "euc_jp", "euc_jis_2004", "euc_jisx0213", "cp949",
+    "euc_kr", "johab", "big5", "cp950", "big5hkscs", "iso2022_kr",
+    "iso2022_jp", "iso2022_jp_1", "iso2022_jp_2", "iso2022_jp_2004",
+    "iso2022_jp_3", "iso2022_jp_ext",
+]
+const CJK_REGIONS: [i32; 24] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5, 5, 5, 5, 5,
+]
+
+const ISO_ASCII: u64 = 0
+const ISO_JISX0201_R: u64 = 1
+const ISO_JISX0201_K: u64 = 2
+const ISO_JISX0208: u64 = 3
+const ISO_JISX0212: u64 = 4
+const ISO_JIS2000_1: u64 = 5
+const ISO_JIS2004_1: u64 = 6
+const ISO_JIS2000_2: u64 = 7
+const ISO_GB2312: u64 = 8
+const ISO_KSX1001: u64 = 9
+const ISO_8859_1: u64 = 10
+const ISO_8859_7: u64 = 11
+const ISO_SHIFTED: u64 = 1 << 24
+const ISO_SINGLE: u64 = 2 << 24
+
+/// What one decode step found at the read position.
+@derive(Copy)
+enum CjkGot {
+    /// `n` bytes stand for `a`, and for `b` after it unless `b` is 0.
+    Char { n: u64, a: u32, b: u32 },
+    /// `n` bytes changed the state only.
+    Skip(u64),
+    /// `n` bytes are wrong.
+    Bad(u64),
+    /// The input ends inside a sequence. `n` bytes are wrong if it is final.
+    Short(u64),
+}
+
+// ---- tables ------------------------------------------------------------
+
+@inline
+fn cjk_node(trie: [u8], node: u64, slot: u32) -> u64 {
+    let at = node * 97 + slot.to_u64() * 3
+    let hi = trie[at].to_u64() - 48
+    let mid = trie[at + 1].to_u64() - 48
+    (hi << 12) | (mid << 6) | (trie[at + 2].to_u64() - 48)
+}
+
+/// The value of `key` in the table `root`, and 0 if it has none.
+pub fn cjk_get(root: u64, key: u32) -> u32 {
+    if key >= 0x30000 { return 0 }
+    let trie: [u8] = CJK_TRIE
+    let a = cjk_node(trie, root, key >> 15)
+    let b = cjk_node(trie, a, (key >> 10) & 31)
+    let c = cjk_node(trie, b, (key >> 5) & 31)
+    cjk_node(trie, c, key & 31).to_u32()
+}
+
+fn cjk_lookup_id(reg: i32, name: [u8]) -> i32 {
+    for i in 0..24u64 {
+        if CJK_REGIONS[i] == reg && std.bytes.eq(CJK_NAMES[i], name) {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+fn cjk_pair_of_code(code: u32) -> Option<(u32, u32)> {
+    for i in 0..CJK_JIS0213_PAIRS.len() / 3 {
+        if CJK_JIS0213_PAIRS[i * 3] == code {
+            return .Some((CJK_JIS0213_PAIRS[i * 3 + 1],
+                CJK_JIS0213_PAIRS[i * 3 + 2]))
+        }
+    }
+    .None
+}
+
+/// The code of `first` and `second` together, and 0 if they have none.
+fn cjk_pair_code(first: u32, second: u32) -> u32 {
+    for i in 0..CJK_JIS0213_PAIRS.len() / 3 {
+        if CJK_JIS0213_PAIRS[i * 3 + 1] == first
+            && CJK_JIS0213_PAIRS[i * 3 + 2] == second {
+            return CJK_JIS0213_PAIRS[i * 3]
+        }
+    }
+    0
+}
+
+fn cjk_starts_pair(u: u32) -> bool {
+    for i in 0..CJK_JIS0213_PAIRS.len() / 3 {
+        if CJK_JIS0213_PAIRS[i * 3 + 1] == u { return true }
+    }
+    false
+}
+
+/// The GB18030 range where column `col` (0 code point, 2 linear code) holds
+/// `x`, as its index in `CJK_GB18030_RANGES`.
+fn gb18030_range(col: u64, x: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = CJK_GB18030_RANGES.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let first = CJK_GB18030_RANGES[mid * 3 + col]
+        let span = CJK_GB18030_RANGES[mid * 3 + 1] - CJK_GB18030_RANGES[mid * 3]
+        if x < first {
+            hi = mid
+        } else if x > first + span {
+            lo = mid + 1
+        } else {
+            return .Some(mid * 3)
+        }
+    }
+    .None
+}
+
+/// The code point of four checked GB18030 bytes, and 0 if there is none.
+fn gb18030_decode4(b0: u32, b1: u32, b2: u32, b3: u32) -> u32 {
+    let lin = (((b0 - 0x81) * 10 + b1 - 0x30) * 126 + b2 - 0x81) * 10 + b3 - 0x30
+    if lin >= 189000 {
+        let u = lin - 189000 + 0x10000
+        return if u <= 0x10FFFF { u } else { 0 }
+    }
+    match gb18030_range(2, lin) {
+        .Some(at) =>
+            CJK_GB18030_RANGES[at] + (lin - CJK_GB18030_RANGES[at + 2]),
+        .None => 0,
+    }
+}
+
+fn gb18030_linear(u: u32) -> Option<u32> {
+    if u >= 0x10000 {
+        return if u <= 0x10FFFF { .Some(u - 0x10000 + 189000) } else { .None }
+    }
+    if u >= 0xD800 && u <= 0xDFFF { return .None }
+    match gb18030_range(0, u) {
+        .Some(at) =>
+            .Some(CJK_GB18030_RANGES[at + 2] + (u - CJK_GB18030_RANGES[at])),
+        .None => .None,
+    }
+}
+
+// Shift-JIS packs plane 2 into lead bytes 0xF0..0xFC. These are the rows of
+// each lead byte, for low and for high trail bytes.
+const SJIS_P2_LOW: [u32; 13] = [
+    0xA1, 0xA3, 0xA5, 0xAD, 0xAF, 0xEF, 0xF1, 0xF3, 0xF5, 0xF7, 0xF9, 0xFB, 0xFD,
+]
+const SJIS_P2_HIGH: [u32; 13] = [
+    0xA8, 0xA4, 0xAC, 0xAE, 0xEE, 0xF0, 0xF2, 0xF4, 0xF6, 0xF8, 0xFA, 0xFC, 0xFE,
+]
+
+/// The JIS code of a checked Shift-JIS pair, with both high bits set. Lead
+/// bytes from 0xF0 are on plane 2.
+fn sjis_to_jis(s1: u32, s2: u32) -> u32 {
+    let high = s2 >= 0x9F
+    let cell = if high { s2 - 0x9F + 0xA1 } else {
+        s2 - (if s2 >= 0x80 { 0x41u32 } else { 0x40u32 }) + 0xA1
+    }
+    let row = if s1 >= 0xF0 {
+        let i = (s1 - 0xF0).to_u64()
+        if high { SJIS_P2_HIGH[i] } else { SJIS_P2_LOW[i] }
+    } else {
+        let base = if s1 < 0xA0 { (s1 - 0x81) * 2 + 0xA1 } else {
+            (s1 - 0xE0) * 2 + 0xDF
+        }
+        if high { base + 1 } else { base }
+    }
+    (row << 8) | cell
+}
+
+/// The Shift-JIS pair of a JIS code, and 0 if its row has none.
+fn jis_to_sjis(code: u32, plane2: bool) -> u32 {
+    let c1 = (code >> 8) & 0x7F
+    let c2 = code & 0x7F
+    let low = c2 + 0x1F + (if c2 >= 0x60 { 1u32 } else { 0u32 })
+    if !plane2 {
+        let lead = ((c1 - 0x21) >> 1) + (if c1 <= 0x5E { 0x81u32 } else { 0xC1u32 })
+        return (lead << 8) | (if c1 & 1 != 0 { low } else { c2 + 0x7E })
+    }
+    for i in 0..13u64 {
+        let lead = (0xF0 + i.to_u32()) << 8
+        if SJIS_P2_LOW[i] == c1 | 0x80 { return lead | low }
+        if SJIS_P2_HIGH[i] == c1 | 0x80 { return lead | (c2 + 0x7E) }
+    }
+    0
+}
+
+// ---- decoding ----------------------------------------------------------
+
+@inline
+fn cjk_char(n: u64, u: u32) -> CjkGot { CjkGot.Char { n, a: u, b: 0 } }
+
+/// `u` from `n` bytes, or those bytes as an error if `u` is 0.
+@inline
+fn cjk_found(n: u64, u: u32) -> CjkGot {
+    if u == 0 { CjkGot.Bad(n) } else { CjkGot.Char { n, a: u, b: 0 } }
+}
+
+/// As `cjk_found`, for a plane 1 code of JIS X 0213.
+fn cjk_found_213(n: u64, root: u64, code: u32) -> CjkGot {
+    let u = cjk_get(root, code)
+    if u != 0 { return cjk_char(n, u) }
+    match cjk_pair_of_code(code) {
+        .Some((a, b)) => CjkGot.Char { n, a, b },
+        .None => CjkGot.Bad(n),
+    }
+}
+
+fn dec_hz(mut st: u64, inp: [u8]) -> CjkGot {
+    let b0 = inp[0].to_u32()
+    let gb = st & 1 != 0
+    if b0 == 0x7E {
+        if inp.len() < 2 { return CjkGot.Short(1) }
+        let b1 = inp[1]
+        if gb {
+            if b1 != '}' { return CjkGot.Bad(1) }
+            st = 0
+            return CjkGot.Skip(2)
+        }
+        if b1 == '~' { return cjk_char(2, 0x7E) }
+        if b1 == '\n' { return CjkGot.Skip(2) }
+        if b1 != '{' { return CjkGot.Bad(1) }
+        st = 1
+        return CjkGot.Skip(2)
+    }
+    if !gb {
+        return if b0 >= 0x80 { CjkGot.Bad(1) } else { cjk_char(1, b0) }
+    }
+    if b0 == 0x0A {
+        st = 0
+        return cjk_char(1, b0)
+    }
+    if b0 < 0x21 || b0 > 0x7E { return CjkGot.Bad(1) }
+    if inp.len() < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if b1 < 0x21 || b1 > 0x7E { return CjkGot.Bad(1) }
+    cjk_found(2, cjk_get(CJK_GB2312_DEC, (b0 << 8) | b1 | 0x8080))
+}
+
+/// The set that the last byte of an escape names, by its middle part. `.None`
+/// if CPython does not know the escape.
+fn iso_designates(mid: u8, last: u8) -> Option<u64> {
+    if mid == '(' {
+        if last == 'B' { return .Some(ISO_ASCII) }
+        if last == 'J' { return .Some(ISO_JISX0201_R) }
+        if last == 'I' { return .Some(ISO_JISX0201_K) }
+        return .None
+    }
+    if last == 'D' { return .Some(ISO_JISX0212) }
+    if last == 'O' { return .Some(ISO_JIS2000_1) }
+    if last == 'Q' { return .Some(ISO_JIS2004_1) }
+    if last == 'P' { return .Some(ISO_JIS2000_2) }
+    if last == 'C' { return .Some(ISO_KSX1001) }
+    if last == 'B' || last == '@' { return .Some(ISO_JISX0208) }
+    .None
+}
+
+fn dec_iso_escape(cid: i32, mut st: u64, inp: [u8]) -> CjkGot {
+    let n = inp.len()
+    if n < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1]
+    if b1 == 'N' && cid == CJK_ID_ISO2022_JP_2 {
+        st = (st & 0xFFFF_FFFF) | ISO_SINGLE
+        return CjkGot.Skip(2)
+    }
+    if n < 3 { return CjkGot.Short(n) }
+    let b2 = inp[2]
+    if b1 == '.' {
+        let set = if b2 == 'A' { ISO_8859_1 } else if b2 == 'F' { ISO_8859_7 }
+            else { return CjkGot.Bad(3) }
+        st = (st & 0xFF00_FFFF) | (set << 16)
+        return CjkGot.Skip(3)
+    }
+    // A new G0 or G1 set ends a pending single shift.
+    let keep_g1 = st & 0xFFFF_FF00 & ~ISO_SINGLE
+    if b1 == '(' {
+        let .Some(set) = iso_designates(b1, b2) else { return CjkGot.Bad(3) }
+        st = keep_g1 | set
+        return CjkGot.Skip(3)
+    }
+    if b1 != '$' { return CjkGot.Bad(1) }
+    if b2 == '@' || b2 == 'B' || b2 == 'A' {
+        st = keep_g1 | (if b2 == 'A' { ISO_GB2312 } else { ISO_JISX0208 })
+        return CjkGot.Skip(3)
+    }
+    if b2 != '(' && b2 != ')' { return CjkGot.Bad(1) }
+    if n < 4 { return CjkGot.Short(n) }
+    if b2 == ')' {
+        if inp[3] != 'C' { return CjkGot.Bad(4) }
+        st = (st & 0xFFFF_00FF & ~ISO_SINGLE) | (ISO_KSX1001 << 8)
+        return CjkGot.Skip(4)
+    }
+    let .Some(set) = iso_designates(b1, inp[3]) else { return CjkGot.Bad(4) }
+    st = keep_g1 | set
+    CjkGot.Skip(4)
+}
+
+fn dec_iso_2byte(set: u64, code: u32) -> CjkGot {
+    let root = match set {
+        ISO_JISX0208 => CJK_JIS0208_DEC,
+        ISO_JISX0212 => CJK_JIS0212_DEC,
+        ISO_JIS2004_1 => return cjk_found_213(2, CJK_JIS2004_1_DEC, code),
+        ISO_JIS2000_1 => return cjk_found_213(2, CJK_JIS2000_1_DEC, code),
+        ISO_JIS2000_2 => CJK_JIS2004_2_DEC,
+        ISO_GB2312 => CJK_GB2312_DEC,
+        _ => CJK_KSX1001_DEC,
+    }
+    cjk_found(2, cjk_get(root, code))
+}
+
+fn dec_iso2022(cid: i32, mut st: u64, inp: [u8]) -> CjkGot {
+    let b0 = inp[0].to_u32()
+    if b0 == 0x1B { return dec_iso_escape(cid, mut st, inp) }
+    if cid == CJK_ID_ISO2022_KR && (b0 == 0x0E || b0 == 0x0F) {
+        st = if b0 == 0x0E { (st & 0xFFFF_FFFF) | ISO_SHIFTED } else {
+            st & 0xFFFF_FFFF & ~ISO_SHIFTED
+        }
+        return CjkGot.Skip(1)
+    }
+    if st & ISO_SINGLE != 0 {
+        st = st & 0xFFFF_FFFF & ~ISO_SINGLE
+        if b0 < 0x20 || b0 > 0x7F { return CjkGot.Bad(1) }
+        if (st >> 16) & 0xFF == ISO_8859_7 {
+            return cjk_found(1, CJK_ISO8859_7[(b0 - 0x20).to_u64()])
+        }
+        return cjk_char(1, b0 | 0x80)
+    }
+    if b0 >= 0x80 { return CjkGot.Bad(1) }
+    if b0 == 0x0A || b0 == 0x0D {
+        st = st & 0xFFFF_FF00
+        if cid == CJK_ID_ISO2022_KR { st = st & ~ISO_SHIFTED }
+        return cjk_char(1, b0)
+    }
+    let active = if st & ISO_SHIFTED != 0 { (st >> 8) & 0xFF } else { st & 0xFF }
+    if b0 < 0x21 || b0 > 0x7E || active == ISO_ASCII { return cjk_char(1, b0) }
+    if active == ISO_JISX0201_R {
+        return cjk_char(1, if b0 == 0x5C { 0xA5u32 } else if b0 == 0x7E {
+            0x203Eu32
+        } else { b0 })
+    }
+    if active == ISO_JISX0201_K {
+        return if b0 <= 0x5F { cjk_char(1, 0xFF61 + b0 - 0x21) } else {
+            CjkGot.Bad(1)
+        }
+    }
+    if active > ISO_KSX1001 { return CjkGot.Bad(1) }
+    if inp.len() < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if b1 < 0x21 || b1 > 0x7E { return CjkGot.Bad(1) }
+    dec_iso_2byte(active, (b0 << 8) | b1 | 0x8080)
+}
+
+fn dec_gbk(cid: i32, inp: [u8]) -> CjkGot {
+    let b0 = inp[0].to_u32()
+    if b0 == 0x80 || b0 == 0xFF { return CjkGot.Bad(1) }
+    if inp.len() < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if cid == CJK_ID_GB18030 && b1 >= 0x30 && b1 <= 0x39 {
+        if inp.len() < 4 { return CjkGot.Short(inp.len()) }
+        let b2 = inp[2].to_u32()
+        let b3 = inp[3].to_u32()
+        if b2 < 0x81 || b2 > 0xFE || b3 < 0x30 || b3 > 0x39 {
+            return CjkGot.Bad(1)
+        }
+        return cjk_found(4, gb18030_decode4(b0, b1, b2, b3))
+    }
+    if b1 < 0x40 || b1 == 0x7F || b1 == 0xFF { return CjkGot.Bad(1) }
+    let root = if cid == CJK_ID_GBK { CJK_GBK_DEC } else { CJK_GB18030_DEC }
+    cjk_found(2, cjk_get(root, (b0 << 8) | b1))
+}
+
+fn dec_sjis(cid: i32, inp: [u8]) -> CjkGot {
+    let b0 = inp[0].to_u32()
+    if b0 >= 0xA1 && b0 <= 0xDF { return cjk_char(1, 0xFF61 + b0 - 0xA1) }
+    let last = if cid == CJK_ID_SHIFT_JIS { 0xEFu32 } else { 0xFCu32 }
+    if b0 == 0x80 || b0 == 0xA0 || b0 > last { return CjkGot.Bad(1) }
+    if inp.len() < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if b1 < 0x40 || b1 == 0x7F || b1 > 0xFC { return CjkGot.Bad(1) }
+    if cid == CJK_ID_CP932 {
+        return cjk_found(2, cjk_get(CJK_CP932_DEC, (b0 << 8) | b1))
+    }
+    let code = sjis_to_jis(b0, b1)
+    if cid == CJK_ID_SHIFT_JIS {
+        return cjk_found(2, cjk_get(CJK_JIS0208_DEC, code))
+    }
+    let is_2004 = cid == CJK_ID_SHIFT_JIS_2004
+    if b0 >= 0xF0 {
+        return cjk_found(2, cjk_get(if is_2004 { CJK_JIS2004_2_DEC } else {
+            CJK_JIS2000_2_DEC
+        }, code))
+    }
+    cjk_found_213(2, if is_2004 { CJK_JIS2004_1_DEC } else { CJK_JIS2000_1_DEC },
+        code)
+}
+
+fn dec_euc_jp(cid: i32, inp: [u8]) -> CjkGot {
+    let n = inp.len()
+    let b0 = inp[0].to_u32()
+    if b0 == 0x8F {
+        if n < 3 { return CjkGot.Short(n) }
+        let b1 = inp[1].to_u32()
+        let b2 = inp[2].to_u32()
+        if b1 < 0xA1 || b1 > 0xFE || b2 < 0xA1 || b2 > 0xFE {
+            return CjkGot.Bad(1)
+        }
+        let root = match cid {
+            CJK_ID_EUC_JP => CJK_JIS0212_DEC,
+            CJK_ID_EUC_JIS_2004 => CJK_JIS2004_2_DEC,
+            _ => CJK_JIS2000_2_DEC,
+        }
+        return cjk_found(3, cjk_get(root, (b1 << 8) | b2))
+    }
+    if b0 != 0x8E && (b0 < 0xA1 || b0 > 0xFE) { return CjkGot.Bad(1) }
+    if n < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if b1 < 0xA1 || b1 > 0xFE { return CjkGot.Bad(1) }
+    if b0 == 0x8E {
+        return if b1 > 0xDF { CjkGot.Bad(1) } else {
+            cjk_char(2, 0xFF61 + b1 - 0xA1)
+        }
+    }
+    let code = (b0 << 8) | b1
+    match cid {
+        CJK_ID_EUC_JP => cjk_found(2, cjk_get(CJK_JIS0208_DEC, code)),
+        CJK_ID_EUC_JIS_2004 => cjk_found_213(2, CJK_JIS2004_1_DEC, code),
+        _ => cjk_found_213(2, CJK_JIS2000_1_DEC, code),
+    }
+}
+
+/// The codecs where every other character is a lead byte and a trail byte.
+fn dec_pairs(cid: i32, inp: [u8]) -> CjkGot {
+    // First and last lead byte, and whether trail bytes start at 0xA1.
+    let (root, first, last, euc) = match cid {
+        CJK_ID_GB2312 => (CJK_GB2312_DEC, 0xA1u32, 0xFEu32, true),
+        CJK_ID_EUC_KR => (CJK_KSX1001_DEC, 0xA1u32, 0xFEu32, true),
+        CJK_ID_CP949 => (CJK_CP949_DEC, 0x81u32, 0xFEu32, false),
+        CJK_ID_JOHAB => (CJK_JOHAB_DEC, 0x84u32, 0xF9u32, false),
+        CJK_ID_BIG5 => (CJK_BIG5_DEC, 0xA1u32, 0xF9u32, false),
+        CJK_ID_CP950 => (CJK_CP950_DEC, 0x81u32, 0xFEu32, false),
+        _ => (CJK_HKSCS_DEC, 0x81u32, 0xFEu32, false),
+    }
+    let b0 = inp[0].to_u32()
+    if b0 < first || b0 > last { return CjkGot.Bad(1) }
+    if inp.len() < 2 { return CjkGot.Short(1) }
+    let b1 = inp[1].to_u32()
+    if euc && (b1 < 0xA1 || b1 > 0xFE) { return CjkGot.Bad(1) }
+    cjk_found(2, cjk_get(root, (b0 << 8) | b1))
+}
+
+fn cjk_decode_one(cid: i32, mut st: u64, inp: [u8]) -> CjkGot {
+    if cid == CJK_ID_HZ { return dec_hz(mut st, inp) }
+    if cid >= CJK_ID_ISO2022_KR { return dec_iso2022(cid, mut st, inp) }
+    let b0 = inp[0].to_u32()
+    if b0 < 0x80 {
+        if cid == CJK_ID_SHIFT_JIS_2004 || cid == CJK_ID_SHIFT_JISX0213 {
+            if b0 == 0x5C { return cjk_char(1, 0xA5) }
+            if b0 == 0x7E { return cjk_char(1, 0x203E) }
+        }
+        return cjk_char(1, b0)
+    }
+    if cid == CJK_ID_GBK || cid == CJK_ID_GB18030 { return dec_gbk(cid, inp) }
+    if cid >= CJK_ID_CP932 && cid <= CJK_ID_SHIFT_JISX0213 {
+        return dec_sjis(cid, inp)
+    }
+    if cid >= CJK_ID_EUC_JP && cid <= CJK_ID_EUC_JISX0213 {
+        return dec_euc_jp(cid, inp)
+    }
+    dec_pairs(cid, inp)
+}
+
+/// Decodes `inp` into `out` until one of them ends or a byte is wrong.
+/// `meta` gets the bytes read, the code points written, the length of an
+/// error and its reason (1 for a sequence cut short). Returns 0, 1 if the
+/// rest has to wait for more input, or -1 on an error.
+pub fn cjk_decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: bool,
+    mut out: [u32], mut meta: [u64]) -> i32 {
+    let st = state[0]
+    let ip: u64 = 0
+    let op: u64 = 0
+    let rc: i32 = 0
+    let bad: u64 = 0
+    let cut = false
+    while ip < inp.len() && op + 2 <= out.len() {
+        match cjk_decode_one(cid, mut st, inp[ip..]) {
+            CjkGot.Char { n, a, b } => {
+                out[op] = a
+                op += 1
+                if b != 0 {
+                    out[op] = b
+                    op += 1
+                }
+                ip += n
+            }
+            CjkGot.Skip(n) => { ip += n }
+            CjkGot.Bad(n) => {
+                rc = -1
+                bad = n
+                break
+            }
+            CjkGot.Short(n) => {
+                cut = true
+                rc = if final_f { -1 } else { 1 }
+                bad = if final_f { n } else { 0 }
+                break
+            }
+        }
+    }
+    state[0] = st
+    meta[0] = ip
+    meta[1] = op
+    meta[2] = bad
+    meta[3] = if cut { 1 } else { 0 }
+    rc
+}
+
+// ---- encoding ----------------------------------------------------------
+
+@inline
+fn put1(mut out: [u8], mut op: u64, b: u32) {
+    out[op] = b.to_u8()
+    op += 1
+}
+
+@inline
+fn put2(mut out: [u8], mut op: u64, code: u32) {
+    out[op] = (code >> 8).to_u8()
+    out[op + 1] = code.to_u8()
+    op += 2
+}
+
+/// Writes the escape that makes `set` G0, unless it is already.
+fn iso_select(mut st: u64, set: u64, mut out: [u8], mut op: u64) {
+    if st & 0xFF == set { return }
+    st = (st & ~0xFFu64) | set
+    put1(mut out, mut op, 0x1B)
+    match set {
+        ISO_ASCII => put2(mut out, mut op, 0x2842),
+        ISO_JISX0201_K => put2(mut out, mut op, 0x2849),
+        ISO_JISX0208 => put2(mut out, mut op, 0x2442),
+        ISO_GB2312 => put2(mut out, mut op, 0x2441),
+        _ => {
+            put2(mut out, mut op, 0x2428)
+            put1(mut out, mut op, match set {
+                ISO_JISX0212 => 0x44u32,
+                ISO_JIS2000_1 => 0x4Fu32,
+                ISO_JIS2000_2 => 0x50u32,
+                ISO_JIS2004_1 => 0x51u32,
+                _ => 0x43u32,
+            })
+        }
+    }
+}
+
+fn enc_hz(mut st: u64, u: u32, mut out: [u8], mut op: u64) -> bool {
+    if u < 0x80 {
+        if st & 1 != 0 {
+            put2(mut out, mut op, 0x7E7D)
+            st = 0
+        }
+        if u == 0x7E { put1(mut out, mut op, u) }
+        put1(mut out, mut op, u)
+        return true
+    }
+    let code = cjk_get(CJK_GB2312_ENC, u)
+    if code == 0 { return false }
+    if st & 1 == 0 {
+        put2(mut out, mut op, 0x7E7B)
+        st = 1
+    }
+    put2(mut out, mut op, code & 0x7F7F)
+    true
+}
+
+fn enc_iso_kr(mut st: u64, u: u32, mut out: [u8], mut op: u64) -> bool {
+    if u < 0x80 {
+        if st & ISO_SHIFTED != 0 {
+            put1(mut out, mut op, 0x0F)
+            st = st & 0xFF00_FF00 & ~ISO_SHIFTED
+        }
+        put1(mut out, mut op, u)
+        return true
+    }
+    let code = cjk_get(CJK_KSX1001_ENC, u)
+    if code == 0 { return false }
+    if (st >> 8) & 0xFF != ISO_KSX1001 {
+        put2(mut out, mut op, 0x1B24)
+        put2(mut out, mut op, 0x2943)
+    }
+    if st & ISO_SHIFTED == 0 { put1(mut out, mut op, 0x0E) }
+    st = (st & 0xFF00_0000) | (ISO_KSX1001 << 8) | ISO_SHIFTED
+    put2(mut out, mut op, code & 0x7F7F)
+    true
+}
+
+fn enc_iso_jp(cid: i32, mut st: u64, u: u32, mut out: [u8], mut op: u64) -> bool {
+    if u < 0x80 {
+        iso_select(mut st, ISO_ASCII, mut out, mut op)
+        put1(mut out, mut op, u)
+        return true
+    }
+    if cid == CJK_ID_ISO2022_JP_EXT && u >= 0xFF61 && u <= 0xFF9F {
+        iso_select(mut st, ISO_JISX0201_K, mut out, mut op)
+        put1(mut out, mut op, u - 0xFF61 + 0x21)
+        return true
+    }
+    let set = ISO_JISX0208
+    let code = cjk_get(CJK_JIS0208_ENC, u)
+    if code == 0 && cid != CJK_ID_ISO2022_JP {
+        set = ISO_JISX0212
+        code = cjk_get(CJK_JIS0212_ENC, u)
+    }
+    if code == 0 && cid == CJK_ID_ISO2022_JP_2 {
+        set = ISO_GB2312
+        code = cjk_get(CJK_GB2312_ENC, u)
+        if code == 0 {
+            set = ISO_KSX1001
+            code = cjk_get(CJK_KSX1001_ENC, u)
+        }
+        if code == 0 && u >= 0xA0 && u <= 0xFF {
+            if (st >> 16) & 0xFF != ISO_8859_1 {
+                put1(mut out, mut op, 0x1B)
+                put2(mut out, mut op, 0x2E41)
+                st = (st & ~0xFF_0000u64) | (ISO_8859_1 << 16)
+            }
+            put2(mut out, mut op, 0x1B4E)
+            put1(mut out, mut op, u & 0x7F)
+            return true
+        }
+    }
+    if code == 0 { return false }
+    iso_select(mut st, set, mut out, mut op)
+    put2(mut out, mut op, code & 0x7F7F)
+    true
+}
+
+/// Writes one JIS X 0213 code the way codec `cid` packs it.
+fn enc_213_code(cid: i32, mut st: u64, code: u32, plane2: bool, set: u64,
+    mut out: [u8], mut op: u64) -> bool {
+    if cid == CJK_ID_SHIFT_JIS_2004 || cid == CJK_ID_SHIFT_JISX0213 {
+        let pair = jis_to_sjis(code, plane2)
+        if pair == 0 { return false }
+        put2(mut out, mut op, pair)
+        return true
+    }
+    if cid >= CJK_ID_ISO2022_KR {
+        iso_select(mut st, set, mut out, mut op)
+        put2(mut out, mut op, code & 0x7F7F)
+        return true
+    }
+    if plane2 { put1(mut out, mut op, 0x8F) }
+    put2(mut out, mut op, code)
+    true
+}
+
+fn cjk_is_2004(cid: i32) -> bool {
+    cid == CJK_ID_EUC_JIS_2004 || cid == CJK_ID_SHIFT_JIS_2004
+        || cid == CJK_ID_ISO2022_JP_2004
+}
+
+fn enc_213(cid: i32, mut st: u64, u: u32, mut out: [u8], mut op: u64) -> bool {
+    let sjis = cid == CJK_ID_SHIFT_JIS_2004 || cid == CJK_ID_SHIFT_JISX0213
+    let iso = cid >= CJK_ID_ISO2022_KR
+    if u < 0x80 {
+        if sjis && (u == 0x5C || u == 0x7E) { return false }
+        if iso { iso_select(mut st, ISO_ASCII, mut out, mut op) }
+        put1(mut out, mut op, u)
+        return true
+    }
+    if sjis && (u == 0xA5 || u == 0x203E) {
+        put1(mut out, mut op, if u == 0xA5 { 0x5Cu32 } else { 0x7Eu32 })
+        return true
+    }
+    if !iso && u >= 0xFF61 && u <= 0xFF9F {
+        if !sjis { put1(mut out, mut op, 0x8E) }
+        put1(mut out, mut op, u - 0xFF61 + 0xA1)
+        return true
+    }
+    let is_2004 = cjk_is_2004(cid)
+    let code = cjk_get(if is_2004 { CJK_JIS2004_1_ENC } else { CJK_JIS2000_1_ENC },
+        u)
+    if code != 0 {
+        // ISO-2022 names the older set wherever it has the code.
+        let set = if cjk_get(CJK_JIS0208_DEC, code) != 0 { ISO_JISX0208 }
+            else if is_2004 { ISO_JIS2004_1 } else { ISO_JIS2000_1 }
+        return enc_213_code(cid, mut st, code, false, set, mut out, mut op)
+    }
+    code = cjk_get(if is_2004 { CJK_JIS2004_2_ENC } else { CJK_JIS2000_2_ENC }, u)
+    if code == 0 { return false }
+    enc_213_code(cid, mut st, code, true, ISO_JIS2000_2, mut out, mut op)
+}
+
+fn enc_213_pair(cid: i32, mut st: u64, code: u32, mut out: [u8], mut op: u64)
+    -> bool {
+    enc_213_code(cid, mut st, code, false,
+        if cjk_is_2004(cid) { ISO_JIS2004_1 } else { ISO_JIS2000_1 },
+        mut out, mut op)
+}
+
+/// The codecs without a state, for `u` from 0x80.
+fn enc_plain(cid: i32, u: u32, mut out: [u8], mut op: u64) -> bool {
+    if cid >= CJK_ID_CP932 && cid <= CJK_ID_EUC_JP && u >= 0xFF61 && u <= 0xFF9F {
+        if cid == CJK_ID_EUC_JP { put1(mut out, mut op, 0x8E) }
+        put1(mut out, mut op, u - 0xFF61 + 0xA1)
+        return true
+    }
+    if cid == CJK_ID_SHIFT_JIS && (u == 0xA5 || u == 0x203E) {
+        put1(mut out, mut op, if u == 0xA5 { 0x5Cu32 } else { 0x7Eu32 })
+        return true
+    }
+    let code = cjk_get(match cid {
+        CJK_ID_GB2312 => CJK_GB2312_ENC,
+        CJK_ID_GBK => CJK_GBK_ENC,
+        CJK_ID_GB18030 => CJK_GB18030_ENC,
+        CJK_ID_CP932 => CJK_CP932_ENC,
+        CJK_ID_SHIFT_JIS | CJK_ID_EUC_JP => CJK_JIS0208_ENC,
+        CJK_ID_EUC_KR => CJK_KSX1001_ENC,
+        CJK_ID_CP949 => CJK_CP949_ENC,
+        CJK_ID_JOHAB => CJK_JOHAB_ENC,
+        CJK_ID_BIG5 => CJK_BIG5_ENC,
+        CJK_ID_CP950 => CJK_CP950_ENC,
+        _ => CJK_HKSCS_ENC,
+    }, u)
+    if code != 0 {
+        put2(mut out, mut op, if cid == CJK_ID_SHIFT_JIS {
+            jis_to_sjis(code, false)
+        } else { code })
+        return true
+    }
+    if cid == CJK_ID_EUC_JP {
+        code = cjk_get(CJK_JIS0212_ENC, u)
+        if code == 0 { return false }
+        put1(mut out, mut op, 0x8F)
+        put2(mut out, mut op, code)
+        return true
+    }
+    if cid != CJK_ID_GB18030 { return false }
+    let .Some(lin) = gb18030_linear(u) else { return false }
+    put1(mut out, mut op, 0x81 + lin / 12600)
+    put1(mut out, mut op, 0x30 + lin / 1260 % 10)
+    put1(mut out, mut op, 0x81 + lin / 10 % 126)
+    put1(mut out, mut op, 0x30 + lin % 10)
+    true
+}
+
+fn cjk_encode_one(cid: i32, mut st: u64, u: u32, mut out: [u8], mut op: u64)
+    -> bool {
+    if cid == CJK_ID_HZ { return enc_hz(mut st, u, mut out, mut op) }
+    if cid == CJK_ID_ISO2022_KR { return enc_iso_kr(mut st, u, mut out, mut op) }
+    if cid >= CJK_ID_ISO2022_JP { return enc_iso_jp(cid, mut st, u, mut out, mut op) }
+    if u < 0x80 {
+        put1(mut out, mut op, u)
+        return true
+    }
+    enc_plain(cid, u, mut out, mut op)
+}
+
+fn cjk_is_213(cid: i32) -> bool {
+    cid == CJK_ID_EUC_JIS_2004 || cid == CJK_ID_EUC_JISX0213
+        || cid == CJK_ID_SHIFT_JIS_2004 || cid == CJK_ID_SHIFT_JISX0213
+        || cid == CJK_ID_ISO2022_JP_2004 || cid == CJK_ID_ISO2022_JP_3
+}
+
+/// Writes what returns a stream to its first state, and resets `st` to it.
+fn cjk_put_reset(cid: i32, mut st: u64, mut out: [u8], mut op: u64) {
+    if cid == CJK_ID_HZ && st & 1 != 0 {
+        put2(mut out, mut op, 0x7E7D)
+        st = 0
+    } else if cid == CJK_ID_ISO2022_KR && st & ISO_SHIFTED != 0 {
+        put1(mut out, mut op, 0x0F)
+        st = st & ~ISO_SHIFTED
+    } else if cid >= CJK_ID_ISO2022_JP {
+        iso_select(mut st, ISO_ASCII, mut out, mut op)
+    }
+}
+
+/// Encodes `inp` into `out`, which needs room for 16 bytes. `meta` gets the
+/// code points read, the bytes written and 1 after an error. Returns 0, or
+/// -1 if the next code point has no code.
+pub fn cjk_encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: bool,
+    mut out: [u8], mut meta: [u64]) -> i32 {
+    let st = state[0]
+    let n = inp.len()
+    let ip: u64 = 0
+    let op: u64 = 0
+    let ok = true
+    let is_213 = cjk_is_213(cid)
+    let held = (st >> 32).to_u32()
+    if is_213 && held != 0 && (n > 0 || final_f) {
+        st = st & 0xFFFF_FFFF
+        let code = if n > 0 { cjk_pair_code(held, inp[0]) } else { 0 }
+        if code != 0 {
+            ok = enc_213_pair(cid, mut st, code, mut out, mut op)
+            ip = 1
+        } else {
+            ok = enc_213(cid, mut st, held, mut out, mut op)
+        }
+    }
+    while ok && ip < n && op + 12 <= out.len() {
+        let u = inp[ip]
+        if !is_213 {
+            ok = cjk_encode_one(cid, mut st, u, mut out, mut op)
+            if ok { ip += 1 }
+            continue
+        }
+        if cjk_starts_pair(u) {
+            if ip + 1 < n {
+                let code = cjk_pair_code(u, inp[ip + 1])
+                if code != 0 {
+                    ok = enc_213_pair(cid, mut st, code, mut out, mut op)
+                    ip += 2
+                    continue
+                }
+            } else if !final_f {
+                st = (st & 0xFFFF_FFFF) | (u.to_u64() << 32)
+                ip += 1
+                continue
+            }
+        }
+        ok = enc_213(cid, mut st, u, mut out, mut op)
+        if ok { ip += 1 }
+    }
+    if ok && final_f && ip == n && op + 4 <= out.len() {
+        cjk_put_reset(cid, mut st, mut out, mut op)
+    }
+    state[0] = st
+    meta[0] = ip
+    meta[1] = op
+    meta[2] = if ok { 0 } else { 1 }
+    meta[3] = 0
+    if ok { 0 } else { -1 }
+}
+
+/// Writes the reset sequence of `state` to `out` (8 bytes are enough), clears
+/// the state and returns the length.
+pub fn cjk_reset_step(cid: i32, mut state: [u64], mut out: [u8]) -> i32 {
+    let st = state[0]
+    let op: u64 = 0
+    cjk_put_reset(cid, mut st, mut out, mut op)
+    state[0] = 0
+    op.to_i32()
+}

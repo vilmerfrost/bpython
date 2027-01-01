@@ -5,20 +5,11 @@
 /// `euc_jis_2004`, `euc_jisx0213`, `cp949`, `euc_kr`, `johab`, `big5`,
 /// `cp950`, `big5hkscs`, `iso2022_kr`, `iso2022_jp`, `iso2022_jp_1`,
 /// `iso2022_jp_2`, `iso2022_jp_2004`, `iso2022_jp_3`, `iso2022_jp_ext`) via
-/// the strict-C11 engine in `src/ffi/cjk_codecs_shim.c`.
+/// the state machines in `cjk_engine.blood` and the tables in
+/// `cjk_pack.blood`, which `tools/gen_cjk.py` writes. No C is involved.
 namespace bpython
 
-// ---- FFI bridge --------------------------------------------------------
-
-shareable extern service CjkRaw {
-    fn lookup(reg: i32, name: [u8]) -> i32 = "bp_cjk_lookup"
-    fn decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: i32,
-        mut out: [u32], mut meta4: [u64]) -> i32 = "bp_cjk_decode_step"
-    fn encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: i32,
-        mut out: [u8], mut meta4: [u64]) -> i32 = "bp_cjk_encode_step"
-    fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32
-        = "bp_cjk_reset_encode"
-}
+// ---- codec host --------------------------------------------------------
 
 pub shareable service CjkHost default CjkHost.Live {
     fn lookup(reg: i32, name: [u8]) -> i32
@@ -29,20 +20,20 @@ pub shareable service CjkHost default CjkHost.Live {
     fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32
 }
 
-pub layer CjkHost.Live: CjkHost needs { CjkRaw } {
+pub layer CjkHost.Live: CjkHost {
     fn lookup(reg: i32, name: [u8]) -> i32 {
-        CjkRaw.lookup(reg, name)
+        cjk_lookup_id(reg, name)
     }
     fn decode_step(cid: i32, mut state: [u64], inp: [u8], final_f: i32,
         mut out: [u32], mut meta4: [u64]) -> i32 {
-        CjkRaw.decode_step(cid, mut state, inp, final_f, mut out, mut meta4)
+        cjk_decode_step(cid, mut state, inp, final_f != 0, mut out, mut meta4)
     }
     fn encode_step(cid: i32, mut state: [u64], inp: [u32], final_f: i32,
         mut out: [u8], mut meta4: [u64]) -> i32 {
-        CjkRaw.encode_step(cid, mut state, inp, final_f, mut out, mut meta4)
+        cjk_encode_step(cid, mut state, inp, final_f != 0, mut out, mut meta4)
     }
     fn reset_encode(cid: i32, mut state: [u64], mut out: [u8]) -> i32 {
-        CjkRaw.reset_encode(cid, mut state, mut out)
+        cjk_reset_step(cid, mut state, mut out)
     }
 }
 

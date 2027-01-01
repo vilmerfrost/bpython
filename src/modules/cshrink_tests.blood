@@ -1,0 +1,307 @@
+/// Tests for what moved from C to Blood: the CJK codecs, the tables of
+/// constants and the packing of socket addresses in `posix_host.blood`.
+namespace bpython
+
+// ---- CJK codecs --------------------------------------------------------
+
+/// Text, with a 0 after three code points, and its bytes, both from CPython
+/// 3.12. Each codec has one, so the index is the codec number.
+const TCJK_VECTORS: [([u32; 4], str); 24] = [
+    ([0x4E2D, 0x6587, 0x48, 0x69], "d6d0cec44869"),
+    ([0x4E2D, 0x6587, 0x41, 0], "d6d0cec441"),
+    ([0x4E2D, 0x20AC, 0x1F600, 0x41], "d6d0a2e39439fc3641"),
+    ([0x4E2D, 0x41, 0x6587, 0], "7e7b56507e7d417e7b4e447e7d"),
+    ([0x6F22, 0x2460, 0xFF71, 0x304B], "8abf8740b182a9"),
+    ([0x6F22, 0xFF71, 0x304B, 0], "8abfb182a9"),
+    ([0x304B, 0x309A, 0x6F22, 0xFF71], "82f58abfb1"),
+    ([0x304B, 0x309A, 0x6F22, 0xFF71], "82f58abfb1"),
+    ([0x6F22, 0xFF71, 0x4E02, 0], "b4c18eb18fb0a1"),
+    ([0x304B, 0x309A, 0x6F22, 0], "a4f7b4c1"),
+    ([0x304B, 0x309A, 0x6F22, 0], "a4f7b4c1"),
+    ([0xD55C, 0xB894, 0x41, 0], "c7d18f4f41"),
+    ([0xD55C, 0xAE00, 0x41, 0], "c7d1b1db41"),
+    ([0xD55C, 0xAE00, 0x41, 0], "d0658b6941"),
+    ([0x4E2D, 0x6587, 0x41, 0], "a4a4a4e541"),
+    ([0x4E2D, 0x20AC, 0x41, 0], "a4a4a3e141"),
+    ([0x4E2D, 0x43F0, 0x41, 0], "a4a4874041"),
+    ([0xD55C, 0x41, 0xAE00, 0], "1b2429430e47510f410e315b0f"),
+    ([0x6F22, 0x41, 0x304B, 0], "1b244234411b2842411b2442242b1b2842"),
+    ([0x6F22, 0x4E02, 0x41, 0], "1b244234411b24284430211b284241"),
+    ([0x6F22, 0xE9, 0xD55C, 0], "1b244234411b2428442b311b24284347511b2842"),
+    ([0x304B, 0x309A, 0x6F22, 0x41], "1b24285124771b244234411b284241"),
+    ([0x304B, 0x309A, 0x6F22, 0x41], "1b24284f24771b244234411b284241"),
+    ([0x6F22, 0xFF71, 0x4E02, 0x41], "1b244234411b2849311b24284430211b284241"),
+]
+
+/// Encodes `text`, the first `cut` code points in a call of their own.
+/// `.None` when one of them has no code.
+fn tcjk_enc(cid: i32, text: [u32], cut: u64) -> Option<Vec<u8>> {
+    let st: [u64; 1] = [0]
+    let out = Vec.zeroed_u8(text.len() * 16 + 32)
+    let n: u64 = 0
+    for (from, to, last) in [(0u64, cut, false), (cut, text.len(), true)] {
+        let meta: [u64; 4] = [0; 4]
+        if cjk_encode_step(cid, mut st, text[from..to], last, mut out[n..], mut meta) != 0 {
+            return .None
+        }
+        assert meta[0] == to - from
+        n += meta[1]
+    }
+    out.truncate(n)
+    .Some(out)
+}
+
+/// Decodes `b`, the first `cut` bytes in a call of their own. `.None` when
+/// they are wrong.
+fn tcjk_dec(cid: i32, b: [u8], cut: u64) -> Option<Vec<u32>> {
+    let st: [u64; 1] = [0]
+    let out: Vec<u32> = Vec.filled(b.len() * 2 + 8, 0u32)
+    let meta: [u64; 4] = [0; 4]
+    if cjk_decode_step(cid, mut st, b[0..cut], false, mut out, mut meta) < 0 {
+        return .None
+    }
+    let (read, n) = (meta[0], meta[1])
+    assert read <= cut
+    if cjk_decode_step(cid, mut st, b[read..], true, mut out[n..], mut meta) != 0 {
+        return .None
+    }
+    assert read + meta[0] == b.len()
+    out.truncate(n + meta[1])
+    .Some(out)
+}
+
+fn tcjk_gives<T: std.Eq>(got: Option<Vec<T>>, want: [T]) -> bool {
+    let .Some(g) = got else { return false }
+    g.view_of() == want
+}
+
+test "cjk codecs agree with CPython on text in every codec" {
+    let wrong: Vec<u64> = []
+    for i in 0..24u64 {
+        let (padded, hex) = TCJK_VECTORS[i]
+        let text = padded[0..if padded[3] == 0 { 3u64 } else { 4u64 }]
+        let h = std.bytes.of_str(hex)
+        let want = [(ba_hex_nibble(h[k * 2]) * 16 + ba_hex_nibble(h[k * 2 + 1])).to_u8()
+            for k in 0..h.len() / 2]
+        let cid = i.to_i32()
+        if !tcjk_gives(tcjk_enc(cid, text, 0), want.view_of())
+            || !tcjk_gives(tcjk_dec(cid, want.view_of(), 0), text) {
+            wrong.push(i)
+        }
+    }
+    assert wrong == []
+}
+
+/// A code point from the blocks that the codecs cover, as plain random
+/// numbers have a code too seldom.
+fn tcjk_char(x: u64) -> u32 {
+    let v = (x / 8).to_u32()
+    match x % 8 {
+        0 => v % 0x80,
+        1 => 0xA0 + v % 0x500,
+        2 => 0x2000 + v % 0x1400,
+        3 => 0xAC00 + v % 0x2BA4,
+        4 => 0xF900 + v % 0x700,
+        5 => 0x2_0000 + v % 0xA6E0,
+        _ => 0x4E00 + v % 0x5200,
+    }
+}
+
+/// Keeps what has a code, and checks the laws on it:
+///
+/// - Bytes from the encoder decode, and give the same bytes again.
+/// - Input in two parts gives the same as in one.
+fn tcjk_round_trip(cid: i32, xs: Vec<u64>) -> bool {
+    let text: Vec<u32> = []
+    for x in xs {
+        let u = tcjk_char(x)
+        // `~` and the escape byte start a sequence of their own.
+        if u == 0x7E || u == 0x1B || u == 0x0E || u == 0x0F || (cid == CJK_ID_HZ && u == 10) {
+            continue
+        }
+        if tcjk_enc(cid, [u], 0) is .Some(_) { text.push(u) }
+    }
+    let cut = if xs.len() == 0 { 0 } else { xs[0] % (text.len() + 1) }
+    let .Some(whole) = tcjk_enc(cid, text.view_of(), 0) else { return false }
+    let .Some(back) = tcjk_dec(cid, whole.view_of(), 0) else { return false }
+    let at = if xs.len() == 0 { 0 } else { xs[0] % (whole.len() + 1) }
+    back.len() == text.len()
+        && tcjk_gives(tcjk_enc(cid, text.view_of(), cut), whole.view_of())
+        && tcjk_gives(tcjk_dec(cid, whole.view_of(), at), back.view_of())
+        && tcjk_gives(tcjk_enc(cid, back.view_of(), 0), whole.view_of())
+}
+
+test "cjk round trip: random text in every codec, whole and in two parts" {
+    for cid in 0..24i32 {
+        assert_prop(prop_check("round trip in ${CJK_NAMES[cid.to_u64()]}", 31, 60,
+            { mut r => prop_list(mut r, 40, 0x10_0000) }, prop_shrink_list,
+            { xs => tcjk_round_trip(cid, xs) }))
+    }
+}
+
+/// Reads all of `xs` as bytes, going on after each error as a handler does.
+fn tcjk_reads_all(cid: i32, xs: Vec<u64>) -> bool {
+    // Half of the values are bytes that start or end a sequence.
+    let special: [u8; 16] = [0x1B, 0x24, 0x28, 0x42, 0x4A, 0x7E, 0x7B, 0x7D, 0x0E, 0x0F,
+        0x8E, 0x8F, 0x81, 0x30, 0xA1, 0xFE]
+    let b = [if x >= 256 { special[x % 16] } else { x.to_u8() } for x in xs]
+    let st: [u64; 1] = [0]
+    let out: [u32; 16] = [0; 16]
+    let at: u64 = 0
+    while at < b.len() {
+        let meta: [u64; 4] = [0; 4]
+        let rc = cjk_decode_step(cid, mut st, b[at..], true, mut out, mut meta)
+        let (read, bad) = (meta[0], meta[2])
+        if rc == 1 || (rc == 0 && bad != 0) || (rc < 0 && bad == 0) { return false }
+        if read + bad == 0 || at + read + bad > b.len() { return false }
+        for i in 0..meta[1] { if out[i] == 0 && b[at..].len() == 0 { return false } }
+        at += read + bad
+    }
+    true
+}
+
+test "cjk decoders read any bytes to the end" {
+    for cid in 0..24i32 {
+        assert_prop(prop_check("any bytes in ${CJK_NAMES[cid.to_u64()]}", 37, 150,
+            { mut r => prop_list(mut r, 24, 512) }, prop_shrink_list,
+            { xs => tcjk_reads_all(cid, xs) }))
+    }
+}
+
+test "cjk names belong to one region each" {
+    for i in 0..24u64 {
+        let name = CJK_NAMES[i]
+        for reg in 0..6i32 {
+            let want = if reg == CJK_REGIONS[i] { i.to_i32() } else { -1 }
+            assert cjk_lookup_id(reg, std.bytes.of_str(name)) == want
+        }
+    }
+    assert cjk_lookup_id(0, std.bytes.of_str("gb231")) == -1
+}
+
+// ---- posix -------------------------------------------------------------
+
+test "posix constant tables have names once and the sizes that callers use" {
+    for (tab, total) in [
+        (TERMIOS_MACOS[..], 133u64), (TERMIOS_LINUX[..], 159), (POSIX_MACOS[..], 64),
+        (POSIX_LINUX[..], 132), (SYSCONF_MACOS[..], 25), (SYSCONF_LINUX[..], 26),
+    ] {
+        assert tab.len() == total
+        for i in 0..tab.len() {
+            assert tab[i].0.len() > 0
+            for j in 0..i { assert tab[i].0 != tab[j].0 }
+        }
+    }
+    let name: [u8; 64] = [0; 64]
+    for n in [-1i32, posix_const_total()] { assert posix_const(n, mut name) is .None }
+    assert posix_const_arm64("O_DIRECTORY", 0x1_0000) == 0x4000
+    assert posix_const_arm64("O_EXCL", 0x80) == 0x80
+}
+
+/// The address that a path of `n` letters packs to, without the family.
+fn tposix_unix(n: u64, full_ok: bool) -> Option<u32> {
+    let sa: [u8; 128] = [0; 128]
+    let path: Vec<u8> = Vec.filled(n, 'x')
+    let len = try { sa_unix(path.view_of(), full_ok, mut sa)? } catch {
+        std.os.Errno { code } => { assert code == std.os.EINVAL; return .None }
+    }
+    for i in 0..n { assert sa[2 + i] == 'x' }
+    assert sa[2 + n] == 0
+    .Some(len)
+}
+
+test "unix socket addresses fit sun_path and count the NUL" {
+    let room = HOST_SUN_PATH
+    assert tposix_unix(0, true) == .Some(3)
+    assert tposix_unix(room - 1, false) == .Some((2 + room).to_u32())
+    // A path that fills the field has no NUL.
+    assert tposix_unix(room, false) is .None
+    assert tposix_unix(room, true) == .Some((2 + room).to_u32())
+    assert tposix_unix(room + 1, true) is .None
+    let sa: [u8; 128] = [0; 128]
+    // An abstract name has its length only.
+    assert sa_unix([0, 'a', 'b'], false, mut sa)? == 5
+    assert sa[if std.os.linux() { 0u64 } else { 1u64 }] == 1
+}
+
+test "posix device numbers split and join" {
+    provide { Sys } {
+        for (maj, min) in [(0i64, 0i64), (1, 3), (8, 17), (136, 255), (255, 65535)] {
+            let dev = PosixExtHost.makedev(maj, min)
+            assert PosixExtHost.major(dev) == maj
+            assert PosixExtHost.minor(dev) == min
+        }
+    }
+}
+
+test "posix host: pipe, stat and poll results of the running system" {
+    provide { Sys } {
+        let fds: [i32; 2] = [0, 0]
+        let _ = PosixExtHost.pipe2(0, mut fds)?
+        let st: [i64; 13] = [0; 13]
+        let _ = PosixExtHost.fstat(fds[0], mut st)?
+        let _ = PosixExtHost.stat_at(-100, "/", 1, mut st)?
+        let failed = try { PosixExtHost.stat_at(-100, "/no/such/file", 1, mut st)?; 0 }
+            catch { std.os.Errno { code } => code }
+        assert failed == std.os.ENOENT
+        PosixExtHost.closerange(fds[0], fds[0] + 1)
+        PosixExtHost.closerange(fds[1], fds[1] + 1)
+        assert PosixExtHost.cmsg_space(1) >= PosixExtHost.cmsg_len(1)
+        assert PosixExtHost.cmsg_space(4) == (if std.os.linux() { 24 } else { 16 })
+    }
+}
+
+// ---- dbm ---------------------------------------------------------------
+
+test "ndbm keeps what a dict keeps, in any order of changes" {
+    provide { Sys } {
+        // Linux without libgdbm_compat has no `_dbm`.
+        let ok = perf_eval_int("import posix
+ok = 1
+def raises(f, want):
+    try:
+        f()
+    except _dbm.error as e:
+        return str(e) == want
+    return False
+try:
+    import _dbm
+except ImportError:
+    _dbm = None
+if _dbm:
+    d = '/tmp/bpython_ndbm_%d' % posix.getpid()
+    posix.mkdir(d)
+    want, x = {}, 5
+    db = _dbm.open(d + '/t', 'n')
+    for i in range(400):
+        x = x * 1103515245 + 12345 & 0x7FFFFFFF
+        k, v = b'k%d' % (x // 256 % 60), bytes([i % 256]) * (x // 65536 % 300)
+        if i % 3:
+            want[k] = db[k] = v
+        elif (k in want) != (k in db) or want.pop(k, None) != db.get(k):
+            ok = 0
+        elif k in db:
+            del db[k]
+    if sorted(db.keys()) != sorted(want) or len(db) != len(want) or not db:
+        ok = 0
+    if [db[k] for k in sorted(want)] != [want[k] for k in sorted(want)]:
+        ok = 0
+    if db.setdefault(b'new', b'v') != b'v' or db.setdefault(b'new', b'w') != b'v':
+        ok = 0
+    db.close()
+    db.close()
+    for f in (lambda: db[b'new'], db.keys, lambda: len(db), lambda: b'x' in db, db.__enter__):
+        if not raises(f, 'DBM object has already been closed'):
+            ok = 0
+    with _dbm.open(d + '/t', 'r') as ro:
+        if ro[b'new'] != b'v' or ro.get(b'zz', 7) != 7:
+            ok = 0
+        if not raises(lambda: ro.setdefault(b'a', b'b'), 'cannot add item to database'):
+            ok = 0
+    for f in posix.listdir(d):
+        posix.remove(d + '/' + f)
+    posix.rmdir(d)
+", "ok")?
+        assert ok == 1
+    }
+}
