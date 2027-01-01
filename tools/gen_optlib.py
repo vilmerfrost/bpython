@@ -60,6 +60,7 @@ LIBS = {
         sqlite3_bind_parameter_name sqlite3_bind_text64 sqlite3_blob_bytes
         sqlite3_blob_close sqlite3_blob_open sqlite3_blob_read
         sqlite3_blob_write sqlite3_busy_timeout sqlite3_changes64
+        sqlite3_clear_bindings
         sqlite3_close_v2 sqlite3_column_blob sqlite3_column_bytes
         sqlite3_column_count sqlite3_column_decltype sqlite3_column_double
         sqlite3_column_int64 sqlite3_column_name sqlite3_column_type

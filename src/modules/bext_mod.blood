@@ -516,6 +516,7 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
         } else {
             bytes_like_vec(w, mut t, av)?
         }
+        world_share_ahead(w, mut t, std.u64.MAX)
         let rc = BextHost.call_bytes(hid, fn_bytes.view_of(),
             in_vec.view_of(), mut small, mut big_id, mut err_buf,
             mut err_len, mut is_trap)
@@ -543,6 +544,7 @@ pub fn bext_func_call(w: World, mut t: Thread, f: Val, args: Args) -> Val
     }
     jbuf.push_byte(']')
 
+    world_share_ahead(w, mut t, std.u64.MAX)
     let rc = BextHost.call_json(hid, fn_bytes.view_of(), jbuf.view_of(),
         mut small, mut big_id, mut err_buf, mut err_len, mut is_trap)
     if rc < 0 {

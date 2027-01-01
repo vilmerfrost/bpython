@@ -1959,6 +1959,7 @@ pub fn termios_tcdrain(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     no_kwargs(w, mut t, args, "tcdrain")?
     check_args(w, mut t, args, "tcdrain", 1, 1)?
     let fd = termios_as_fd(w, mut t, arg(w, args, 0))?
+    world_share_ahead(w, mut t, std.u64.MAX)
     let _ = try { PosixExtHost.tcdrain(fd)? } catch {
         std.os.Errno { code } => fail termios_raise(w, mut t, code.to_i64()),
     }

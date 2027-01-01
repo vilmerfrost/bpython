@@ -80,9 +80,9 @@ pub fn is_immortal(w: World, a: u64) -> bool {
 
 // ---- reference counting ------------------------------------------------
 
-/// Takes a reference. Non-atomic in single-threaded mode (`!world_shared(w)`);
-/// atomic `fetch_add` on `OB_REF` once multiple threads exist so cross-thread
-/// ownership transfer never wraps or leaks.
+/// Takes a reference. Non-atomic in an unshared world (`!world_shared(w)`);
+/// atomic `fetch_add` on `OB_REF` while several threads may be attached, so
+/// cross-thread ownership transfer never wraps or leaks.
 @inline
 pub fn incref(w: World, t: Thread, v: Val) {
     if !v.is_ptr() { return }

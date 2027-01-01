@@ -276,10 +276,12 @@ pub fn list_clear(w: World, mut t: Thread, l: u64) needs { Sys } {
             let v = Val { bits: b }
             if !v.is_ptr() { continue }
             let r = m[b + OB_REF].load(.Relaxed)
-            if r > 1 && r < IMMORTAL_REF {
+            // A `__del__` in this loop can let another thread attach, so
+            // each plain store asks again.
+            if r > 1 && r < IMMORTAL_REF && !world_shared(w) {
                 m[b + OB_REF].store(r - 1, .Relaxed)
-            } else if r == 1 {
-                if m[b + OB_TYPE].load(.Relaxed) == T_STR {
+            } else if r > 0 && r < IMMORTAL_REF {
+                if r == 1 && m[b + OB_TYPE].load(.Relaxed) == T_STR {
                     free_words(w, mut t, b)
                 } else {
                     decref(w, mut t, v)

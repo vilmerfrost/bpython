@@ -876,3 +876,37 @@ what was measured, and what it showed. Host for all entries: Linux x86-64,
   (`197 → 313`, **311 / 313** 100% OK, **+3,964** passing cases) with
   zero performance regression (**1.01×** compute geomean, **1.48×**
   `mt_4threads`, **1.31×** `startup_py`).
+
+## Thread mode that follows attached threads, and a SQLite statement cache (2027-01-01)
+
+- **Hypothesis:** an idle thread costs speed only because the world stays
+  shared once a worker exists. Following the attached threads instead
+  removes the cost. Keeping prepared SQLite statements removes most of the
+  gap to CPython on short statements.
+- **Thread mode:** `DESIGN.md` has the rules. A model test explores every
+  interleaving of three threads, and a planted bug proves that it can fail.
+- **Exit hang:** releasing a world joined the `bp-signal` thread without
+  waking it. Linux waits there without a limit, macOS for 5 ms at a time.
+  The full test run hung on Linux in about half of the runs. After the fix,
+  10 of 10 full runs pass on Linux `x86_64`.
+- **Slowdown by one idle thread (`tools/moonshot_bench.py`, macOS `arm64`,
+  busy host):**
+
+  | Row | Before | After |
+  |---|---:|---:|
+  | `int_loop` | 80.48x | 0.96x |
+  | `method_calls` | 2.66x | 0.94x |
+  | `float_math` | 2.01x | 0.96x |
+  | `fib26` | 1.64x | 0.93x |
+  | `fstrings` | 1.44x | 1.02x |
+
+- **SQLite (same host, best of 40, four alternating rounds):** 20,000
+  `execute` calls went from 18.5–19.8 ms to 10.1–11.1 ms (CPython 8.7–9.2).
+  5,000 point selects went from 7.1–7.4 ms to 3.2–3.5 ms (CPython 2.8).
+- **Four busy threads:** wall time is unchanged. Threads that share one
+  class or function still scale badly, as they did before this change. A
+  contended reference count is the likely cause, but it is not measured.
+- **Still open:** `threading._shutdown` can raise `AssertionError` when a
+  thread joins the main thread. CPython's code relies on the GIL there.
+  A thread's last output was lost in 81 of 2,400 runs, and in 85 before
+  this change.

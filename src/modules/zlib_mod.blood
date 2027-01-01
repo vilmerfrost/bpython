@@ -293,6 +293,7 @@ pub fn zlib_compress_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "Error -2 while compressing data: inconsistent stream state")
     }
     defer ZlibHost.free_ctx(h)
+    world_share_ahead(w, mut t, data.len())
     let rc1 = ZlibHost.comp_compress(h, data.view_of())
     if rc1 != BP_ZLIB_OK { fail zlib_raise_ctx(w, mut t, h, rc1) }
     let p1 = zlib_take_output(w, mut t, h)?
@@ -338,6 +339,7 @@ pub fn zlib_decompress_f(w: World, mut t: Thread, slf: Val, args: Args) -> Val
             "Error -2 while decompressing data: inconsistent stream state")
     }
     defer ZlibHost.free_ctx(h)
+    world_share_ahead(w, mut t, data.len())
     let rc = ZlibHost.decomp_decompress(h, data.view_of(), 0)
     if rc != BP_ZLIB_OK { fail zlib_raise_ctx(w, mut t, h, rc) }
     if ZlibHost.eof(h) == 0 {
@@ -409,6 +411,7 @@ pub fn zlib_comp_compress_m(w: World, mut t: Thread, slf: Val, data_v: Val)
         fail zlib_err(w, mut t,
             "Error -2 while compressing data: inconsistent stream state")
     }
+    world_share_ahead(w, mut t, data.len())
     let rc = ZlibHost.comp_compress(h, data.view_of())
     if rc != BP_ZLIB_OK { fail zlib_raise_ctx(w, mut t, h, rc) }
     zlib_take_output(w, mut t, h)?
@@ -537,6 +540,7 @@ pub fn zlib_decomp_decompress_m(w: World, mut t: Thread, slf: Val, args: Args)
         fail zlib_err(w, mut t,
             "Error -2 while decompressing data: inconsistent stream state")
     }
+    world_share_ahead(w, mut t, data.len())
     let rc = ZlibHost.decomp_decompress(h, data.view_of(), max_len)
     if rc != BP_ZLIB_OK { fail zlib_raise_ctx(w, mut t, h, rc) }
     zlib_take_output(w, mut t, h)?
@@ -557,6 +561,7 @@ pub fn zlib_zdecomp_decompress_m(w: World, mut t: Thread, slf: Val,
     if h == 0 {
         fail value_error(w, mut t, "Decompressor has not been initialized")
     }
+    world_share_ahead(w, mut t, data.len())
     let rc = ZlibHost.decomp_decompress(h, data.view_of(), max_len)
     if rc != BP_ZLIB_OK { fail zlib_raise_ctx(w, mut t, h, rc) }
     zlib_take_output(w, mut t, h)?

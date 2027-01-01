@@ -1,0 +1,312 @@
+/// Tests for the prepared-statement cache of `_sqlite3`. A reused statement
+/// must be impossible to tell from a fresh one.
+namespace bpython
+
+fn tsql_exec(h: u64, sql: str) -> i32 needs { Sys } {
+    SqlHost.exec_simple(h, std.bytes.of_str(sql).view_of())
+}
+
+/// Prepares `sql` and returns its handle, or 0.
+fn tsql_prepare(h: u64, sql: str) -> u64 needs { Sys } {
+    let rc: [i32; 1] = [0i32]
+    let tail: [i64; 1] = [0i64]
+    let _ = SqlHost.prepare_start(h, std.bytes.of_str(sql).view_of())
+    SqlHost.prepare_finish(h, mut rc, mut tail)
+}
+
+fn tsql_step(h: u64, st: u64) -> i32 needs { Sys } {
+    let _ = SqlHost.step_start(st)
+    SqlHost.step_result(h)
+}
+
+fn tsql_open() -> u64 needs { Sys } {
+    let rc: [i32; 1] = [0i32]
+    let h = SqlHost.open(std.bytes.of_str(":memory:").view_of(), 0i32, 0i32, mut rc)
+    if h != 0 { let _ = tsql_exec(h, "create table t(a); insert into t values(1)") }
+    h
+}
+
+test "sqlite3 statement cache: one user, least recently used goes first, no bindings left" {
+    provide { Sys } {
+        let h = tsql_open()
+        assert h != 0
+        // A connection starts without a cache.
+        SqlHost.stmt_finalize(tsql_prepare(h, "select 1"))
+        assert SqlHost.cache_count(h) == 0
+
+        SqlHost.cache_limit(h, 3i32)
+        let a = tsql_prepare(h, "select ?")
+        assert SqlHost.bind_i64(a, 1i32, 7) == SQL_OK
+        assert tsql_step(h, a) == SQL_ROW
+        SqlHost.stmt_finalize(a)
+        assert SqlHost.cache_count(h) == 1
+        // Taking it empties the cache, so a second user gets its own.
+        let b = tsql_prepare(h, "select ?")
+        assert SqlHost.cache_count(h) == 0
+        let c = tsql_prepare(h, "select ?")
+        assert b != c
+        // The old binding is gone.
+        assert tsql_step(h, b) == SQL_ROW
+        assert SqlHost.col_type(b, 0i32) == SQL_TYPE_NULL
+        SqlHost.stmt_finalize(b)
+        SqlHost.stmt_finalize(c)
+        assert SqlHost.cache_count(h) == 2
+
+        // A longer or shorter text is another statement.
+        SqlHost.cache_limit(h, 3i32)
+        for sql in ["select 1", "select 2", "select 3", "select 1", "select 4"] {
+            SqlHost.stmt_finalize(tsql_prepare(h, sql))
+        }
+        assert SqlHost.cache_count(h) == 3
+        // "select 2" was the oldest: asking for it takes nothing out.
+        let gone = tsql_prepare(h, "select 2")
+        assert SqlHost.cache_count(h) == 3
+        let kept = tsql_prepare(h, "select 1")
+        assert SqlHost.cache_count(h) == 2
+        SqlHost.cache_limit(h, 0i32)
+        SqlHost.stmt_finalize(gone)
+        SqlHost.stmt_finalize(kept)
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.free_conn(h)
+    }
+}
+
+test "sqlite3 statement cache: what is never kept" {
+    provide { Sys } {
+        let h = tsql_open()
+        SqlHost.cache_limit(h, 16i32)
+        for sql in ["pragma foreign_keys=1", "begin", "commit", "create table u(a)",
+                    "explain select 1", "selector"] {
+            SqlHost.stmt_finalize(tsql_prepare(h, sql))
+        }
+        assert SqlHost.cache_count(h) == 0
+        // A failed step is not worth keeping.
+        assert tsql_exec(h, "create unique index i on t(a)") == SQL_OK
+        let bad = tsql_prepare(h, "insert into t values(1)")
+        let _ = tsql_step(h, bad)
+        SqlHost.stmt_finalize(bad)
+        assert SqlHost.cache_count(h) == 0
+        // A statement prepared before a limit changed does not come back.
+        let old = tsql_prepare(h, "select a from t")
+        let _ = SqlHost.limit(h, 0i32, 1_000_000i32)
+        SqlHost.stmt_finalize(old)
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.stmt_finalize(tsql_prepare(h, "  SeLeCt a from t"))
+        assert SqlHost.cache_count(h) == 1
+        // Any callback empties the cache and turns it off.
+        let _ = SqlHost.set_authorizer(h, 1i32)
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.free_conn(h)
+    }
+}
+
+test "sqlite3 statement cache: close with idle and live statements" {
+    provide { Sys } {
+        let h = tsql_open()
+        SqlHost.cache_limit(h, 16i32)
+        let live = tsql_prepare(h, "select a from t")
+        assert tsql_step(h, live) == SQL_ROW
+        for i in 0..20 { SqlHost.stmt_finalize(tsql_prepare(h, "select $i")) }
+        assert SqlHost.cache_count(h) == 16
+        SqlHost.close(h)
+        assert SqlHost.cache_count(h) == 0
+        // The connection is gone, so this one is finalized, not kept.
+        SqlHost.stmt_finalize(live)
+        assert SqlHost.cache_count(h) == 0
+        SqlHost.free_conn(h)
+    }
+}
+
+test "sqlite3 statement cache: schema changes, shared SQL, callbacks and close" {
+    provide { Sys } {
+        let src = r#"
+import _sqlite3, posix
+def names(cur):
+    return [d[0] for d in cur.description]
+
+c = _sqlite3.connect(":memory:")
+c.execute("create table t(a)")
+c.execute("insert into t values(1)")
+q = "select * from t"
+for _ in range(3):
+    assert c.execute(q).fetchall() == [(1,)]
+c.execute("alter table t add column b default 5")
+cur = c.execute(q)
+assert names(cur) == ["a", "b"] and cur.fetchall() == [(1, 5)]
+c.execute("alter table t rename column b to z")
+cur = c.execute(q)
+assert names(cur) == ["a", "z"], names(cur)
+cur.fetchall()
+c.execute("drop table t")
+cur = c.cursor()
+try:
+    cur.execute(q)
+    assert False
+except _sqlite3.OperationalError as e:
+    assert str(e) == "no such table: t" and cur.description is None
+c.execute("create table t(a, b, c)")
+cur = c.execute(q)
+assert names(cur) == ["a", "b", "c"] and cur.fetchall() == []
+
+# Several cursors on one text, at different rows.
+c.executemany("insert into t values(?, 0, 0)", [(i,) for i in range(5)])
+q = "select a from t where a >= ? order by a"
+curs = [c.execute(q, (i,)) for i in range(3)]
+assert [x.fetchone()[0] for x in curs] == [0, 1, 2]
+assert curs[0].execute(q, (4,)).fetchall() == [(4,)]
+assert [x.fetchone()[0] for x in curs[1:]] == [2, 3]
+del curs[1]
+assert curs[1].fetchall() == [(4,)]
+try:
+    c.execute(q)
+    assert False
+except _sqlite3.ProgrammingError as e:
+    assert "uses 1, and there are 0" in str(e)
+
+# A function that replaces a builtin takes effect at once, and its removal.
+q = "select upper('a')"
+assert c.execute(q).fetchone() == ("A",)
+c.create_function("upper", 1, lambda s: "mine")
+assert c.execute(q).fetchone() == ("mine",)
+
+# cached_statements may be anything CPython takes.
+for n in (-1, 0, 1, 128, 10**6):
+    d = _sqlite3.connect(":memory:", cached_statements=n)
+    assert [d.execute("select 3").fetchone()[0] for _ in range(4)] == [3] * 4
+    d.close()
+
+# CPython begins the transaction before the step finds the table missing.
+d = _sqlite3.connect(":memory:")
+d.execute("create table t(a)")
+q = "update t set a = 1"
+d.execute(q)
+d.commit()
+d.execute("drop table t")
+try:
+    d.execute(q)
+    assert False
+except _sqlite3.OperationalError as e:
+    assert str(e) == "no such table: t" and d.in_transaction
+
+# Closing finalizes idle statements. Only then is no other connection left,
+# which leaving WAL mode needs.
+path = f"/tmp/bp-stmt-cache-{posix.getpid()}.db"
+try:
+    d = _sqlite3.connect(path)
+    assert d.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+    d.execute("create table t(a)")
+    for i in range(30):
+        d.execute("insert into t values(?)", (i,))
+        d.execute("select max(a) from t").fetchone()
+    d.commit()
+    e = _sqlite3.connect(path, timeout=0)
+    try:
+        e.execute("pragma journal_mode=delete")
+        assert False
+    except _sqlite3.OperationalError as err:
+        assert "locked" in str(err)
+    d.close()
+    assert e.execute("pragma journal_mode=delete").fetchone() == ("delete",)
+    e.close()
+    try:
+        d.execute("select 1")
+        assert False
+    except _sqlite3.ProgrammingError:
+        pass
+finally:
+    for end in ("", "-wal", "-shm"):
+        try:
+            posix.unlink(path + end)
+        except FileNotFoundError:
+            pass
+ok = 1
+"#
+        assert perf_eval_int(src, "ok")? == 1
+    }
+}
+
+/// Runs the picks as SQL on a connection that caches and on one that does
+/// not. Every answer has to match. A cached statement finds its table gone in
+/// the first step, as in CPython, so nothing here may fail before that step:
+/// no implicit transactions, and wrong bindings only without a table.
+fn tsql_same(picks: Vec<u64>) -> bool needs { Sys } {
+    let list: str = ""
+    for p in picks { list.push("$p,") }
+    let src = r#"
+import _sqlite3
+def conn(n):
+    c = _sqlite3.connect(":memory:", cached_statements=n, isolation_level=None)
+    c.execute("create table t(a integer unique, b text)")
+    return c, [c.cursor() for _ in range(3)], [0]
+
+def op(s, kind, v, k):
+    c, curs, cols = s
+    cur = curs[k]
+    if kind == 0: return cur.execute("insert into t(a, b) values(?, ?)", (v, "r%d" % v))
+    if kind == 1: return cur.execute("select * from t order by a")
+    if kind == 2: return cur.execute("select b from t where a = ?", (v,))
+    if kind == 3: return cur.fetchone()
+    if kind == 4: return cur.fetchall()
+    if kind == 5: return cur.execute("update t set b = ? where a < ?", (None, v))
+    if kind == 6: return cur.execute("delete from t where a = :v", {"v": v})
+    if kind == 7:
+        cols[0] += 1
+        return cur.execute("alter table t add column c%d default %d" % (cols[0], v))
+    if kind == 8: return c.commit() if c.in_transaction else cur.execute("begin")
+    if kind == 9: return c.rollback()
+    if kind == 10: return cur.executemany("insert into t(a, b) values(?, ?)", [(v, "m"), (v + 1, 2.5)])
+    if kind == 11: return cur.execute("select ?, 1", ())
+    if kind == 12: return cur.execute("drop table t")
+    if kind == 13:
+        cols[0] = 0
+        return cur.execute("create table t(b text, a integer)")
+    if kind == 14: return cur.execute("insert into t(a) values(?) returning a, b", (v,))
+    return cur.close() or curs.__setitem__(k, c.cursor())
+
+def seen(s, n):
+    kind, v, k = n % 16, n // 16 % 6, n // 96 % 3
+    try:
+        r = op(s, kind, v, k)
+        r = None if isinstance(r, _sqlite3.Cursor) else r
+    except _sqlite3.Error as e:
+        r = type(e).__name__, str(e), e.sqlite_errorname if hasattr(e, "sqlite_errorname") else ""
+    cur = s[1][k]
+    return r, cur.description, cur.rowcount, cur.lastrowid, s[0].in_transaction, s[0].total_changes
+
+def run(picks):
+    a, b = conn(128), conn(0)
+    for n in picks:
+        x, y = seen(a, n), seen(b, n)
+        if x != y:
+            return 0
+    return 1
+ok = run(["#
+    (perf_eval_int("$src$list])\n", "ok") ?? 0) == 1
+}
+
+test "sqlite3 statement cache: random SQL answers as without a cache" {
+    provide { Sys } {
+        assert_prop(prop_check("cached answers as fresh", 29, 60,
+            { mut r => prop_list(mut r, 60, 288) }, prop_shrink_list, tsql_same))
+    }
+}
+
+test "sqlite3 statement cache: BPYTHON_OFF=stmt keeps nothing" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        for off in [0u64, OFF_STMT] {
+            switches_set(w, off)
+            let path = str_new(w, mut t, ":memory:")
+            let c = call1(w, mut t, ptr(T_SQLITE_CONN), path)?
+            let sql = str_new(w, mut t, "select 1")
+            let cur = call_method1(w, mut t, c, S_EXECUTE, sql)?
+            decref(w, mut t, path)
+            decref(w, mut t, sql)
+            decref(w, mut t, cur)
+            assert SqlHost.cache_count(ld(w, c.bits + SQLC_HANDLE)) == (if off == 0 { 1i32 } else { 0i32 })
+            decref(w, mut t, c)
+        }
+    }
+}

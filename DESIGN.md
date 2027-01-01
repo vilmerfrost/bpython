@@ -95,7 +95,7 @@ requested by `TP_PRE`, cyclic-GC doubly linked list pointers (`PRE_GC`) and
 the managed `__dict__` slot (`PRE_GC_DICT`). The allocation header sits at
 `a - 1`, so `free_words` works without consulting the object's type.
 
-## Reference counting and unlatching
+## Reference counting and thread mode
 
 Reference counting uses a single count word in `OB_REF`, switched on the
 thread mode. Code asks for the mode with `world_shared(w)`, or with
@@ -103,28 +103,56 @@ thread mode. Code asks for the mode with `world_shared(w)`, or with
 the mode wrote. Only `src/core/sync.blood` touches the `G_THREADED` word
 behind them, so the rule can change in one place:
 
-- **Single-threaded (`!world_shared(w)`):** `incref` and `decref` use plain
-  relaxed loads and stores, and `obj_lock`/`obj_lock_leaf` return
-  immediately without atomics.
-- **Multi-threaded (`world_shared(w)`):** `incref` and `decref` use atomic
+- **Unshared (`!world_shared(w)`):** at most one thread is attached.
+  `incref` and `decref` use plain relaxed loads and stores, and the VM takes
+  its lock-free fast paths.
+- **Shared (`world_shared(w)`):** `incref` and `decref` use atomic
   `fetch_add` (`AcqRel`), and mutable containers synchronize via
   per-object spin-and-park locks in `OB_SHARED`.
 
-`G_THREADED` latches to `1` before `_thread.start_new_thread` spawns a
-dedicated OS thread via Blood `std.sys.Thread` (`G_LIVE_WORKERS += 1`
-under `G_STW_LOCK`) and unlatches back to `0` at a main-thread
-eval-breaker safepoint (`EB_UNLATCH`) once all worker threads have
-finished their final decrefs, allocator flushes, and detach. A lazily
-started background reaper thread (`bp-reaper`, blocking all signals)
-joins finished linear `Thread<()>` handles promptly via an unbounded
+The mode follows the attached threads, not the living ones. A thread that
+sleeps, waits for a lock or does I/O is detached (`thread_detach`), so the
+one that runs keeps full speed. `G_THREADED` is 0 without workers. With
+workers it holds the mode, and it changes only under `G_STW_LOCK`:
+
+- `_thread.start_new_thread` enters shared mode before it spawns the OS
+  thread (`G_LIVE_WORKERS += 1`), so threads started together need no stop.
+- **One to two:** a thread that attaches next to a running one in an
+  unshared world first stops it at a safepoint, as a collection does.
+  `stw_leave` then shares the world before both run.
+- **Two to one:** the thread that stays behind gets `EB_STOP_WORLD` as a
+  request to visit `stw_poll`. That ends shared mode once it has been alone
+  for `MODE_SETTLE_NS` (262 us). Threads that take turns faster than that
+  stay shared and never pay for a stop.
+- A detached thread that holds an object lock pins the world shared, because
+  fast paths would not see its lock. `obj_lock` takes the real lock whenever
+  workers exist, since a callback inside the critical section can let another
+  thread attach.
+- Once the last worker has finished its final decrefs, allocator flushes and
+  detach, the main thread resets the word at a safepoint (`EB_UNLATCH`).
+
+So the mode changes under a thread only at a safepoint or while it is
+detached. Code must ask again after any call that can run Python. Before
+blocking on something another thread has to finish, ask `world_has_workers`
+instead. A long native call reaches no safepoint, so it first calls
+`world_share_ahead`, or a thread that wakes up would wait for its end.
+`BPYTHON_OFF=latch` keeps the world shared while any worker lives.
+`src/core/sync_tests.blood` visits every interleaving of a three-thread model
+of these rules, with the decision functions that the real code uses.
+
+A lazily started background reaper thread (`bp-reaper`, blocking all
+signals) joins finished linear `Thread<()>` handles promptly via an unbounded
 channel, and a zero-fd futex-driven signal-pump thread (`bp-signal`,
 also blocking all signals) bridges C signal deliveries into
 `G_SIG_PENDING` / `EB_SIGNAL` and interrupts main-thread `Lock`/`RLock`
-waits (PEP 475) via a dedicated `MAIN_LOCK_SEM` semaphore. On `os.fork()`,
+waits (PEP 475) via a dedicated `MAIN_LOCK_SEM` semaphore. On Linux the pump
+sleeps without a timeout, so setting `G_SPAWN_STOP` alone does not end it:
+`Thread.release` on the main thread joins the workers, then pokes and joins
+the pump (`world_helpers_stop`). On `os.fork()`,
 parent reaper and signal-pump handles are detached into `orphaned` vectors
 without touching parent channels or dead pthreads, so forked children
 (including forks inside nested native callbacks) spawn threads freely.
-Refcount underflow traps loudly in both modes.
+Refcount underflow traps loudly in shared mode.
 
 Deallocation dispatches through `tp_dealloc`. Past `DEALLOC_DEPTH_MAX`,
 freed addresses queue onto `Thread.trash` so deep object graphs unwind
@@ -146,7 +174,7 @@ all data words.
 `src/core/gc.blood` and `src/vm/gcmod.blood` implement a three-generation
 mark-and-sweep cycle collector modeled on CPython's `gc` module:
 
-- Under multi-threading, `stw_enter` arms `EB_STOP_WORLD` in
+- In a shared world, `stw_enter` arms `EB_STOP_WORLD` in
   `G_EVAL_BREAKER` and waits for all attached threads to park at
   safepoints (`stw_poll`); blocking operations (`time.sleep`, lock waits,
   I/O waits, `SimpleQueue.get`) detach with `thread_detach` beforehand.
@@ -214,7 +242,7 @@ isolated C11 shims in `src/ffi/`, declared in `package.blood` (`Ffi` /
 | `lzma_shim.c` | `LzmaHost` | `liblzma` streaming compression |
 | `hashlib_shim.c` | `HashlibHost` | OpenSSL 3+ `libcrypto` digests (with built-in fallbacks), XOF, HMAC, PBKDF2, scrypt, and constant-time compare |
 | `expat_shim.c` | `ExpatHost` | `libexpat` XML parser with pthread callback bridge |
-| `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0 and callback bridge |
+| `sqlite3_shim.c` | `SqlHost` | `libsqlite3` DB-API 2.0, idle-statement cache and callback bridge |
 | `ssl_shim.c` | `SslHost` | OpenSSL 3+ `libssl`/`libcrypto` TLS sockets and certs |
 | `curses_shim.c` | `CursesHost` | `libncursesw`/`libpanelw` terminal and panel UI (`_curses`, `_curses_panel`) |
 | `dlopen_dbm_shim.c` | `DbmHost` | Runtime `dlopen` bridge to `libgdbm` (`_gdbm`) and `libgdbm_compat` (`_dbm`) |
@@ -248,6 +276,25 @@ versions. Otherwise a build on glibc 2.38 would refuse to start on an older
 one. The oldest supported glibc is 2.36, because the Blood `0.0.28` linker
 packs relative relocations (`DT_RELR`) in every Linux binary.
 
+### SQLite statement cache
+
+Each connection keeps up to 16 idle prepared statements, least recently used
+out first (`sqlite3_shim.c`). `cached_statements` can lower the number. The
+key is the exact SQL text, and only `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
+`REPLACE`, `WITH` and `VALUES` are kept, because some `PRAGMA`s act while
+they are prepared. Four rules make a reused statement equal to a new one:
+
+- A cursor takes the statement out of the cache, so each has one user.
+- It returns reset and with its bindings cleared. One that failed is
+  finalized instead.
+- The cursor description is read after the first step. That step recompiles
+  a statement whose schema changed, which can add or rename columns.
+- `close`, a new limit or config value, `deserialize` and every callback
+  registration finalize all idle statements. A connection with callbacks
+  keeps none. Without this, `close` would leave the database file open.
+
+`BPYTHON_OFF=stmt` turns the cache off for connections opened after that.
+
 Every C11 shim compiles cleanly under `-std=c11 -Wall -Wextra -Wpedantic
 -Werror` (with and without `-funsigned-char`).
 
@@ -278,7 +325,7 @@ Code objects store CPython 3.12 bytecode alongside a predecoded word array
 padding, preserving CPython instruction offsets for jumps, exception
 tables, location tables, and `f_lasti`.
 
-When single-threaded (`!world_shared(w)`), the VM populates versioned inline
+In an unshared world (`!world_shared(w)`), the VM populates versioned inline
 caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
 `LOAD_GLOBAL`, `LOAD_ATTR` (instance dict slots and bound methods), and
 `STORE_ATTR`, plus a lazy per-`Code` `CODE_NAME_CACHE` for module-level
@@ -286,7 +333,7 @@ caches directly inside `CODE_INSTR`'s CPython `CACHE` slots for
 monotonic `DICT_VERSION` and `TP_VERSION` tags; structural dict mutations
 bump `DICT_VERSION`, type/MRO changes invalidate `TP_VERSION` across
 subclasses (`type_modified`), and types with custom metaclass `mro()`
-overrides carry `TPF_NO_VERSION` so they never cache. Under multi-threading
+overrides carry `TPF_NO_VERSION` so they never cache. In a shared world
 (`world_shared(w)`), inline caches are bypassed and all lookups take
 per-object locks.
 
@@ -304,8 +351,8 @@ entries to raise `RecursionError` before exhausting the OS stack);
 returning or unwinding past an entry frame returns to native code. On
 failure, `eval_frame` consults the frame's exception table, records
 traceback entries, and checks `G_EVAL_BREAKER` for signals (`EB_SIGNAL`),
-GC (`EB_GC`), STW pauses (`EB_STOP_WORLD`), and single-thread unlatching
-(`EB_UNLATCH`). Native observability and async modules (`_asyncio`,
+GC (`EB_GC`), STW pauses and the end of shared mode (`EB_STOP_WORLD`), and
+the exit of the last worker (`EB_UNLATCH`). Native observability and async modules (`_asyncio`,
 `sys.monitoring`, `_lsprof`, `_tracemalloc`, `faulthandler`,
 `_collections.OrderedDict`) integrate directly with frames, GC, and
 allocation hooks.
@@ -335,8 +382,9 @@ are members of `Sys`, so new system calls for them need no change elsewhere.
 
 `BPYTHON_OFF` takes a comma list of features to turn off: `image`, `reset`,
 `core`, `calls`, `loops`, `latch` and `stmt` (`src/core/switches.blood`).
-Today only `image` guards a call. The others are reserved for the feature
-they name. The list is read once, when the world is made, also under `-E`
+Today `image`, `latch` (the thread mode follows attached threads) and `stmt`
+(the SQLite statement cache) guard something. The others are reserved for the
+feature they name. The list is read once, when the world is made, also under `-E`
 and `-I`: turning a feature off is always safe, and child processes must
 obey it too. An unknown name prints one line to standard error. The bits
 live in `World.off` and not in `World.mem`, because an image or a reset

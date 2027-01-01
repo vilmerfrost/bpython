@@ -1007,19 +1007,21 @@ pub fn dict_clear(w: World, mut t: Thread, d: u64) needs { Sys } {
             let vb = m[e + E_VALUE].load(.Relaxed)
             let kv = Val { bits: kb }
             if kv.is_ptr() {
+                // A `__del__` in this loop can let another thread attach,
+                // so each plain store asks again.
                 let r = m[kb + OB_REF].load(.Relaxed)
-                if r > 1 && r < IMMORTAL_REF {
+                if r > 1 && r < IMMORTAL_REF && !world_shared(w) {
                     m[kb + OB_REF].store(r - 1, .Relaxed)
-                } else if r == 1 {
+                } else if r > 0 && r < IMMORTAL_REF {
                     decref(w, mut t, kv)
                 }
             }
             let vv = Val { bits: vb }
             if vv.is_ptr() {
                 let r = m[vb + OB_REF].load(.Relaxed)
-                if r > 1 && r < IMMORTAL_REF {
+                if r > 1 && r < IMMORTAL_REF && !world_shared(w) {
                     m[vb + OB_REF].store(r - 1, .Relaxed)
-                } else if r == 1 {
+                } else if r > 0 && r < IMMORTAL_REF {
                     decref(w, mut t, vv)
                 }
             }

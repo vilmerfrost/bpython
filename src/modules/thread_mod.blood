@@ -6,6 +6,8 @@ const THREAD_TIMEOUT_MAX: f64 = 9_223_372_036.0
 const THREAD_NS_PER_SEC: f64 = 1_000_000_000.0
 const THREAD_MIN_STACK: i64 = 32_768
 const THREAD_MIN_OS_STACK: u64 = 262_144
+/// How long a main thread that goes away waits for its workers.
+const HELPER_STOP_NS: u64 = 5_000_000_000
 
 // ---- object layouts ----------------------------------------------------
 
@@ -1014,6 +1016,54 @@ fn world_reap_flush_finished(w: World, mut t: Thread, live_offset: u64)
         thread_attach(w, mut t)
     }
     let _ = mem_add(w, G_REAP_FLUSH_REQ, 0xFFFF_FFFF_FFFF_FFFF)
+}
+
+/// Joins the workers and the signal pump of a world whose main thread is
+/// about to go away. Two waits could otherwise never end:
+///
+/// - `WorldOwner.release` joins `bp-signal`, which sleeps on a Linux futex
+///   without a timeout. Setting `G_SPAWN_STOP` does not wake it.
+/// - A worker that lets go of the last `WorldOwner` joins `bp-reaper`, and
+///   the reaper joins that worker.
+///
+/// A worker that never returns is left behind after `HELPER_STOP_NS`.
+pub fn world_helpers_stop(w: World, mut t: Thread, owner: WorldOwner)
+    needs { Sys } {
+    let deadline = std.sys.Clock.now().wrapping_add(HELPER_STOP_NS)
+    if ld_acq(w, G_REAP_UNJOINED) != 0 {
+        thread_detach(w, mut t)
+        let _ = mem_add(w, G_REAP_FLUSH_REQ, 1)
+        while ld_acq(w, G_REAP_UNJOINED) != 0
+            && std.sys.Clock.now() < deadline {
+            w.reap_sem.release(1)
+            let _ = w.reap_done_sem.acquire_timeout(1,
+                std.time.Duration { ns: 2_000_000 })
+        }
+        let _ = mem_add(w, G_REAP_FLUSH_REQ, 0xFFFF_FFFF_FFFF_FFFF)
+        if ld_acq(w, G_LIVE_WORKERS) == 0 { thread_attach(w, mut t) }
+    }
+    let pumps: Vec<std.sys.Thread<()>> = []
+    std.sync.Shared.with(owner.sig_slot, { m =>
+        m.with { mut state =>
+            while state.active.len() > 0 {
+                try {
+                    pumps.push_linear(state.active.pop_linear()?)
+                } catch { std.NotFound => break }
+            }
+        }
+    })
+    if pumps.len() > 0 { st_rel(w, G_SPAWN_STOP, 1) }
+    for th in move pumps {
+        // The futex word belongs to the process and one poke wakes one
+        // waiter, so a poke can go to the pump of another world.
+        while !std.sys.Thread.is_finished(th) {
+            FcntlHost.signal_poke_event()
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000 })
+        }
+        let _ = std.sys.Thread.join(move th)
+        st_rel(w, G_SIG_PUMP_STARTED, 0)
+        st_rel(w, G_SPAWN_STOP, 0)
+    }
 }
 
 /// Runs a Python thread job on its dedicated OS thread.
