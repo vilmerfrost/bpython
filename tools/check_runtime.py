@@ -983,6 +983,202 @@ class Runtime(unittest.TestCase):
         self.assertEqual((cs6_rows[11]["passed"], cs6_rows[11]["failed"], cs6_rows[11]["errors"], cs6_rows[11]["skipped"]),
                          (0, 1, 0, 0), cs6_rows[11])
 
+        # Cold Stress #7 regressions:
+        # 1) Async unittest.TestCase methods must error (never silently pass) in both modes,
+        #    while unittest.IsolatedAsyncioTestCase continues to execute async tests normally.
+        test_async_tc = self.root / "test_async_tc.py"
+        test_async_tc.write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    async def test_a(self):\n"
+            "        assert False\n"
+        )
+        test_iso_async_tc = self.root / "test_iso_async_tc.py"
+        test_iso_async_tc.write_text(
+            "import unittest\n"
+            "class T(unittest.IsolatedAsyncioTestCase):\n"
+            "    async def test_ok(self):\n"
+            "        self.assertEqual(1 + 1, 2)\n"
+            "    async def test_fail(self):\n"
+            "        self.assertEqual(1, 2)\n"
+        )
+        # 2) Async xunit hooks must fail loudly in both pytest and unittest modes
+        test_async_setup_mod = self.root / "test_async_setup_mod.py"
+        test_async_setup_mod.write_text(
+            "async def setup_module():\n"
+            "    raise ValueError('boom')\n"
+            "def test_a():\n"
+            "    pass\n"
+        )
+        test_async_teardown_mod = self.root / "test_async_teardown_mod.py"
+        test_async_teardown_mod.write_text(
+            "async def teardown_module():\n"
+            "    raise ValueError('boom')\n"
+            "def test_a():\n"
+            "    pass\n"
+        )
+        test_async_setup_fn = self.root / "test_async_setup_fn.py"
+        test_async_setup_fn.write_text(
+            "async def setup_function():\n"
+            "    raise ValueError('boom')\n"
+            "def test_a():\n"
+            "    pass\n"
+        )
+        test_async_setup_cls = self.root / "test_async_setup_cls.py"
+        test_async_setup_cls.write_text(
+            "class TestAsyncClsHook:\n"
+            "    async def setup_class(cls):\n"
+            "        raise ValueError('boom')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+        )
+        test_async_setup_meth = self.root / "test_async_setup_meth.py"
+        test_async_setup_meth.write_text(
+            "class TestAsyncMethHook:\n"
+            "    async def setup_method(self):\n"
+            "        raise ValueError('boom')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+        )
+        test_async_ut_mod = self.root / "test_async_ut_mod.py"
+        test_async_ut_mod.write_text(
+            "import unittest\n"
+            "async def setUpModule():\n"
+            "    raise ValueError('boom')\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+        )
+        test_async_ut_cls = self.root / "test_async_ut_cls.py"
+        test_async_ut_cls.write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    async def setUpClass(cls):\n"
+            "        raise ValueError('boom')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+        )
+        test_async_ut_setup = self.root / "test_async_ut_setup.py"
+        test_async_ut_setup.write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    async def setUp(self):\n"
+            "        raise ValueError('boom')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+        )
+        # 3) pytest.skip("why") inside unittest.TestCase skips in pytest mode,
+        #    while user-defined class Skipped still errors.
+        test_pt_skip_tc = self.root / "test_pt_skip_tc.py"
+        test_pt_skip_tc.write_text(
+            "import sys, types, unittest\n"
+            "po = types.ModuleType('_pytest.outcomes')\n"
+            "class Skipped(BaseException):\n"
+            "    pass\n"
+            "po.Skipped = Skipped\n"
+            "sys.modules['_pytest.outcomes'] = po\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        raise Skipped('why')\n"
+        )
+        test_user_skip_tc = self.root / "test_user_skip_tc.py"
+        test_user_skip_tc.write_text(
+            "import unittest\n"
+            "class Skipped(Exception):\n"
+            "    pass\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        raise Skipped('user error')\n"
+        )
+        # 4) Mutable stdlib module-level dict/list/set isolation across requests
+        mut_stdlib_containers = self.root / "mut_stdlib_containers.py"
+        mut_stdlib_containers.write_text(
+            "import json, keyword, os, re\n"
+            "re._special_chars_map[33] = 'x'\n"
+            "json.encoder.ESCAPE_DCT['a'] = 'x'\n"
+            "json.decoder.BACKSLASH['q'] = 'Q'\n"
+            "keyword.kwlist.append('evil_kw')\n"
+            "os.supports_fd.add('evil_fd')\n"
+        )
+        probe_stdlib_containers = self.root / "probe_stdlib_containers.py"
+        probe_stdlib_containers.write_text(
+            "import json, keyword, os, re\n"
+            "print(re.escape('!'), json.encoder.ESCAPE_DCT.get('a'),"
+            " json.decoder.BACKSLASH.get('q'), 'evil_kw' in keyword.kwlist,"
+            " 'evil_fd' in os.supports_fd)\n"
+        )
+
+        cs7_reqs = [
+            {"mode": "pytest", "file": str(test_async_tc)},
+            {"mode": "unittest", "file": str(test_async_tc)},
+            {"mode": "pytest", "file": str(test_iso_async_tc)},
+            {"mode": "unittest", "file": str(test_iso_async_tc)},
+            {"mode": "pytest", "file": str(test_async_setup_mod)},
+            {"mode": "pytest", "file": str(test_async_teardown_mod)},
+            {"mode": "pytest", "file": str(test_async_setup_fn)},
+            {"mode": "pytest", "file": str(test_async_setup_cls)},
+            {"mode": "pytest", "file": str(test_async_setup_meth)},
+            {"mode": "unittest", "file": str(test_async_ut_mod)},
+            {"mode": "pytest", "file": str(test_async_ut_mod)},
+            {"mode": "unittest", "file": str(test_async_ut_cls)},
+            {"mode": "unittest", "file": str(test_async_ut_setup)},
+            {"mode": "pytest", "file": str(test_pt_skip_tc)},
+            {"mode": "pytest", "file": str(test_user_skip_tc)},
+            {"mode": "exec", "file": str(mut_stdlib_containers)},
+            {"mode": "exec", "file": str(probe_stdlib_containers)},
+        ]
+        cs7_data = "".join(json.dumps(r) + "\n" for r in cs7_reqs)
+        cs7_rows = [json.loads(s) for s in self.cli("--btest-worker", stdin=cs7_data).splitlines()]
+        self.assertEqual(len(cs7_rows), len(cs7_reqs))
+        # 1) Async TestCase methods error loudly; IsolatedAsyncioTestCase runs normally
+        for idx in (0, 1):
+            self.assertFalse(cs7_rows[idx]["ok"], cs7_rows[idx])
+            self.assertEqual(
+                (cs7_rows[idx]["passed"], cs7_rows[idx]["failed"], cs7_rows[idx]["errors"], cs7_rows[idx]["skipped"]),
+                (0, 0, 1, 0),
+                cs7_rows[idx],
+            )
+            self.assertIn(
+                "IsolatedAsyncioTestCase or pytest-asyncio/anyio",
+                cs7_rows[idx]["failures"][0]["traceback"],
+            )
+        for idx in (2, 3):
+            self.assertFalse(cs7_rows[idx]["ok"], cs7_rows[idx])
+            self.assertEqual(
+                (cs7_rows[idx]["passed"], cs7_rows[idx]["failed"], cs7_rows[idx]["errors"], cs7_rows[idx]["skipped"]),
+                (1, 1, 0, 0),
+                cs7_rows[idx],
+            )
+        # 2) Async xunit hooks error loudly (never silently pass)
+        for idx in (4, 6, 7, 8, 9, 10, 11, 12):
+            self.assertFalse(cs7_rows[idx]["ok"], cs7_rows[idx])
+            self.assertEqual(
+                (cs7_rows[idx]["passed"], cs7_rows[idx]["failed"], cs7_rows[idx]["errors"], cs7_rows[idx]["skipped"]),
+                (0, 0, 1, 0),
+                cs7_rows[idx],
+            )
+        self.assertFalse(cs7_rows[5]["ok"], cs7_rows[5])
+        self.assertEqual(cs7_rows[5]["errors"], 1, cs7_rows[5])
+        # 3) pytest.skip inside unittest.TestCase skips; user Skipped still errors
+        self.assertTrue(cs7_rows[13]["ok"], cs7_rows[13])
+        self.assertEqual(
+            (cs7_rows[13]["passed"], cs7_rows[13]["failed"], cs7_rows[13]["errors"], cs7_rows[13]["skipped"]),
+            (0, 0, 0, 1),
+            cs7_rows[13],
+        )
+        self.assertEqual(cs7_rows[13]["failures"], [])
+        self.assertFalse(cs7_rows[14]["ok"], cs7_rows[14])
+        self.assertEqual(
+            (cs7_rows[14]["passed"], cs7_rows[14]["failed"], cs7_rows[14]["errors"], cs7_rows[14]["skipped"]),
+            (0, 0, 1, 0),
+            cs7_rows[14],
+        )
+        # 4) Mutable stdlib module-level dict/list/set containers restored across requests
+        self.assertTrue(cs7_rows[15]["ok"], cs7_rows[15])
+        self.assertTrue(cs7_rows[16]["ok"], cs7_rows[16])
+        self.assertEqual(cs7_rows[16]["stdout"].strip(), "! None None False False")
+
 
 if __name__ == "__main__":
     unittest.main()

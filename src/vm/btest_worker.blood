@@ -62,6 +62,8 @@ _b_property = property
 _b_dict_pop = dict.pop
 _b_dict_clear = dict.clear
 _b_dict_update = dict.update
+_b_set_clear = set.clear
+_b_set_update = set.update
 _b_type_setattr = type.__setattr__
 _b_type_delattr = type.__delattr__
 _b_sys_modules = sys.modules
@@ -80,6 +82,10 @@ _b_linecache_cache = linecache.cache
 _b_unittest = unittest
 _b_test_loader_cls = unittest.TestLoader
 _b_test_case_cls = unittest.TestCase
+_b_isolated_async_tc_cls = _b_getattr(unittest, "IsolatedAsyncioTestCase", None)
+_b_tc_call_test = unittest.TestCase._callTestMethod
+_b_tc_call_setup = unittest.TestCase._callSetUp
+_b_tc_call_teardown = unittest.TestCase._callTearDown
 _b_skip_test_cls = unittest.SkipTest
 _b_base_test_suite_cls = unittest.suite.BaseTestSuite
 _b_test_suite_cls = unittest.TestSuite
@@ -95,6 +101,8 @@ _b_warnings_onceregistry = getattr(warnings, "onceregistry", None)
 _b_SystemExit = SystemExit
 _b_BaseException = BaseException
 _b_Exception = Exception
+_b_RuntimeError = RuntimeError
+_b_DeprecationWarning = DeprecationWarning
 _b_AssertionError = AssertionError
 _b_OSError = OSError
 _b_SENTINEL = object()
@@ -114,6 +122,9 @@ _boot_class_snaps = []
 _boot_func_snaps = []
 _boot_obj_dict_snaps = []
 _boot_copyreg_snaps = []
+_boot_mod_dict_vals = []
+_boot_mod_list_vals = []
+_boot_mod_set_vals = []
 _boot_linecache_snap = {}
 _boot_linecache_items = ()
 _boot_json_enc_snap = {}
@@ -123,8 +134,9 @@ _boot_json_dec_items = ()
 
 
 class _BtestResult(unittest.TestResult):
-    def __init__(self):
+    def __init__(self, pytest_mode=False):
         super().__init__()
+        self._pytest_mode = pytest_mode
         self.failure_items = []
         self._exec_seq = 0
         self._cur_exec_id = None
@@ -161,6 +173,9 @@ class _BtestResult(unittest.TestResult):
         })
 
     def addError(self, test, err):
+        if self._pytest_mode and err is not None and _is_skip_exc(err[1]):
+            self.addSkip(test, _b_str(err[1]))
+            return
         super().addError(test, err)
         key = self._exec_key(test)
         if key is not None:
@@ -170,6 +185,10 @@ class _BtestResult(unittest.TestResult):
             "traceback": self._exc_info_to_string(err, test),
         })
 
+    def addWorkerError(self, name, msg):
+        self.errors.append((name, msg))
+        self.failure_items.append({"name": name, "traceback": msg})
+
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
         key = self._exec_key(test)
@@ -177,6 +196,9 @@ class _BtestResult(unittest.TestResult):
             self.skipped_tests.add(key)
 
     def addSubTest(self, test, subtest, err):
+        if self._pytest_mode and err is not None and _is_skip_exc(err[1]):
+            self.addSkip(subtest, _b_str(err[1]))
+            return
         super().addSubTest(test, subtest, err)
         if err is not None:
             key = self._exec_key(test)
@@ -299,10 +321,54 @@ def _restore_func_snaps(snaps):
             fn.__annotations__ = {}
 
 
+def _restore_boot_containers():
+    try:
+        for d, snap in _boot_mod_dict_vals:
+            if d != snap:
+                _b_dict_clear(d)
+                if snap:
+                    _b_dict_update(d, snap)
+        for lst, snap in _boot_mod_list_vals:
+            if lst != snap:
+                lst[:] = snap
+        for s, snap in _boot_mod_set_vals:
+            if s != snap:
+                _b_set_clear(s)
+                if snap:
+                    _b_set_update(s, snap)
+    except _b_Exception:
+        for d, snap in _boot_mod_dict_vals:
+            try:
+                changed = d != snap
+            except _b_Exception:
+                changed = True
+            if changed:
+                _b_dict_clear(d)
+                if snap:
+                    _b_dict_update(d, snap)
+        for lst, snap in _boot_mod_list_vals:
+            try:
+                changed = lst != snap
+            except _b_Exception:
+                changed = True
+            if changed:
+                lst[:] = snap
+        for s, snap in _boot_mod_set_vals:
+            try:
+                changed = s != snap
+            except _b_Exception:
+                changed = True
+            if changed:
+                _b_set_clear(s)
+                if snap:
+                    _b_set_update(s, snap)
+
+
 def _restore_boot_objects():
     for cls, saved, saved_items in _boot_class_snaps:
         _restore_class_attrs(cls, saved, saved_items)
     _restore_func_snaps(_boot_func_snaps)
+    _restore_boot_containers()
     for obj, orig_od, orig_od_items, orig_od_len in _boot_obj_dict_snaps:
         cur_od = _b_getattr(obj, "__dict__", None)
         if _b_isinstance(cur_od, _b_dict):
@@ -435,12 +501,167 @@ def _active_test_loader():
     return _b_default_test_loader if loader is None else loader
 
 
+def _close_async_result(res):
+    if _b_isinstance(res, _b_coroutine_type) or _b_isinstance(res, _b_async_gen_type):
+        if _b_isinstance(res, _b_coroutine_type):
+            close = _b_getattr(res, "close", None)
+            if _b_callable(close):
+                try:
+                    close()
+                except _b_BaseException:
+                    pass
+        return True
+    return False
+
+
+def _checked_tc_call_test(self, method):
+    res = method()
+    if _close_async_result(res):
+        raise _b_RuntimeError(
+            "async test methods require IsolatedAsyncioTestCase or pytest-asyncio/anyio"
+        )
+    if res is not None:
+        _b_warnings.warn(
+            f"It is deprecated to return a value that is not None from a test case ({method})",
+            _b_DeprecationWarning,
+            stacklevel=3,
+        )
+
+
+def _checked_tc_call_setup(self):
+    res = self.setUp()
+    if _close_async_result(res):
+        raise _b_RuntimeError("async xunit hook setUp is not supported")
+
+
+def _checked_tc_call_teardown(self):
+    res = self.tearDown()
+    if _close_async_result(res):
+        raise _b_RuntimeError("async xunit hook tearDown is not supported")
+
+
+def _check_unittest_suite(suite, res, mod_state, cls_state):
+    kept = []
+    changed = False
+    for item in suite:
+        if _b_isinstance(item, _b_base_test_suite_cls):
+            sub, sub_changed = _check_unittest_suite(item, res, mod_state, cls_state)
+            if sub_changed:
+                changed = True
+                if sub is not None:
+                    kept.append(sub)
+            else:
+                kept.append(item)
+            continue
+        if not _b_isinstance(item, _b_test_case_cls):
+            kept.append(item)
+            continue
+        cls = _b_type(item)
+        if cls.__name__ == "_FailedTest" and cls.__module__ == "unittest.loader":
+            kept.append(item)
+            continue
+        tmod_name = _b_getattr(cls, "__module__", None)
+        tmod = _b_sys_modules.get(tmod_name)
+        if tmod is not None:
+            mid = _b_id(tmod)
+            m_bad = mod_state.get(mid)
+            if m_bad is None:
+                m_bad = False
+                for hname in ("setUpModule", "tearDownModule"):
+                    if _is_async_callable(_b_getattr(tmod, hname, None)):
+                        m_bad = True
+                        res.addWorkerError(
+                            f"{tmod_name}.{hname}",
+                            f"RuntimeError: async xunit hook {hname} is not supported\n",
+                        )
+                        break
+                mod_state[mid] = m_bad
+            if m_bad:
+                changed = True
+                continue
+        cls_skipped = _b_getattr(cls, "__unittest_skip__", False)
+        if not cls_skipped:
+            cid = _b_id(cls)
+            c_bad = cls_state.get(cid)
+            if c_bad is None:
+                c_bad = False
+                for hname in ("setUpClass", "tearDownClass"):
+                    if _is_async_callable(_b_getattr(cls, hname, None)):
+                        c_bad = True
+                        res.addWorkerError(
+                            f"{tmod_name}.{cls.__qualname__}.{hname}",
+                            f"RuntimeError: async xunit hook {hname} is not supported\n",
+                        )
+                        break
+                cls_state[cid] = c_bad
+            if c_bad:
+                changed = True
+                continue
+            method_name = _b_getattr(item, "_testMethodName", None)
+            raw_meth = (_b_getattr(cls, method_name, None)
+                        if _b_isinstance(method_name, _b_str) else None)
+            if not _b_getattr(raw_meth, "__unittest_skip__", False):
+                hook_bad = False
+                for hname in ("setUp", "tearDown"):
+                    if _is_async_callable(_b_getattr(cls, hname, None)):
+                        hook_bad = True
+                        res.addWorkerError(
+                            item.id(),
+                            f"RuntimeError: async xunit hook {hname} is not supported\n",
+                        )
+                        break
+                if hook_bad:
+                    changed = True
+                    continue
+                is_iso = (_b_isolated_async_tc_cls is not None
+                          and _b_issubclass(cls, _b_isolated_async_tc_cls))
+                if not is_iso and (_is_async_callable(raw_meth)
+                                   or _is_async_callable(_b_getattr(item, "_testFunc", None))):
+                    res.addWorkerError(
+                        item.id(),
+                        "RuntimeError: async test methods require IsolatedAsyncioTestCase or pytest-asyncio/anyio\n",
+                    )
+                    changed = True
+                    continue
+        kept.append(item)
+    if not changed:
+        return suite, False
+    return (_b_test_suite_cls(kept) if kept else None), True
+
+
+def _run_unittest_suite(suite, res):
+    checked, _ = _check_unittest_suite(suite, res, {}, {})
+    if checked is None:
+        return
+    orig_call_test = _b_test_case_cls._callTestMethod
+    orig_call_setup = _b_test_case_cls._callSetUp
+    orig_call_teardown = _b_test_case_cls._callTearDown
+    patch_test = orig_call_test is _b_tc_call_test
+    patch_setup = orig_call_setup is _b_tc_call_setup
+    patch_teardown = orig_call_teardown is _b_tc_call_teardown
+    if patch_test:
+        _b_test_case_cls._callTestMethod = _checked_tc_call_test
+    if patch_setup:
+        _b_test_case_cls._callSetUp = _checked_tc_call_setup
+    if patch_teardown:
+        _b_test_case_cls._callTearDown = _checked_tc_call_teardown
+    try:
+        checked.run(res)
+    finally:
+        if patch_test:
+            _b_test_case_cls._callTestMethod = orig_call_test
+        if patch_setup:
+            _b_test_case_cls._callSetUp = orig_call_setup
+        if patch_teardown:
+            _b_test_case_cls._callTearDown = orig_call_teardown
+
+
 def _run_unittest_module(mod, tests):
     loader = _active_test_loader()
     suite = (loader.loadTestsFromModule(mod) if tests is None else
              loader.loadTestsFromNames(tests, mod))
     res = _BtestResult()
-    suite.run(res)
+    _run_unittest_suite(suite, res)
     passed, failed, errors, skipped = res.counts()
     return passed, failed, errors, skipped, res.failure_items
 
@@ -496,6 +717,9 @@ def _extract_pytestmarks(obj):
         if _b_isinstance(cur, _b_method_type):
             cur = cur.__func__
             continue
+        if _b_isinstance(cur, (_b_classmethod, _b_staticmethod)):
+            cur = cur.__func__
+            continue
         if _b_isinstance(cur, _b_type):
             for base in cur.__mro__:
                 _collect_marks_from_raw(base.__dict__.get("pytestmark"), marks)
@@ -514,6 +738,9 @@ def _is_async_callable(fn):
             break
         seen.add(cid)
         if _b_isinstance(cur, _b_method_type):
+            cur = cur.__func__
+            continue
+        if _b_isinstance(cur, (_b_classmethod, _b_staticmethod)):
             cur = cur.__func__
             continue
         code = _b_getattr(cur, "__code__", None)
@@ -581,14 +808,7 @@ def _run_pytest_callable(fn, name, failures):
             return 0, 1, 0, 0
         failures.append({"name": name, "traceback": _safe_format_exc()})
         return 0, 0, 1, 0
-    if _b_isinstance(res, _b_coroutine_type) or _b_isinstance(res, _b_async_gen_type):
-        if _b_isinstance(res, _b_coroutine_type):
-            close = _b_getattr(res, "close", None)
-            if _b_callable(close):
-                try:
-                    close()
-                except _b_BaseException:
-                    pass
+    if _close_async_result(res):
         failures.append({
             "name": name,
             "traceback": "RuntimeError: async test functions require pytest-asyncio/anyio\n",
@@ -619,9 +839,12 @@ def _hook_takes_arg(hook):
 
 
 def _call_xunit_hook(hook, arg):
-    if _hook_takes_arg(hook):
-        return hook(arg)
-    return hook()
+    if _is_async_callable(hook):
+        raise _b_RuntimeError("async xunit hooks are not supported")
+    res = hook(arg) if _hook_takes_arg(hook) else hook()
+    if _close_async_result(res):
+        raise _b_RuntimeError("async xunit hooks are not supported")
+    return res
 
 
 def _run_pytest_module(mod, mod_name):
@@ -712,8 +935,8 @@ def _run_pytest_module(mod, mod_name):
                                 })
                             else:
                                 suite.addTest(tc_cls(mname))
-                res = _BtestResult()
-                suite.run(res)
+                res = _BtestResult(pytest_mode=True)
+                _run_unittest_suite(suite, res)
                 p_cnt, f_cnt, e_cnt, s_cnt = res.counts()
                 passed += p_cnt
                 failed += f_cnt
@@ -951,9 +1174,39 @@ def _init_boot_snapshot():
     _boot_func_snaps.clear()
     _boot_obj_dict_snaps.clear()
     _boot_copyreg_snaps.clear()
+    _boot_mod_dict_vals.clear()
+    _boot_mod_list_vals.clear()
+    _boot_mod_set_vals.clear()
     seen_classes = _b_set()
     seen_funcs = _b_set()
     seen_objs = _b_set()
+    skip_containers = {
+        _b_id(_b_sys_modules),
+        _b_id(_b_sys.path),
+        _b_id(_b_sys.meta_path),
+        _b_id(_b_sys.path_hooks),
+        _b_id(_b_sys.path_importer_cache),
+        _b_id(_b_sys.argv),
+        _b_id(_b_sys.warnoptions),
+        _b_id(_b_sys._xoptions),
+        _b_id(_b_warnings.filters),
+        _b_id(_b_linecache_cache),
+        _b_id(_b_os.environ),
+    }
+    _env_data = _b_getattr(_b_os.environ, "_data", None)
+    if _env_data is not None:
+        skip_containers.add(_b_id(_env_data))
+    if _b_warnings_onceregistry is not None:
+        skip_containers.add(_b_id(_b_warnings_onceregistry))
+    if _b_re_cache is not None:
+        skip_containers.add(_b_id(_b_re_cache))
+    if _b_re_cache2 is not None:
+        skip_containers.add(_b_id(_b_re_cache2))
+    _fi = _b_sys_modules.get("_frozen_importlib")
+    if _fi is not None:
+        _ml = _b_getattr(_fi, "_module_locks", None)
+        if _ml is not None:
+            skip_containers.add(_b_id(_ml))
     for cls in (_b_test_loader_cls, _b_test_case_cls, _b_base_test_suite_cls,
                 _b_test_suite_cls, _b_test_result_cls, _b_test_runner_cls,
                 _b_test_text_result_cls, _BtestResult,
@@ -966,6 +1219,7 @@ def _init_boot_snapshot():
         if _b_isinstance(tbl, _b_dict):
             tsnap = _b_dict(tbl)
             _boot_copyreg_snaps.append((tname, tbl, tsnap, _b_tuple(tsnap.items())))
+            skip_containers.add(_b_id(tbl))
     _b_dict_clear(_boot_linecache_snap)
     _b_dict_update(_boot_linecache_snap, _b_linecache_cache)
     _boot_linecache_items = _b_tuple(_boot_linecache_snap.items())
@@ -985,12 +1239,35 @@ def _init_boot_snapshot():
             continue
         md = _b_getattr(m, "__dict__", None)
         if _b_isinstance(md, _b_dict):
+            skip_containers.add(_b_id(md))
             snap = _b_dict(md)
             _boot_mod_dicts[name] = snap
             _boot_mod_items[name] = _b_tuple(snap.items())
             if name != "__main__":
                 _collect_module_funcs(snap, seen_classes, seen_funcs, _boot_func_snaps,
                                       _boot_obj_dict_snaps, seen_objs)
+    for name, m in mods.items():
+        if m is None or name == "__main__":
+            continue
+        md = _b_getattr(m, "__dict__", None)
+        if not _b_isinstance(md, _b_dict):
+            continue
+        for k, v in md.items():
+            if k in ("__builtins__", "__dict__"):
+                continue
+            vid = _b_id(v)
+            if vid in skip_containers:
+                continue
+            vt = _b_type(v)
+            if vt is _b_dict:
+                skip_containers.add(vid)
+                _boot_mod_dict_vals.append((v, _b_dict(v)))
+            elif vt is _b_list:
+                skip_containers.add(vid)
+                _boot_mod_list_vals.append((v, _b_list(v)))
+            elif vt is _b_set:
+                skip_containers.add(vid)
+                _boot_mod_set_vals.append((v, _b_set(v)))
 
 
 def _safe_format_exc():
