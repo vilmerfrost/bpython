@@ -28,7 +28,7 @@ against Ubuntu CPython 3.12.3) and **1,264 / 1,340** on macOS `arm64`
 (**94.3%** against Homebrew CPython 3.12.15; `tests/passing.txt` floor is
 **1,322** entries, and exact differential counts vary slightly by host
 platform and CPython 3.12 patch level; **755 / 755** non-test stdlib `.py`
-modules compile under bpython's own compiler; **562 / 562** Blood unit tests
+modules compile under bpython's own compiler; **597 / 597** Blood unit tests
 pass with `0` lint findings; **22,670** passing cases across **313**
 unmodified CPython `Lib/test/` suites via `tools/run_cpython_tests.py`,
 with **311 / 313** suites at 100% OK and 0 crashes/timeouts, including
@@ -80,7 +80,7 @@ Key pure-Blood `0.0.26` and C11 FFI optimizations behind these gains:
 
 - **Subprocess fast path (`src/ffi/posix_ext_shim.c`):** Replaced the 1,048,576-iteration `close(fd)` fallback loop on macOS (`RLIM_INFINITY`) with async-signal-safe `proc_pidinfo(PROC_PIDLISTFDS)` (macOS) and `/proc/self/fd` `SYS_getdents64` fallback (Linux when `close_range(2)` is unavailable), plus a macOS `posix_spawn()` fast path (`POSIX_SPAWN_CLOEXEC_DEFAULT` + `addchdir`/`addinherit_np`) that avoids `fork()` page-table duplication on common spawns.
 - **Native bytecode cache (`src/comp/driver.blood`)** — For `.py` files of at least 1 KiB compiled in exec mode without warnings or extra flags, the key covers source bytes, filename, optimization level, debug ranges and a digest of the compiler sources. About one in 256 writes removes entries older than 14 days and older numbered cache directories. The interpreter checks the payload before unmarshalling and recompiles on corruption. It creates a new temporary file and renames it atomically without fsync. The directory is `$XDG_CACHE_HOME/bpython/bpyc-v2` or `$HOME/.cache/bpython/bpyc-v2`. Set `BPYTHON_NO_BYTECODE_CACHE=1` to disable it and the heap images.
-- **Heap images (`src/vm/image.blood`, `image_host.blood`)** — The first start saves its heap to a private file in `$XDG_CACHE_HOME/bpython/images` or `$HOME/.cache/bpython/images`. Later starts map it instead of booting, with common standard library modules already loaded. After the first `import pytest` in a directory, pytest is stored too. Changed source files, a damaged file or another environment give a normal start. Images are renewed daily and take up to about 240 MB. Starts without `PYTHONHASHSEED` share one hash seed until then, so use `-R` or `PYTHONHASHSEED=random` for a server that hashes input from strangers. `BPYTHON_OFF=image` turns images off. See [DESIGN.md](DESIGN.md).
+- **Heap images (`src/vm/image.blood`, `image_host.blood`)** — The first start saves its heap to a private file in `$XDG_CACHE_HOME/bpython/images` or `$HOME/.cache/bpython/images`. Later starts map it instead of booting, with common standard library modules already loaded. After the first `import pytest` in a directory, pytest is stored too. Changed source files, a damaged header, a file of the wrong size or another environment give a normal start. The start does not read the stored heap itself: only `BPYTHON_IMAGE_CHECK=1` verifies the checksum of the whole body, at each start, and tells why an image was not made. If the program changes a loaded module, such as `math.sqrt = f`, later imports that use it run in the normal way. Images are renewed daily and take up to about 240 MB. Starts without `PYTHONHASHSEED` share one hash seed until then, so use `-R` (which wins over `PYTHONHASHSEED`) or `PYTHONHASHSEED=random` for a server that hashes input from strangers. `BPYTHON_OFF=image` turns images off. See [DESIGN.md](DESIGN.md).
 - **Zero-copy file I/O & UTF-8/newline decoding (`src/pyo/io_file.blood`, `io_buf.blood`, `io_text.blood`, `strcore.blood`, `bytescore.blood`):** `Vec.filled` + reusable scratch buffers in `FileIO`, zero-copy `BufferedReader.read(-1)`, single-shot `TextIOWrapper.read(-1)` and chunked `readline()` without `Vec<u32>` round-trips, direct `World.mem`-to-`World.mem` ASCII byte-to-str decoding, SWAR `nld_scan_u8`/`nld_scan_u16` newline detection, `str_alloc_raw`/`bytes_alloc_raw`, SWAR-resuming `utf8_measure`, and word-packed `str_from_utf8`/`str_from_chars`.
 - **Single-buffer `_json` & faster `re`/`str`/allocator (`src/modules/json_mod.blood`, `sre_vm.blood`, `src/pyo/strsearch.blood`, `strsplit.blood`, `src/core/alloc.blood`, `src/vm/btest_worker.blood`):** Direct `std.bytes.Bytes` JSON encoder, unescaped `str_slice` string scanning + direct immediate int/`f64` JSON parsing, cached `SreInput` kind/data + SWAR `str_find_byte`/UCS-2 fast paths, specialized `u8`/`u16` substring search & SWAR ASCII `splitlines`, a lock-free early return in `heap_room()` when the unused tail dominates.
 - **Heap reset (`src/vm/image_reset.blood`, `os_audit.blood`):** `--btest-worker` maps its saved heap copy-on-write over the live one after each run, so the kernel drops only the pages that the run wrote. `BPYTHON_OFF=reset` turns it off. See [DESIGN.md](DESIGN.md#heap-reset).
@@ -104,7 +104,7 @@ See [doc/experiments.md](doc/experiments.md) for full methodology and history.
 | Suite | Result |
 |-------|--------|
 | Blood lint (`blood lint`) | **0 findings** (gated in CI) |
-| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **562 / 562** passed on macOS `arm64` |
+| Blood unit tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`) | **597 / 597** passed on macOS `arm64` (Phase 6, round 1; the count grows with the code) |
 | Stdlib source compile (`tools/check_stdlib_compile.py`) | **755 / 755** `.py` files |
 | Differential suite (`tools/difftest.py`) | **1,316 / 1,407** usable on Linux `x86_64` (93.5% vs CPython 3.12.3) · **1,264 / 1,340** usable on macOS `arm64` (94.3% vs Homebrew CPython 3.12.15); `tests/passing.txt` floor: **1,322** entries (varies slightly by host platform/CPython patch level) |
 | CPython `Lib/test/` (`tools/run_cpython_tests.py`) | **22,670** passing cases across **313** suites (**311 / 313** 100% OK; verified 2,497/2,497 on Linux `x86_64` & 2,490/2,490 on macOS `arm64` across `test_json`, `test_re`, `test_pathlib`, `test_unittest`, `test_tempfile`, `test_codecs`, `test_subprocess`) |
@@ -153,6 +153,8 @@ interpreters:
 - The CPython C API and arbitrary third-party CPython C extension modules.
 - `ctypes`. Both `import _ctypes` and `importlib.import_module('_ctypes')`
   raise `ModuleNotFoundError` with guidance to use CPython or `btest --engine embed`.
+  Two native modules are there on request, see [Native modules on
+  request](#native-modules-on-request).
 - Matching CPython's object layout or internal bytecode offsets.
 
 ## Quick start
@@ -245,6 +247,24 @@ also cause exit 1. Use `--` before filenames that start with a dash.
 `supports_warm_workers`, `worker_protocol_version`
 and `free_threaded`. The library check looks for a directory with an
 `os.py` file. Protocol 1 is the existing JSONL worker format.
+
+### Native modules on request
+
+```python
+import _bext
+
+c = _bext.register_ctypes()   # adds `_ctypes` to sys.modules and returns it
+print(c.CDLL(None).getpid())
+pq = _bext.register_pq()      # adds `psycopg.pq`, a PostgreSQL client in Blood
+print(pq.escape_literal)
+```
+
+Nothing loads these by itself. Before the call, `import _ctypes` fails with the
+guidance above, so that packages with a fallback take it. `register_ctypes()`
+gives a subset of `ctypes` with `CDLL`, the simple C types, `Structure`,
+`Union`, callbacks and buffers. Use the returned module or `import _ctypes`:
+the package `ctypes` itself still cannot be imported. `register_pq()` also adds
+`_pq`, and an empty `psycopg` package when none is loaded.
 
 ### Virtual environments
 
@@ -347,7 +367,10 @@ once and executes test modules one after the other. Each file gets the heap
 that the worker had after its own start, so nothing that a test changes in
 Python reaches the next one. Exit functions and finalizers run at the end of
 each file, and their output is part of its response. Responses are written
-outside Python, so each stdout line remains a JSON response.
+outside Python and to a private descriptor, so each stdout line remains a JSON
+response. What a test or its child processes write straight to descriptor 1,
+for example with `os.write(1, b"raw")`, follows the other text in `stdout`.
+Set `BTEST_WORKER_DEDICATED_FD=1` to drop it.
 
 Request (one JSON object per line on stdin):
 

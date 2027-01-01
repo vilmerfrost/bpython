@@ -256,6 +256,9 @@ pub fn image_refresh(w: World, mut t: Thread, argv: [str])
         }
     }
     decref(w, mut t, m)
+    // `site` adds to `builtins` and may set paths of loaded modules.
+    let dir = ld(w, G_IMAGE_DIR)
+    if dir != 0 { imd_seal(w, mut t, dir, IMS_PUBLIC) }
 }
 
 // ---- save ----------------------------------------------------------------
@@ -409,8 +412,9 @@ pub fn image_learn_pytest(w: World, mut t: Thread, m: Val) needs { Sys } {
 // came from. Importing such a name repeats the steps: the module and all it
 // imported appear in `sys.modules` in the order of a real import, with the
 // same exit functions, fork hooks and codec search functions. If a file
-// changed, another module would be found first, or something already took a
-// place, the whole import runs in the normal way.
+// changed, another module would be found first, something already took a
+// place, or the program changed a module that the new one uses, the whole
+// import runs in the normal way.
 
 /// The directory while modules are recorded, else 0.
 pub const G_IMAGE_REC: u64 = 114
@@ -434,7 +438,10 @@ const IMD_SEEN: u64 = 14       // entries of sys.modules already noted
 const IMD_LISTS: u64 = 15      // 5 words: lengths already noted
 const IMD_ROOTS: u64 = 20      // 2 words: str, where top-level modules are
 const IMD_BOOT: u64 = 22       // 2 words: the two dicts of importlib's core
-const IMD_WORDS: u64 = 24
+const IMD_CORE: u64 = 24       // 2 words: the sums of these two dicts
+const IMD_SYS: u64 = 26        // dict: what `sys` holds without user code
+const IMD_BUILTINS: u64 = 27   // dict: the same for `builtins`
+const IMD_WORDS: u64 = 28
 
 const IMAGE_MAX_NODES: u64 = 1_500
 const IMAGE_MAX_STEPS: u64 = 12_000
@@ -450,7 +457,8 @@ const IMN_FILE: u64 = 6        // str, or 0 for a built-in module
 const IMN_STAMP: u64 = 7       // 7 words, see img_stamp
 const IMN_ROOT: u64 = 14
 const IMN_FINALIZE: u64 = 15
-const IMN_WORDS: u64 = 16
+const IMN_SUM: u64 = 16        // of the module's dict, see imd_dict_sum
+const IMN_WORDS: u64 = 17
 
 const IMS_RUNNING: u64 = 1
 const IMS_LOADED: u64 = 2
@@ -895,6 +903,7 @@ pub fn image_mods_build(w: World, mut t: Thread, site: str, key: u64) -> str
     }
     let bad = ld(w, dir + IMD_BAD)
     if bad == 0 {
+        imd_seal(w, mut t, dir, IMS_LOADED)
         st(w, G_IMAGE_DIR, dir)
         image_freeze(w, mut t, dir)
     }
@@ -1052,10 +1061,9 @@ fn imd_bind(w: World, mut t: Thread, dir: u64, package: u64, child: u64, v: Val)
     if !image_is_module(w, m) { return }
     let name = str_text(w, ld(w, imd_node(w, dir, child) + IMN_NAME))
     let k = intern_new(w, mut t, mod_tail(name))
+    let sum = imd_node(w, dir, package) + IMN_SUM
     let d = module_dict(w, mut t, m.bits)
-    if v.bits == 0 { let _ = dict_del_str(w, mut t, d, k) } else {
-        dict_set_str(w, mut t, d, k, v)
-    }
+    imd_put(w, mut t, d, sum, k, v)
     decref(w, mut t, k)
 }
 
@@ -1080,7 +1088,8 @@ fn image_freeze(w: World, mut t: Thread, dir: u64) needs { Sys } {
         gc_traverse_obj(w, STATIC_TYPES + i * TYPE_STRIDE + TYPE_PRE, mut found)
     }
     for g in [G_SYS_MODULES, G_SYS_DICT, G_BUILTINS, G_SYS_MOD] { found.push(ld(w, g)) }
-    for f in [IMD_INDEX, IMD_GCD, IMD_REPR, IMD_SENTINEL, IMD_IMPORT, IMD_ROOTS, IMD_ROOTS + 1] {
+    for f in [IMD_INDEX, IMD_GCD, IMD_REPR, IMD_SENTINEL, IMD_IMPORT, IMD_ROOTS,
+        IMD_ROOTS + 1, IMD_SYS, IMD_BUILTINS] {
         found.push(ld(w, dir + f))
     }
     for i in 0..ld(w, dir + IMD_COUNT) {
@@ -1109,6 +1118,179 @@ fn image_freeze(w: World, mut t: Thread, dir: u64) needs { Sys } {
     }
     let ring = gc_head_new(w, mut t)
     for g in 0..3u64 { gc_move_all(w, ld(w, G_GC_GEN0 + g), ring) }
+}
+
+// ---- changed modules -----------------------------------------------------
+//
+// A stored module has run already. `from math import sqrt` in it took the
+// function that `math` had then. When the program has put another one into
+// `math` since, a real import would take that. So the image knows what each
+// module held, and a stored module is used only while nobody has changed one
+// that it uses. `DICT_VERSION` does not help here: it stays the same when a
+// key gets another value.
+//
+// Only the dicts of modules are compared. A change inside a class or a
+// container is not seen. Stored modules share these objects with the program,
+// so they see it too, except for what they computed while they were loaded.
+
+/// Entries of `sys` that the start or the program sets and that no stored
+/// module copied. The import hooks have their own check.
+const IMAGE_SYS_FREE: [str; 24] = [
+    "argv", "orig_argv", "path", "stdin", "stdout", "stderr", "__stdin__",
+    "__stdout__", "__stderr__", "meta_path", "path_hooks", "path_importer_cache",
+    "last_exc", "last_type", "last_value", "last_traceback", "ps1", "ps2",
+    "displayhook", "excepthook", "unraisablehook", "__interactivehook__",
+    "dont_write_bytecode", "tracebacklimit",
+]
+/// `_` is the last value in an interactive session.
+const IMAGE_BUILTINS_FREE: [str; 1] = ["_"]
+
+fn imd_entry_sum(key: u64, value: u64) -> u64 {
+    img_mix(img_mix(IMAGE_SEED, key), value)
+}
+
+/// A number for what a dict holds: which objects under which keys. It is a
+/// plain sum over the entries, so that one entry can change without the rest.
+@overflow(wrap)
+fn imd_dict_sum(w: World, d: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..dict_nentries(w, d) {
+        let e = dict_entry_at(w, d, i)
+        if e != 0 { sum += imd_entry_sum(ld(w, e + E_KEY), ld(w, e + E_VALUE)) }
+    }
+    sum
+}
+
+/// Sets an entry for the image, or deletes it when `v` is NULL. `sum` is the
+/// address of the dict's sum, which stays right.
+@overflow(wrap)
+fn imd_put(w: World, mut t: Thread, d: u64, sum: u64, k: Val, v: Val)
+    needs { Sys } {
+    let old = dict_find_str(w, d, k.bits, str_hash(w, k.bits))
+    if old != 0 {
+        st(w, sum, ld(w, sum) - imd_entry_sum(ld(w, old + E_KEY), ld(w, old + E_VALUE)))
+    }
+    if v.bits == 0 { let _ = dict_del_str(w, mut t, d, k); return }
+    dict_set_str(w, mut t, d, k, v)
+    let e = dict_find_str(w, d, k.bits, str_hash(w, k.bits))
+    st(w, sum, ld(w, sum) + imd_entry_sum(ld(w, e + E_KEY), ld(w, e + E_VALUE)))
+}
+
+/// Takes what the modules in `state` hold now as right. No user code may have
+/// run yet.
+fn imd_seal(w: World, mut t: Thread, dir: u64, state: u64) needs { Sys } {
+    for i in 0..ld(w, dir + IMD_COUNT) {
+        let n = imd_node(w, dir, i)
+        let m = ldv(w, n + IMN_MODULE)
+        if ld(w, n + IMN_STATE) == state && image_is_module(w, m) {
+            st(w, n + IMN_SUM, imd_dict_sum(w, module_dict(w, mut t, m.bits)))
+        }
+    }
+    for c in 0..2u64 {
+        st(w, dir + IMD_CORE + c, imd_dict_sum(w, ld(w, dir + IMD_BOOT + c)))
+    }
+    for (f, g) in [(IMD_SYS, G_SYS_DICT), (IMD_BUILTINS, G_BUILTINS)] {
+        let old = ldv(w, dir + f)
+        stv(w, dir + f, dict_copy(w, mut t, ld(w, g)))
+        decref(w, mut t, old)
+    }
+}
+
+/// Whether `d` holds the same objects as `was`, apart from the names in
+/// `free`.
+fn imd_same_dict(w: World, d: u64, was: u64, free: [str]) -> bool {
+    for (a, b) in [(d, was), (was, d)] {
+        for i in 0..dict_nentries(w, a) {
+            let e = dict_entry_at(w, a, i)
+            if e == 0 { continue }
+            let k = ldv(w, e + E_KEY)
+            if !is_exact(w, k, T_STR) { return false }
+            let other = dict_find_str(w, b, k.bits, ldi(w, e + E_HASH))
+            if other != 0 && ld(w, other + E_VALUE) == ld(w, e + E_VALUE) { continue }
+            let ignored = for name in free {
+                if str_is(w, k.bits, name) { break true }
+            } else { false }
+            if !ignored { return false }
+        }
+    }
+    true
+}
+
+/// Whether `sys`, `builtins` and the core of importlib are as the image knows
+/// them. Every module can use these without an import that has a node.
+fn imd_base_is_untouched(w: World, dir: u64) -> bool {
+    if !imd_same_dict(w, ld(w, G_SYS_DICT), ld(w, dir + IMD_SYS), IMAGE_SYS_FREE)
+        || !imd_same_dict(w, ld(w, G_BUILTINS), ld(w, dir + IMD_BUILTINS),
+            IMAGE_BUILTINS_FREE) { return false }
+    if ld(w, imd_node(w, dir, 0) + IMN_STATE) != IMS_PUBLIC { return true }
+    for c in 0..2u64 {
+        if imd_dict_sum(w, ld(w, dir + IMD_BOOT + c)) != ld(w, dir + IMD_CORE + c) {
+            return false
+        }
+    }
+    true
+}
+
+/// What normal imports added to the sum of the package `name`: submodules
+/// that the image does not have. They change nothing for a stored module.
+@overflow(wrap)
+fn imd_late_sum(w: World, mut t: Thread, dir: u64, name: str, d: u64) -> u64
+    needs { Sys } {
+    let sum: u64 = 0
+    for i in 0..dict_nentries(w, d) {
+        let e = dict_entry_at(w, d, i)
+        if e == 0 { continue }
+        let (k, v) = (ldv(w, e + E_KEY), ldv(w, e + E_VALUE))
+        if !is_exact(w, k, T_STR) || !image_is_module(w, v) { continue }
+        let full = "$name.${str_text(w, k.bits)}"
+        let key = str_new(w, mut t, full)
+        let loaded = dict_get_str(w, t, ld(w, G_SYS_MODULES), key)
+        decref(w, mut t, loaded)
+        decref(w, mut t, key)
+        if loaded.bits != v.bits { continue }
+        let node = imd_find(w, mut t, dir, full)
+        if node != 0 && ld(w, imd_node(w, dir, node - 1) + IMN_MODULE) == v.bits { continue }
+        sum += imd_entry_sum(k.bits, v.bits)
+    }
+    sum
+}
+
+@overflow(wrap)
+fn imd_is_untouched(w: World, mut t: Thread, dir: u64, n: u64) -> bool
+    needs { Sys } {
+    let m = ldv(w, n + IMN_MODULE)
+    if !image_is_module(w, m) { return true }
+    let d = module_dict(w, mut t, m.bits)
+    let (now, want) = (imd_dict_sum(w, d), ld(w, n + IMN_SUM))
+    now == want
+        || now - imd_late_sum(w, mut t, dir, str_text(w, ld(w, n + IMN_NAME)), d) == want
+}
+
+/// Whether the public module `i`, and every module that it uses in turn, is
+/// as the image knows it. Gives those that it looks at the mark 3.
+fn imd_uses_untouched(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>)
+    -> bool needs { Sys } {
+    let todo: Vec<u64> = [i]
+    while todo.len() > 0 {
+        let n = imd_node(w, dir, todo[todo.len() - 1])
+        todo.truncate(todo.len() - 1)
+        if !imd_is_untouched(w, mut t, dir, n) { return false }
+        let next: Vec<u64> = []
+        if ld(w, n + IMN_PARENT) != 0 { next.push(ld(w, n + IMN_PARENT) - 1) }
+        let s = ld(w, n + IMN_FIRST)
+        while s != 0 {
+            let at = imd_step(w, dir, s)
+            if ld(w, at) == IMK_IMPORT { next.push(ld(w, at + 1)) }
+            s = ld(w, at + 3)
+        }
+        for a in next {
+            if marks[a] == 0u8 && ld(w, imd_node(w, dir, a) + IMN_STATE) == IMS_PUBLIC {
+                marks[a] = 3u8
+                todo.push(a)
+            }
+        }
+    }
+    true
 }
 
 // ---- publishing ----------------------------------------------------------
@@ -1246,10 +1428,12 @@ fn image_wants_importlib(name: str) -> bool {
 }
 
 /// Checks node `i` and all it imports. Changes nothing. A mark is 0 for a
-/// node that is not reached, 1 when it is planned and 2 when it is done.
+/// node that is not reached, 1 when it is planned and 2 when it is done. It
+/// is 3 for a module that is public already and that a public one uses.
 fn imd_plan(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>,
     mut p: ImagePath) -> bool needs { Sys } {
-    if marks[i] != 0u8 { return true }
+    let seen = marks[i]
+    if seen != 0u8 && seen != 3u8 { return true }
     marks[i] = 1u8
     let n = imd_node(w, dir, i)
     let key = ldv(w, n + IMN_NAME)
@@ -1258,9 +1442,11 @@ fn imd_plan(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>,
     let m = ld(w, n + IMN_MODULE)
     let state = ld(w, n + IMN_STATE)
     if state == IMS_PUBLIC {
-        if m == 0 { return true }
-        let e = dict_find_str(w, mods, key.bits, str_hash(w, key.bits))
-        return e != 0 && ld(w, e + E_VALUE) == m
+        if m != 0 {
+            let e = dict_find_str(w, mods, key.bits, str_hash(w, key.bits))
+            if e == 0 || ld(w, e + E_VALUE) != m { return false }
+        }
+        return seen == 3u8 || imd_uses_untouched(w, mut t, dir, i, mut marks)
     }
     if (m != 0 || state == IMS_MISSING) && dict_has_str(w, mods, key) { return false }
     if state == IMS_MISSING {
@@ -1325,10 +1511,18 @@ fn imd_commit(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>)
             IMK_ALIAS => dict_set_str(w, mut t, mods, ptr(a), b),
             IMK_HOOK => image_add_hook(w, mut t, a, b),
             IMK_BIND => imd_bind(w, mut t, dir, a, i, m),
-            IMK_SYS => dict_set_str(w, mut t, ld(w, G_SYS_DICT), ptr(a), b),
-            IMK_BUILTINS => dict_set_str(w, mut t, ld(w, G_BUILTINS), ptr(a), b),
-            IMK_BOOT => dict_set_str(w, mut t, ld(w, dir + IMD_BOOT), ptr(a), b),
-            _ => dict_set_str(w, mut t, ld(w, dir + IMD_BOOT + 1), ptr(a), b),
+            IMK_SYS => {
+                dict_set_str(w, mut t, ld(w, G_SYS_DICT), ptr(a), b)
+                dict_set_str(w, mut t, ld(w, dir + IMD_SYS), ptr(a), b)
+            }
+            IMK_BUILTINS => {
+                dict_set_str(w, mut t, ld(w, G_BUILTINS), ptr(a), b)
+                dict_set_str(w, mut t, ld(w, dir + IMD_BUILTINS), ptr(a), b)
+            }
+            kind => {
+                let c = if kind == IMK_BOOT { 0u64 } else { 1u64 }
+                imd_put(w, mut t, ld(w, dir + IMD_BOOT + c), dir + IMD_CORE + c, ptr(a), b)
+            }
         }
         s = ld(w, at + 3)
     }
@@ -1339,7 +1533,7 @@ fn imd_commit(w: World, mut t: Thread, dir: u64, i: u64, mut marks: Vec<u8>)
     if ld(w, n + IMN_FINALIZE) != 0 { st(w, G_FINALIZE_NEEDED, 1) }
     if m.bits != 0 && !missing {
         let name = str_text(w, ld(w, n + IMN_NAME))
-        try { image_renew(w, mut t, dir, name, m)? } catch {
+        try { image_renew(w, mut t, dir, name, n)? } catch {
             PyErr { .. } => err_clear(w, mut t)
         }
     }
@@ -1361,9 +1555,11 @@ fn image_add_hook(w: World, mut t: Thread, which: u64, item: Val) needs { Sys } 
     if l != 0 { list_append(w, mut t, l, item) }
 }
 
-/// Gives a stored module what belongs to this process.
-fn image_renew(w: World, mut t: Thread, dir: u64, name: str, m: Val)
+/// Gives the stored module of node `n`, at its address, what belongs to this
+/// process.
+fn image_renew(w: World, mut t: Thread, dir: u64, name: str, n: u64)
     needs { Sys } fails { PyErr } {
+    let m = ldv(w, n + IMN_MODULE)
     if name == "posix" {
         // `os.environ` reads this very dict.
         let old = image_attr(w, mut t, m, "environ")
@@ -1397,8 +1593,11 @@ fn image_renew(w: World, mut t: Thread, dir: u64, name: str, m: Val)
         decref(w, mut t, r)
     } else if name == "logging" {
         let now = time_time(w, mut t, NULL)
+        defer decref(w, mut t, now)
+        let k = intern_new(w, mut t, "_startTime")
+        defer decref(w, mut t, k)
         let d = module_dict(w, mut t, m.bits)
-        dict_put_text(w, mut t, d, "_startTime", now)
+        imd_put(w, mut t, d, n + IMN_SUM, k, now)
     }
 }
 
@@ -1441,6 +1640,7 @@ pub fn image_publish(w: World, mut t: Thread, name: str) -> bool needs { Sys } {
 
 /// Plans and commits the import of node `i`.
 fn imd_run(w: World, mut t: Thread, dir: u64, i: u64) -> bool needs { Sys } {
+    if !imd_base_is_untouched(w, dir) { return false }
     let p = image_path_open(w, mut t, dir)
     let marks = [0u8 for _ in 0..ld(w, dir + IMD_COUNT)]
     if !imd_plan(w, mut t, dir, i, mut marks, mut p) { return false }
@@ -1456,6 +1656,9 @@ pub fn image_publish_importlib(w: World, mut t: Thread) -> bool needs { Sys } {
         || ld(w, imd_node(w, dir, 0) + IMN_STATE) != IMS_LOADED { return false }
     if !imd_run(w, mut t, dir, 0) { return false }
     image_adopt_natives(w, mut t, dir)
+    for c in 0..2u64 {
+        st(w, dir + IMD_CORE + c, imd_dict_sum(w, ld(w, dir + IMD_BOOT + c)))
+    }
     st_rel(w, G_IMPORTLIB_REPR, ld(w, dir + IMD_REPR))
     st_rel(w, G_IMPORTLIB_GCD, ld(w, dir + IMD_GCD))
     true

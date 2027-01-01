@@ -301,3 +301,138 @@ test "image key: the kill switch and settings that change each start" {
         assert it_key_of(env, 0).layer == 0
     }
 }
+
+test "hash seed: -R wins over PYTHONHASHSEED and uses no image" {
+    provide { Sys } {
+        for value in ["0", "7", "random", "", "no number"] {
+            let env = std.sys.EnvMap.empty().set("PYTHONHASHSEED", value)?
+            let (seed, random, ok) = resolve_hash_seed(env, false, true)
+            let (other, _, _) = resolve_hash_seed(env, false, true)
+            assert ok && random && seed != 0 && seed != other
+        }
+        let zero = std.sys.EnvMap.empty().set("PYTHONHASHSEED", "0")?
+        assert resolve_hash_seed(zero, false, false) == (0, false, true)
+        assert resolve_hash_seed(zero, true, false).1
+        let w = World.new_with_env(1 << 12, zero)
+        for (flag, fits) in [("-c", true), ("-Rc", false)] {
+            let (opts, ok) = parse_cli(["$flag", "pass"])
+            assert ok && image_fits(w, opts) == fits
+        }
+    }
+}
+
+// ---- stored modules ------------------------------------------------------
+
+/// An interpreter that holds stored modules, like one from an image.
+priv fn it_stored(w: World) -> Thread needs { Sys } {
+    let t = Thread.new(1)
+    runtime_init(w, mut t, RT_HEAP, 7)
+    builtins_init(w, mut t)
+    sys_init_opts(w, mut t, [], [], "\x02", path_abs("bpython"))
+    let why = image_mods_build(w, mut t, "", 1)
+    if why.len() > 0 { fatal(why) }
+    move t
+}
+
+/// Whether the loaded module `name` is the one that the image holds.
+priv fn it_is_stored(w: World, mut t: Thread, name: str) -> bool needs { Sys } {
+    let dir = ld(w, G_IMAGE_DIR)
+    let i = imd_find(w, mut t, dir, name)
+    let m = worker_global(w, mut t, ld(w, G_SYS_MODULES), name)
+    defer decref(w, mut t, m)
+    i != 0 && m.bits != 0 && ld(w, imd_node(w, dir, i - 1) + IMN_MODULE) == m.bits
+}
+
+const IT_RANDOM: str = "import random; assert random._sqrt(4) == 2, 'sqrt'"
+const IT_PATCHED: str = "import random; assert random._sqrt(4) == 123, 'sqrt'"
+
+test "stored modules: nobody gets one that used a changed module" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = it_stored(w)
+        defer Thread.release(move t)
+        let r = rt_open(w, mut t)
+        defer reset_close(r)
+        // What the program does, the import, and whether it may be the stored one.
+        let cases: [(str, str, str, bool); 17] = [
+            ("pass", IT_RANDOM, "random", true),
+            ("import math", IT_RANDOM, "random", true),
+            ("import math; math.sqrt = lambda x: 123", IT_PATCHED, "random", false),
+            ("import math; vars(math)['sqrt'] = lambda x: 123", IT_PATCHED, "random", false),
+            ("import math; setattr(math, 'sqrt', lambda x: 123)", IT_PATCHED, "random", false),
+            ("import math; math.mine = 1", IT_RANDOM, "random", false),
+            ("import math; del math.cbrt", IT_RANDOM, "random", false),
+            ("import math; f = math.sqrt; math.sqrt = 1; math.sqrt = f", IT_RANDOM,
+                "random", true),
+            // A module that the import does not use.
+            ("import json; json.loads = None", IT_RANDOM, "random", true),
+            // `tempfile` uses `random`, and that uses `math`.
+            ("import math, random", "import tempfile", "tempfile", true),
+            ("import math, random; math.sqrt = 1", "import tempfile", "tempfile", false),
+            // Modules that are always there.
+            ("import sys; sys.mine = 1", IT_RANDOM, "random", false),
+            ("import sys; sys.platform = 'mine'", IT_RANDOM, "random", false),
+            ("import builtins; builtins.mine = 1", IT_RANDOM, "random", false),
+            ("import builtins; builtins.sorted = None", IT_RANDOM, "random", false),
+            ("import sys; sys.stdout = sys.argv = sys.ps1 = None; sys.path = sys.path[:]",
+                IT_RANDOM, "random", true),
+            // Several stored ones in turn. The start time of `logging` is new.
+            ("import logging, importlib.util, threading", "import unittest", "unittest", true),
+        ]
+        for (before, then, name, stored) in cases {
+            for src in ["$before", "$then"] {
+                let got = rt_exec(w, mut t, src)
+                if got != "" { std.test.fail_msg("$before; $then: $got") }
+            }
+            if it_is_stored(w, mut t, name) != stored { std.test.fail_msg("$before; $then") }
+            assert rt_why(image_reset(w, mut t, mut r, 0)) == ""
+        }
+    }
+}
+
+test "stored modules: a late submodule is no change, another value is one" {
+    provide { Sys } {
+        let w = rt_world("")
+        let t = it_stored(w)
+        defer Thread.release(move t)
+        let steps: [(str, bool); 5] = [
+            ("import json", true), ("import json.tool", true),
+            ("import json; json.tool = 1", false), ("import json; del json.tool", true),
+            ("import json, sys; json.decoder = sys", false),
+        ]
+        for (src, untouched) in steps {
+            let got = rt_exec(w, mut t, src)
+            if got != "" { std.test.fail_msg("$src: $got") }
+            let dir = ld(w, G_IMAGE_DIR)
+            let n = imd_node(w, dir, imd_find(w, mut t, dir, "json") - 1)
+            assert imd_is_untouched(w, mut t, dir, n) == untouched
+        }
+    }
+}
+
+test "stored modules law: the sum of a dict follows every change" {
+    provide { Sys } {
+        let w = test_world()
+        let t = test_thread(w)
+        defer Thread.release(move t)
+        let keys: Vec<Val> = []
+        for i in 0..8u64 { keys.push(intern_new(w, mut t, "k$i")) }
+        assert_prop(prop_check("dict sum", 24, 200,
+            { mut r => prop_list(mut r, 40, 1 << 20) }, prop_shrink_list, { steps =>
+                let d = dict_new(w, mut t)
+                let sum = alloc_words(w, mut t, PRE_PLAIN, 1)
+                st(w, sum, imd_dict_sum(w, d.bits))
+                let good = true
+                for s in steps {
+                    let v = if s % 5 == 0 { NULL } else { imm((s / 40 % 3).to_i64()) }
+                    let was = imd_dict_sum(w, d.bits)
+                    let old = dict_get_str(w, t, d.bits, keys[s % 8])
+                    imd_put(w, mut t, d.bits, sum, keys[s % 8], v)
+                    let now = imd_dict_sum(w, d.bits)
+                    if now != ld(w, sum) || (now == was) != (old.bits == v.bits) { good = false }
+                }
+                decref(w, mut t, d)
+                good
+            }))
+    }
+}

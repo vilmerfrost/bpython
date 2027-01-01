@@ -89,7 +89,7 @@ pub fn img_base(w: World) -> u64 needs { Sys, ImageHost } {
 // ---- the header ----------------------------------------------------------
 
 /// Change it with the format, the heap layout or what an image holds.
-pub const IMAGE_VERSION: u64 = 1
+pub const IMAGE_VERSION: u64 = 2
 const IMAGE_MAGIC: u64 = 0x0A47_4D49_5950_4289   // "\x89BPYIMG\n"
 /// The header's page. No host has larger pages.
 pub const IMAGE_PAGE: u64 = 65_536

@@ -597,8 +597,11 @@ pub fn posix_splice(w: World, mut t: Thread, slf: Val, args: Args) -> Val
     int_from_i64(w, mut t, n)
 }
 
-pub fn posix_confstr_lookup(name: str) -> i32 {
-    if name == "CS_PATH" { return 0i32 }
+/// The number of `name` for `confstr`, or -1. macOS counts from 1 and has no
+/// names for a GNU libc.
+pub fn posix_confstr_lookup(name: str, darwin: bool) -> i32 {
+    if name == "CS_PATH" { return if darwin { 1i32 } else { 0i32 } }
+    if darwin { return -1i32 }
     if name == "CS_GNU_LIBC_VERSION" { return 2i32 }
     if name == "CS_GNU_LIBPTHREAD_VERSION" { return 3i32 }
     -1i32
@@ -609,7 +612,7 @@ pub fn posix_confstr(w: World, mut t: Thread, slf: Val, name_v: Val) -> Val
     needs { Sys } fails { PyErr } {
     let cid: i32 = if has_flag(w, name_v, TPF_STR) {
         let s = str_text(w, name_v.bits)
-        let id = posix_confstr_lookup(s)
+        let id = posix_confstr_lookup(s, FcntlHost.is_darwin() != 0)
         if id < 0 {
             fail value_error(w, mut t, "unrecognized configuration name")
         }
@@ -892,8 +895,11 @@ pub fn posix_removexattr(w: World, mut t: Thread, slf: Val, args: Args) -> Val
 
 // ---- posix_spawn / posix_spawnp ----------------------------------------
 
+/// The signals of `setsigmask` or `setsigdef` as a mask. The kernel takes
+/// numbers that it does not know without an error, so check them here.
 fn spawn_parse_sigset(w: World, mut t: Thread, seq: Val) -> u64
     needs { Sys } fails { PyErr } {
+    let nsig = sig_nsig()
     let it = obj_iter(w, mut t, seq)?
     defer decref(w, mut t, it)
     let mask: u64 = 0
@@ -901,9 +907,12 @@ fn spawn_parse_sigset(w: World, mut t: Thread, seq: Val) -> u64
         let item = iter_next(w, mut t, it)?
         if item.bits == 0 { break }
         defer decref(w, mut t, item)
-        let s = mod_as_i32(w, mut t, item)?
-        if s < 1 || s >= 65 {
-            fail value_error(w, mut t, "signal number $s out of range")
+        let number = number_index(w, mut t, item)?
+        defer decref(w, mut t, number)
+        let (value, fits) = int_as_i64(w, number)
+        let s = if fits { value } else { -1 }
+        if s <= 0 || s >= nsig {
+            fail value_error(w, mut t, "signal number $s out of range [1; ${nsig - 1}]")
         }
         mask |= 1u64 << (s - 1).to_u64()
     }

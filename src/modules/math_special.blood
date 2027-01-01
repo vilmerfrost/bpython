@@ -314,6 +314,9 @@ pub fn math_nextafter_f64(x: f64, y: f64, usteps: u64) -> f64 {
     let ax = ux & MATH_ABS_MASK
     let ay = uy & MATH_ABS_MASK
     if ((ux ^ uy) & MATH_SIGN_BIT) != 0 {
+        // One step from the smallest subnormal is the zero with its own sign,
+        // like `nextafter` in libm, not the zero of `y`.
+        if usteps == 1 && ax == 1 { return std.f64.from_bits(ux - 1) }
         if ax + ay <= usteps { return y }
         if ax < usteps {
             return std.f64.from_bits((uy & MATH_SIGN_BIT) | (usteps - ax))
@@ -907,4 +910,21 @@ pub fn math_perm_comb_big(n: Big, k: u64, iscomb: bool) -> Big {
         return big_divmod(p, d).0
     }
     p
+}
+
+test "nextafter: one step onto zero keeps the sign of x" {
+    let tiny = std.f64.from_bits(1)
+    let cases: [(f64, f64, f64); 10] = [
+        (-tiny, 0.0, -0.0), (-tiny, 1.0, -0.0), (tiny, -0.0, 0.0), (tiny, -1.0, 0.0),
+        // Equal numbers give `y`, and a zero goes to the other side.
+        (0.0, -0.0, -0.0), (-0.0, 0.0, 0.0), (0.0, -1.0, -tiny), (-0.0, 1.0, tiny),
+        (-tiny, -0.0, -0.0), (-tiny, -1.0, -2.0 * tiny),
+    ]
+    for (x, y, want) in cases {
+        assert math_nextafter_f64(x, y, 1).to_bits() == want.to_bits()
+    }
+    // With several steps CPython ends at `y` itself.
+    assert math_nextafter_f64(-tiny, 0.0, 5).to_bits() == 0
+    assert math_nextafter_f64(-2.0 * tiny, 1.0, 3) == tiny
+    assert math_ulp_f64(0.0) == tiny && math_ulp_f64(tiny) == tiny
 }

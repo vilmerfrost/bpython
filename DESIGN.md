@@ -491,7 +491,22 @@ repeats the steps of the real one: the same modules in the same order, with
 their exit functions, fork hooks and codecs. Before that, it checks device,
 inode, size and change times of each source file, and that no directory
 earlier on `sys.path` has the name. Any difference leads to the normal
-import. `image_renew` sets what belongs to one process: `os.environ`, the
+import.
+
+A stored module ran when the image was made, so it holds what its imports gave
+it then. After `math.sqrt = f`, a real `import random` takes `f`. Each node
+therefore has a sum over its module's dict (`imd_dict_sum`: which objects under
+which keys), made when the image is saved. Before a stored module appears, the
+image compares the sum of every public module that it uses, directly or through
+others, and also `sys`, `builtins` and the core of importlib. `sys.argv`, the
+streams and the like may differ (`IMAGE_SYS_FREE`), and so may submodules that
+a normal import added. `DICT_VERSION` cannot do this, as it stays the same when
+a key gets another value. The steps of an import change a dict only through
+`imd_put`, which keeps the sum right. Changes inside a class or a container are
+not seen: the stored module shares those objects, but it keeps what it computed
+from them while it was loaded.
+
+`image_renew` sets what belongs to one process: `os.environ`, the
 main thread, the `random` seed and the start time of `logging`.
 
 After a normal `import pytest`, a child process makes a second image for the
@@ -531,7 +546,9 @@ registries, counters and caches are all in that heap.
   the Python code below, and stays there.
 - **End of a run (`_end_run`).** A run ends like a process: exit functions
   run, its modules go and the collector runs, all before the reply. Files get
-  closed and finalizers print into the reply of their own run.
+  closed and finalizers print into the reply of their own run. In a heap that
+  stays, `_restore_state` calls the exit functions too. `worker_step` keeps
+  those of the worker and its runner out of the list meanwhile.
 
 `src/vm/os_audit.blood` looks at what the heap does not hold. It reads the
 kernel's state when a heap is saved and after each run, and compares working
@@ -551,8 +568,17 @@ all its requests at once would lose the rest. The process does end when no
 more input can come, or when `exec` fails.
 
 The protocol is in Blood. The worker moves it to private descriptors above
-200 and gives tests `/dev/null` as stdin. `worker_json` writes the replies
-without calling any Python code.
+200, which no child inherits, and gives tests `/dev/null` as stdin. They are
+open before the first heap is saved, so the audit does not take them for
+leaks. `worker_json` writes the replies without calling any Python code.
+
+Descriptor 1 never leads to the parent, with and without resets. It is an
+unlinked file, so `os.write(1, ..)`, `sys.__stdout__` and child processes
+cannot damage a reply line. After each run `worker_raw_take` empties the file,
+and `worker_raw_add` puts its text behind the other text in `stdout`: up to
+16 MiB, as UTF-8 with replacement characters. With
+`BTEST_WORKER_DEDICATED_FD=1` descriptor 1 is `/dev/null` and the text is
+dropped.
 
 With `BPYTHON_OFF=reset`, or on a host that cannot map the heap, the heap
 stays and `_restore_state` puts back what it knows: modules, classes and
